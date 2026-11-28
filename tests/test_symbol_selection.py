@@ -347,8 +347,7 @@ def test_auto_review_discards_stale_failures_and_keeps_group_choices(app, tmp_pa
     wait(library.build_button.isEnabled)
     assert {key[2] for key in library.review_result["coverage"]} == {"B", ",", "，"}
     assert "过期错误" not in library.coverage_summary.text()
-    row = next(library.contents.topLevelItem(i) for i in range(library.contents.topLevelItemCount())
-               if library.contents.topLevelItem(i).data(0, QtCore.Qt.UserRole) == "punctuation")
+    row = library.group_rows["punctuation"]
     row.setCheckState(0, QtCore.Qt.Unchecked)
     assert not library.build_button.isEnabled()
     wait(library.build_button.isEnabled)
