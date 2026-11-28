@@ -1118,8 +1118,9 @@ def verify_experience_resources(window, directory, wait):
     assert not any(library.root.glob("*.inkfont")) and not templates.store.entries()
     document_before = (editor.run_path, editor.flow.template)
     original = QtWidgets.QFileDialog.getOpenFileName
+    font_picker = QtWidgets.QFileDialog.getOpenFileNames
     try:
-        QtWidgets.QFileDialog.getOpenFileName = lambda *args: (str(font), "")
+        QtWidgets.QFileDialog.getOpenFileNames = lambda *args: ([str(font)], "")
         library.import_button.click()
         assert library.job is not None
         wait(lambda: library.job is None, timeout=600)
@@ -1140,6 +1141,7 @@ def verify_experience_resources(window, directory, wait):
         assert (editor.run_path, editor.flow.template) == document_before
     finally:
         QtWidgets.QFileDialog.getOpenFileName = original
+        QtWidgets.QFileDialog.getOpenFileNames = font_picker
     return {"font_sha256": font_hash, "font_characters": imported["verification"]["characters"],
             "template_pages": len(selected.layouts), "template_fields": len(selected.fields),
             "template_mm": [selected.width_mm, selected.height_mm]}
@@ -1281,10 +1283,10 @@ def verify_plotter_controls(panel, out):
 
 
 def verify_exchange_import(library, source, wait):
-    original_picker = QtWidgets.QFileDialog.getOpenFileName
+    original_picker = QtWidgets.QFileDialog.getOpenFileNames
 
     def import_via_button(path):
-        QtWidgets.QFileDialog.getOpenFileName = lambda *args, **kwargs: (str(path), "")
+        QtWidgets.QFileDialog.getOpenFileNames = lambda *args, **kwargs: ([str(path)], "")
         library.import_button.click()
         assert library.job is not None
         wait(lambda: library.job is None)
@@ -1293,6 +1295,17 @@ def verify_exchange_import(library, source, wait):
         return result
 
     try:
+        from struct import pack
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temp:
+            gfont = Path(temp) / "synthetic.gfont"
+            # v3 with one inline horizontal stroke in a 650-unit reference frame.
+            header = pack(">IH", 3, 0) + pack(">I", 4) + bytes(6) + pack(">IIHI", 650, 1, 0, 1)
+            gfont.write_bytes(header + pack(">HI4fI2B", ord("一"), 4, -235, -235, 235, -235, 2, 0, 1))
+            imported = import_via_button(gfont)
+            horizontal, = FontPackage(imported["path"]).glyphs()
+            assert horizontal.character == "一" and horizontal.strokes == (((0., -.5), (1., -.5)),)
         result = import_via_button(source)
         active = Path(result["path"])
         if result["migration"]:
@@ -1324,9 +1337,9 @@ def verify_exchange_import(library, source, wait):
             finally:
                 timer.stop()
         return {"migrated": bool(result["migration"]), "candidates": len(package.records),
-                "native_reimport": True, "local_import": bool(confirmed)}
+                "native_reimport": True, "gfont_import": True, "local_import": bool(confirmed)}
     finally:
-        QtWidgets.QFileDialog.getOpenFileName = original_picker
+        QtWidgets.QFileDialog.getOpenFileNames = original_picker
 
 
 def verify_windows_style(window, app, out, wait, font_path=None):
@@ -2114,12 +2127,12 @@ def main():
     assert fresh.centralWidget().method.currentData() == "v62"
     fresh.close()
     # Exercise the real library handler, including the worker-to-UI summary.
-    original_picker = QtWidgets.QFileDialog.getOpenFileName
-    QtWidgets.QFileDialog.getOpenFileName = lambda *a, **k: (str(args.font), '')
+    original_picker = QtWidgets.QFileDialog.getOpenFileNames
+    QtWidgets.QFileDialog.getOpenFileNames = lambda *a, **k: ([str(args.font)], '')
     try:
         w.library.import_font()
     finally:
-        QtWidgets.QFileDialog.getOpenFileName = original_picker
+        QtWidgets.QFileDialog.getOpenFileNames = original_picker
     import_progress = []
     import_start = time.monotonic()
     assert w.library.job is not None
