@@ -41,7 +41,8 @@ assert any(a.text()=='关于 InkStruct' and a.shortcut().toString()=='F1' for a 
 paste=w.editor.findChild(QtWidgets.QToolButton,'paste_source')
 assert paste.text()=='粘贴' and paste.toolButtonStyle()==QtCore.Qt.ToolButtonTextBesideIcon
 templates=w.template_library
-assert '普通页面' in templates.summary.text() and not templates.layouts.isHidden()
+assert '普通页面' in templates.summary.text() and templates.layouts.isHidden()
+assert '重复单页' in templates.layout_name.text()
 assert templates.use_button.isEnabled()
 item=QtWidgets.QListWidgetItem('missing-template')
 item.setData(QtCore.Qt.UserRole,{'managed':None,'path':str(Path(sys.argv[1])/'missing.json')})
@@ -68,11 +69,18 @@ for width,height in ((1360,900),(1000,720)):
  for key,index in ((QtCore.Qt.Key_1,0),(QtCore.Qt.Key_2,1),(QtCore.Qt.Key_3,3),(QtCore.Qt.Key_4,2),(QtCore.Qt.Key_5,4),(QtCore.Qt.Key_6,5)):
   QtTest.QTest.keyClick(w, key, QtCore.Qt.AltModifier);app.processEvents()
   assert w.tabs.currentIndex()==index and w.navigation_buttons[index].isChecked()
+from inkstruct.settings_pages import AboutPage
+versions=[]
 def close_about():
- box=app.activeModalWidget();assert isinstance(box,QtWidgets.QMessageBox)
- assert APP_VERSION in box.text();box.accept()
+ box=app.activeModalWidget()
+ if isinstance(box,QtWidgets.QDialog):
+  page=box.findChild(AboutPage)
+  if page is not None and page.isVisible():
+   versions.append(page.version.text())
+  box.reject()
 QtCore.QTimer.singleShot(10,close_about)
 QtTest.QTest.keyClick(w,QtCore.Qt.Key_F1);app.processEvents()
+assert versions==[APP_VERSION]
 assert w.editor.snapshot is snapshot
 assert w.editor.source_session.identity_record()==identity and w.editor.resolver.selection_records()==choices
 assert w.editor.flow==flow
@@ -101,6 +109,8 @@ for _ in range(10):app.processEvents()
 assert w.collector.symbol_widget.sizePolicy().verticalPolicy()!=QtWidgets.QSizePolicy.Ignored
 assert w.collector.single_widget.sizePolicy().verticalPolicy()==QtWidgets.QSizePolicy.Ignored
 # Genuine overflow stays scrollable instead of clipping the active page.
+w.collector.symbol_widget.setMinimumHeight(w.tabs.widget(0).height()+160)
+for _ in range(10):app.processEvents()
 w.tabs.widget(0).ensureWidgetVisible(w.collector.symbol_widget.save_button)
 app.processEvents()
 assert w.tabs.widget(0).verticalScrollBar().maximum()>0

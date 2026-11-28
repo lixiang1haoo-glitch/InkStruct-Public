@@ -102,25 +102,13 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.detail = QtWidgets.QLabel("还没有字体。可导入字体包，或从已完成的生成结果制作字体。")
         self.detail.setWordWrap(True)
         layout.addWidget(self.detail)
-        actions = QtWidgets.QHBoxLayout()
-        self.actions = actions
-        layout.addLayout(actions)
-        self.buttons = [self.import_button, self.create_button]
-        self.selection_buttons = []
-        for name, fn in [
-            ("用于当前文档…", self.use),
-            ("导出字体包…", self.export_user),
-            ("完整验证", self.verify),
-        ]:
-            b = QtWidgets.QPushButton(name)
-            b.clicked.connect(fn)
-            actions.addWidget(b)
-            self.buttons.append(b)
-            self.selection_buttons.append(b)
-        self.use_button = self.selection_buttons[0]
+        self.use_button = QtWidgets.QPushButton("用于当前文档…")
         self.use_button.setObjectName("font_use_document")
-        self.use_button.setToolTip("先检查对当前文档的影响，再确认应用；不会自动重选旧文档的字形。")
-        actions.addStretch()
+        self.use_button.setMinimumWidth(self.use_button.fontMetrics().horizontalAdvance(self.use_button.text()) + 36)
+        self.use_button.setToolTip("先检查对当前文档的影响，再确认应用。")
+        self.use_button.clicked.connect(self.use)
+        self.selection_buttons = [self.use_button]
+        self.buttons = [self.import_button, self.create_button, self.use_button]
         self.publication = QtWidgets.QDialog(self)
         self.publication.setWindowTitle("制作字体包")
         self.publication.setModal(True)
@@ -676,11 +664,13 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             button.setEnabled(self.job is None and selected)
         if selected and hasattr(self, 'catalog'):
             data = self.catalog.get(self.selected().name, {})
-            if data.get('archived') or data.get('error') or not self.selected().is_file():
+            if data.get('archived') or data.get('error') or not self.metadata_for(self.selected()):
                 for button in self.selection_buttons:
                     button.setEnabled(False)
         if hasattr(self, 'more_button'):
             self.more_button.setEnabled(self.job is None)
+            self.refresh_button.setEnabled(self.job is None)
+            self.retry_button.setEnabled(self.job is None)
             self.folder_action.setEnabled(self.job is None and selected)
             self.rename_action.setEnabled(self.job is None and selected)
             self.archive_action.setEnabled(self.job is None and selected)
@@ -935,7 +925,10 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         except (ValueError, OSError, KeyError) as error:
             self.clear_font_details()
             if self.list.currentItem():
-                self.show_font_message('字体暂不可读取', str(error) + '\n原文件和管理记录保留，可从“更多操作”刷新列表后重试。')
+                self.font_title.setText(self.catalog.get(path.name, {}).get('alias') or path.stem)
+                self.font_header.show()
+                self.show_font_message('字体暂不可读取', str(error))
+                self.retry_button.show()
             else:
                 self.show_unselected_font()
         self.update_actions()
