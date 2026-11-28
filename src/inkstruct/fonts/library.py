@@ -70,6 +70,21 @@ def publish_copy(staged, target):
             raise ValueError("字体库中存在同一包 ID 的不同文件；原文件保留，请先核查。") from None
 
 
+def publish_exchange(staged, target, content_hash):
+    """Link a verified package into the library, or verify an existing equivalent."""
+    size = staged.stat().st_size
+    try:
+        os.link(staged, target)
+    except FileExistsError:
+        existing = FontPackage(target, verify_all=False)
+        if existing.manifest["content_hash"] != content_hash:
+            raise ValueError("统一字库发布身份冲突，已保留现有文件")
+        if file_digest(target) != file_digest(staged):
+            existing.verify()
+        return 0
+    return size
+
+
 class LocalFontConsent(ValueError):
     def __init__(self, count, content_hash):
         super().__init__("导入本机大容量字体需要确认")
@@ -148,16 +163,7 @@ def import_font(source, root, progress=lambda message: None, *, workers=None, in
         details = entry(font)
         progress("正在加入字体库…")
         if exchange_manifest(font.manifest):
-            added_bytes = 0
-            try:
-                os.link(staged, target)
-                added_bytes = target.stat().st_size
-            except FileExistsError:
-                existing = FontPackage(target, verify_all=False)
-                if existing.manifest["content_hash"] != font.manifest["content_hash"]:
-                    raise ValueError("统一字库发布身份冲突，已保留现有文件")
-                if file_digest(target) != file_digest(staged):
-                    existing.verify()
+            added_bytes = publish_exchange(staged, target, font.manifest["content_hash"])
         else:
             publish_copy(staged, target)
     # Removing the staging hard link changes ctime on Windows. Stamp the final
@@ -170,7 +176,7 @@ def import_font(source, root, progress=lambda message: None, *, workers=None, in
     return {
         "path": str(target),
         "entry": (fingerprint(target), *details),
-        "verification": (migration or stats), "source_verification": stats,
+        "verification": (migration or stats), "source_verification": stats, "content_hash": font.manifest["content_hash"],
         "verification_runtime": telemetry,
         "local_capacity": local,
         "original_path": str(original) if original else None, "migration": migration,

@@ -770,12 +770,17 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             except (ValueError, OSError) as error:
                 self.failed(str(error))
                 return
+        if isinstance(result, dict) and "import_entries" in result:
+            self.font_entries.update(result["import_entries"])
         if target and 'entry' in result:
             self.font_entries[str(Path(target))] = result['entry']
         if target and ('verification' in result or result.get('published') or result.get('verified')):
             try:
-                self.management.update(Path(target).name, verified_stamp=list(fingerprint(target)))
-                self.catalog.setdefault(Path(target).name, {})['verified_stamp'] = list(fingerprint(target))
+                for verified in result.get("import_entries", (target,)):
+                    name = Path(verified).name
+                    stamp = list(fingerprint(verified))
+                    self.management.update(name, verified_stamp=stamp)
+                    self.catalog.setdefault(name, {})['verified_stamp'] = stamp
             except (OSError, ValueError) as error:
                 self.catalog_error = str(error)
         self.refresh(target)
@@ -934,13 +939,37 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.update_actions()
 
     def import_font(self, *, include_dynamics=False):
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "导入字体", "", "InkStruct 字体 (*.inkfont)"
-        )
-        if not path:
+        if include_dynamics:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "导入字体", "", "InkStruct 字体 (*.inkfont)")
+            if path:
+                self.import_path(path, include_dynamics=True)
             return
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "导入字体", "", "字体文件 (*.inkfont *.gfont);;GFont 笔迹字体 (*.gfont);;InkStruct 字体 (*.inkfont)"
+        )
+        if not paths:
+            return
+        if all(Path(path).suffix.lower() == ".gfont" for path in paths):
+            from .gfont import import_gfonts
 
-        self.import_path(path, include_dynamics=include_dynamics)
+            merge = False
+            if len(paths) > 1:
+                box = QtWidgets.QMessageBox(self)
+                box.setWindowTitle("导入 GFont 字体")
+                box.setText(f"已选 {len(paths)} 套字体。分别加入字体库，或将同一字符的不同写法合并到一套字体中。")
+                separate = box.addButton("分别导入", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+                merged = box.addButton("合并为一套", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+                box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(separate)
+                box.exec()
+                if box.clickedButton() not in (separate, merged):
+                    return
+                merge = box.clickedButton() is merged
+            self.submit(lambda progress: import_gfonts(paths, self.root, progress, merge=merge))
+        elif len(paths) == 1:
+            self.import_path(paths[0])
+        else:
+            QtWidgets.QMessageBox.information(self, "导入字体", "请选择一个 .inkfont 文件，或一起选择多个 .gfont 文件。")
 
     def import_path(self, path, *, include_dynamics=False, approved_hash=None):
         def work(progress):

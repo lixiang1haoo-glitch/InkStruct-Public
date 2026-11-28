@@ -19,7 +19,7 @@ source=root/'original.inkfont'
 build_font(source,writer='fixture',name='test',symbols=recorded(root))
 source_bytes=source.read_bytes()
 w=ui.FontLibrary(root/'library');w.show();app.processEvents()
-QtWidgets.QFileDialog.getOpenFileName=lambda *a,**k:(str(source),'')
+QtWidgets.QFileDialog.getOpenFileNames=lambda *a,**k:([str(source)],'')
 errors=[]
 QtWidgets.QMessageBox.warning=lambda *a:errors.append(str(a[-1]))
 original=ui.FontPackage
