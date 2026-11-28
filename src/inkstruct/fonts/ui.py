@@ -22,7 +22,7 @@ from .publication_rules import PublicationRules
 class Signals(QtCore.QObject):
     completed = QtCore.Signal(object)
     failed = QtCore.Signal(str)
-    progress = QtCore.Signal(str)
+    progress = QtCore.Signal(object)
 
 
 class Job(QtCore.QRunnable):
@@ -211,7 +211,7 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.coverage_summary.setWordWrap(True)
         checking.addWidget(self.coverage_summary)
         self.check_progress = QtWidgets.QProgressBar()
-        self.check_progress.setRange(0, 0)
+        self.check_progress.setRange(0, 1)
         self.check_progress.setTextVisible(False)
         checking.addWidget(self.check_progress)
         checking.addStretch()
@@ -271,10 +271,11 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         if item is self.more_categories:
             self.more_expanded = item.isExpanded()
 
-    def show_check(self, message, *, busy=False):
+    def show_check(self, message):
         self.inventory.setCurrentIndex(0)
         self.coverage_summary.setText(message)
-        self.check_progress.setVisible(busy)
+        self.check_progress.setValue(0)
+        self.check_progress.setVisible(False)
 
     def open_publication(self):
         if self.job:
@@ -378,7 +379,7 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             self.publication_progress.clear()
             set_tone(self.publication_progress, "")
             if ready:
-                self.show_check("正在检查汉字批次与采集样本…", busy=True)
+                self.show_check("正在检查汉字批次与采集样本…")
             elif run and not Path(run).is_dir():
                 self.show_check("找不到汉字批次目录，请点击「更换批次」。")
             elif symbols and not Path(symbols).exists():
@@ -399,21 +400,39 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         groups = self.selected_publication_groups() if self.review is not None else None
         rules = self.rule_settings
 
-        def work(_):
+        def work(emit):
+            def progress(label, done, total):
+                if revision != self.review_revision:
+                    raise PublicationInputsChanged()
+                emit((label, done, total))
+
             stamp = reviewed_stamp
             try:
                 if stamp is None:
-                    stamp = publication_stamp(writer, run, symbols)
-                require_publication_stamp(writer, run, symbols, stamp)
-                result = review_selection(writer, run, symbols, name, groups, rules=rules, writer_links=self.writer_links)
-                require_publication_stamp(writer, run, symbols, stamp)
+                    stamp = publication_stamp(writer, run, symbols, progress=progress)
+                else:
+                    require_publication_stamp(writer, run, symbols, stamp, progress=progress)
+                result = review_selection(writer, run, symbols, name, groups, rules=rules,
+                                          writer_links=self.writer_links, progress=progress)
+                require_publication_stamp(writer, run, symbols, stamp, progress=progress)
                 return revision, inputs, stamp, groups, result, None
             except Exception as error:  # Carry the request identity with failures too.
                 return revision, inputs, stamp, groups, None, error
 
         job = self.review_job = Job(work)
+        def display_progress(value):
+            if revision != self.review_revision or self.review_job is not job:
+                return
+            label, done, total = value
+            self.coverage_summary.setText(f"{label} · {done:,} / {total:,}" if total else label)
+            self.check_progress.setVisible(total > 0)
+            if total:
+                self.check_progress.setRange(0, total)
+                self.check_progress.setValue(done)
+
+        job.signals.progress.connect(display_progress)
         job.signals.completed.connect(self.publication_reviewed)
-        self.show_check("正在检查汉字批次与采集样本…", busy=True)
+        self.show_check("正在检查汉字批次与采集样本…")
         self.publication_progress.clear()
         set_tone(self.publication_progress, "")
         self.update_actions()
@@ -615,7 +634,7 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.group_choices[key] = item.checkState(0) == QtCore.Qt.Checked
         self.review_revision += 1
         self.review_result = None
-        self.show_check("正在检查所选类别…", busy=True)
+        self.show_check("正在检查所选类别…")
         self.publication_progress.clear()
         self.update_actions()
         self.review_timer.start()

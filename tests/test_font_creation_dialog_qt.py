@@ -48,7 +48,7 @@ def test_checklist_sources_and_published_selection(app, tmp_path, monkeypatch):
     monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda *args: str(run))
     QtCore.QTimer.singleShot(30, choose_external)
     library.change_batch.click()
-    assert library.inventory.currentIndex() == 0 and library.check_progress.isVisible()
+    assert library.inventory.currentIndex() == 0 and "检查" in library.coverage_summary.text()
     assert not library.build_button.isEnabled()
 
     wait_for(library.build_button.isEnabled)
