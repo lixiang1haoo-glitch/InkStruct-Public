@@ -102,7 +102,8 @@ def batch_info(run, writer):
     return {"path": root, "characters": tuple(completed), "target": target, "date": date,
             "method": method, "status": status, "protocol": protocol,
             "failed": data.get("failed", []), "pending": pending,
-            "has_pool": "candidate_pool" in data}
+            "has_pool": "candidate_pool" in data, "categories": data.get("categories")
+            if data.get("schema") == "inkstruct_634_run_v1" else None}
 
 
 def batch_label(info):
@@ -304,7 +305,11 @@ def review_selection(writer, run, symbols, name, groups=None, *, rules=Publicati
     if batch and (groups is None or "han" in groups):
         for char in counted(batch["characters"], "检查汉字候选", progress):
             count = 1
-            if batch["has_pool"]:
+            if batch.get("categories") is not None:
+                count = sum(kind in rules.generation_categories for kind in batch["categories"][char])
+                if not count:
+                    continue
+            elif batch["has_pool"]:
                 row = _read(batch["path"] / writer / f"{ord(char):04X}.json")
                 count = row.get("total_candidate_count", row.get("candidate_count", 1))
                 if type(count) is not int or not 1 <= count <= MAX_CANDIDATES:

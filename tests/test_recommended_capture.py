@@ -10,20 +10,18 @@ from inkstruct.structures import StructureRepository
 
 
 def test_cumulative_goals_keep_the_issued_order_and_legacy_sizes():
-    historical = Path(__file__).resolve().parents[1] / "configs/collection/research_v1/historical400.csv"
-    with historical.open(encoding="utf-8-sig", newline="") as stream:
-        characters = [row["character"] for row in csv.DictReader(stream)]
+    from inkstruct.v634.recommend import recorded_order
+    characters = recorded_order()
     stages = recording_stages()
-    assert [len(stage.entries) for stage in stages.values()] == [32, 100, 400]
+    assert [len(stage.entries) for stage in stages.values()] == [150, 450, 950]
     for stage in stages.values():
         assert [char for char, _, _ in stage.entries] == characters[:len(stage.entries)]
         assert all((copies, index) == (1, i) for i, (_, copies, index) in enumerate(stage.entries))
         assert stage.source == CUMULATIVE_PREFIX + stage.key
-    assert [stage_size(SOURCE_PREFIX + key) for key in stages] == [32, 68, 300]
-    assert [stage_size(stage.source) for stage in stages.values()] == [32, 100, 400]
-    structures = StructureRepository()
-    assert [sum(len(structures.get(c).strokes) for c, _, _ in stage.entries)
-            for stage in stages.values()] == [285, 961, 4178]
+    assert [stage_size(SOURCE_PREFIX + key) for key in ("starter32","add68","add300")] == [32, 68, 300]
+    assert [stage_size(stage.source) for stage in stages.values()] == [150, 450, 950]
+    assert len(set(characters)) == 950
+    assert set(characters) <= set(StructureRepository().characters())
 
 
 def test_unified_creation_cumulative_missing_legacy_resume_and_import(tmp_path):
@@ -48,7 +46,7 @@ han, symbol = window.single_widget, window.symbol_widget
 catalog = han._capture_catalog
 writer_a, writer_b = catalog.create_writer("甲"), catalog.create_writer("乙")
 stages = recording_stages()
-first, second, third, fourth = [e[0] for e in stages["starter32"].entries[:4]]
+first, second, third, fourth = [e[0] for e in stages["components150"].entries[:4]]
 
 def specimen(char, writer, name, *, stored_writer=None, bad=False, no_ink=False):
     strokes, tick = [], 0
@@ -89,18 +87,18 @@ def pump(predicate):
 
 dialog=CaptureTaskDialog(han)
 pump(lambda:dialog.job is None)
-for key,count in (("starter32",31),("add68",99),("add300",399)):
+for key,count in (("components150",149),("components450",449),("components950",949)):
     dialog.select_stage(key)
     assert len(dialog.entries)==count and dialog.start.isEnabled()
     assert first not in [c for c,_,_ in dialog.entries]
     assert dialog.counts["existing"].text()=="1 字"
 dialog.select_preview(True)
-assert dialog.preview.count()==400
+assert dialog.preview.count()==950
 dialog.reject()
 dialog.dispose()
 assert not catalog.tasks()
 
-legacy_entries=tuple((c,n,i) for i,(c,n,_) in enumerate(stages["add68"].entries[32:]))
+legacy_entries=tuple((c,n,i) for i,(c,n,_) in enumerate(stages["components150"].entries[32:100]))
 old=CollectionTask.create("旧 68 字任务",SOURCE_PREFIX+"add68",writer_a,legacy_entries)
 repo=TaskRepository(catalog.root)
 repo.save(old)
@@ -122,12 +120,12 @@ def accept_new():
     if modal.job is not None:
         QtCore.QTimer.singleShot(10,accept_new)
         return
-    modal.select_stage("add68")
+    modal.select_stage("components450")
     modal.start.click()
 
 QtCore.QTimer.singleShot(0,accept_new)
 han.new_task_button.click()
-assert len(han.task.items)==99 and han.progress_bar.maximum()==99 and han.progress_bar.value()==0
+assert len(han.task.items)==449 and han.progress_bar.maximum()==449 and han.progress_bar.value()==0
 new_id=han.task.task_id
 assert han.task.source!=old.source
 han.pause_task()
@@ -138,8 +136,8 @@ han.pause_task()
 han.choose_writer(writer_b)
 dialog=CaptureTaskDialog(han)
 pump(lambda:dialog.job is None)
-dialog.select_stage("starter32")
-assert len(dialog.entries)==31 and dialog.entries[0][0]==first
+dialog.select_stage("components150")
+assert len(dialog.entries)==149 and dialog.entries[0][0]==first
 dialog.reject()
 dialog.dispose()
 
@@ -174,14 +172,14 @@ pump(lambda:symbol.task is not None)
 assert symbol.task.task_id==symbol_id
 symbol.pause_task()
 assert legacy_sample.read_bytes()==original_sample and old_path.read_bytes()==old_bytes
-for char,_,_ in stages["add68"].entries:
+for char,_,_ in stages["components450"].entries:
     specimen(char,writer_a,f"complete-{ord(char):04X}")
 han.choose_writer(writer_a)
 complete=CaptureTaskDialog(han)
 pump(lambda:complete.job is None)
 assert complete.entries==() and not complete.start.isEnabled()
-assert complete.counts["target"].text()=="100 字"
-assert complete.counts["existing"].text()=="100 字"
+assert complete.counts["target"].text()=="450 字"
+assert complete.counts["existing"].text()=="450 字"
 complete.reject()
 complete.dispose()
 assert len(catalog.tasks())==3

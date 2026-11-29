@@ -25,6 +25,8 @@ class PublicationRules:
     enabled: frozenset[RuleKey] = frozenset()
     families: tuple[tuple[str, bool], ...] = ()
 
+    generation_categories: frozenset[str] = frozenset({"R", "P"})
+
     def allows(self, key: RuleKey, *, confirmed=False):
         if key in self.disabled:
             return False

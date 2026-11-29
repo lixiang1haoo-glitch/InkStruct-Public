@@ -17,7 +17,7 @@ from .symbol_tasks import TASK_GROUPS
 
 
 class CaptureTaskDialog(QtWidgets.QDialog):
-    def __init__(self, widget, *, path=None, stage_key="add68"):
+    def __init__(self, widget, *, path=None, stage_key="components450"):
         super().__init__(widget)
         self.owner = widget
         self.catalog = widget._capture_catalog
@@ -112,6 +112,11 @@ class CaptureTaskDialog(QtWidgets.QDialog):
         form.addRow("TXT / CSV 空份数", self.repeats)
         import_layout.addLayout(form)
         self.sources.addTab(imported, "导入 TXT/CSV")
+        self.supplement = None
+        if self.kind == "han":
+            from .supplement_ui import SupplementPlan
+            self.supplement = SupplementPlan(self)
+            self.sources.addTab(self.supplement, "字体补录")
         column.addWidget(self.sources)
 
         preview_row = QtWidgets.QHBoxLayout()
@@ -172,6 +177,8 @@ class CaptureTaskDialog(QtWidgets.QDialog):
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         root.addWidget(self.buttons)
+        if self.supplement:
+            self.supplement.changed.connect(self.update_plan)
         self.sources.currentChanged.connect(self.source_changed)
         self.repeats.valueChanged.connect(self.read_file)
         self.name.textChanged.connect(self.update_plan)
@@ -183,6 +190,8 @@ class CaptureTaskDialog(QtWidgets.QDialog):
         self.update_plan()
 
     def default_name(self):
+        if self.sources.currentIndex() == 2:
+            return "字体补录"
         if self.sources.currentIndex() == 1:
             return self.file_path.stem if self.file_path else "导入字表采集"
         return f"推荐汉字采集 · {len(self.stage.entries)} 字目标" if self.kind == "han" else "标点与扩展采集"
@@ -214,6 +223,8 @@ class CaptureTaskDialog(QtWidgets.QDialog):
 
     def writer_changed(self, writer):
         self.writer = writer
+        if self.supplement:
+            self.supplement.invalidate()
         self.cancel_scan.set()
         self.missing = self.symbol_inventory = None
         self.scan_error = ""
@@ -274,7 +285,7 @@ class CaptureTaskDialog(QtWidgets.QDialog):
 
         self.cancel_scan = Event()
         catalog, writer, kind = self.catalog, self.writer, self.kind
-        stage = self.stages.get("add300")
+        stage = self.stages.get("components950")
         structures = self.owner.structures if kind == "han" else None
         cancelled = self.cancel_scan.is_set
 
@@ -357,6 +368,8 @@ class CaptureTaskDialog(QtWidgets.QDialog):
 
     def dispose(self):
         self.disposing = True
+        if self.supplement:
+            self.supplement.cancel.set()
         self.cancel_scan.set()
         if self.job is None:
             self.deleteLater()
@@ -374,6 +387,11 @@ class CaptureTaskDialog(QtWidgets.QDialog):
                 groups, selected = selector.selection_entries()
                 all_entries = (*selected, *((char, 0, groups.index(group)) for group, char in selector.reuse))
                 ready = self.symbol_inventory is not None
+            elif self.sources.currentIndex() == 2:
+                all_entries = self.supplement.entries
+                if not all_entries:
+                    raise ValueError("请选择字体包并生成补录字表")
+                ready = bool(self.writer)
             elif imported:
                 all_entries = tuple(self.file_entries)
                 ready = bool(self.writer)
@@ -391,6 +409,10 @@ class CaptureTaskDialog(QtWidgets.QDialog):
                     (capture_character(char), TASK_GROUPS[groups[index]][2]), {}
                 )) >= count for char, count, index in all_entries)
                 self.source, self.entries = selector.plan((groups, selected))
+            elif self.sources.currentIndex() == 2:
+                check_capture_paths(self.catalog.task_root(self.kind), self.writer)
+                self.entries = all_entries
+                self.source = self.supplement.source
             elif imported:
                 check_capture_paths(self.catalog.task_root(self.kind), self.writer)
                 self.entries = all_entries
@@ -405,7 +427,7 @@ class CaptureTaskDialog(QtWidgets.QDialog):
                 raise ValueError("此目标均已有合格样本，无需新建任务。")
         except (OSError, ValueError) as error:
             problem = (self.writers_error or "请先选择或新建书写者") if not self.writer else str(error)
-        if self.writer and not self.scan_error and not (self.kind == "han" and imported):
+        if self.writer and not self.scan_error and not (self.kind == "han" and self.sources.currentIndex() != 0):
             waiting = self.missing is None if self.kind == "han" else self.symbol_inventory is None
             if waiting:
                 status = "正在核对已有样本…"

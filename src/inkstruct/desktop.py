@@ -128,27 +128,12 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.method.setObjectName("generation_method")
             for key, label in METHODS.items():
                 self.method.addItem(label, key)
-            info = QtWidgets.QLabel("ⓘ")
-            info.setToolTip("v6.3.1：独立实现的连笔生成，兼容现有 v6.3 档案。\n"
-                "v6.3 exp：在 v6.2 的分笔规则上增加连笔供体。\n"
-                "v6.2 exp：增加竖弯钩、止部关键笔语义准入与不兼容来源重试，保留真实原笔迹。\n"
-                "作者来源完整的字可按所选上限保留多份真实供体候选，制作字体后按出现位置稳定选样。\n"
-                "v6.1 exp：参考修正、完整部件、受限关键笔替换及作者单笔回退；保留完整来源轨迹与缺口。\n"
-                "沿用跨字生成规则，排除同字供体；未通过来源筛选处保留参考替代并警告。\n"
-                "v4 adaptive：固定自适应融合配置；没有可靠逐笔来源记录时按来源未知提示。\n"
-                "开始生成时自动检查样本，并为所选方法准备档案。每次生成创建新批次。")
-            method_row = QtWidgets.QHBoxLayout()
-            method_row.addWidget(compact_field(self.method))
-            method_row.addWidget(info)
-            method_row.addStretch()
+            self.method.hide()
             form.addRow("作者", compact_field(self.writer, maximum=340))
             form.addRow("样本目录", row)
             form.addRow("样本与档案", self.sample_summary)
             form.addRow("", self.sample_notice)
-            form.addRow("生成方式", method_row)
-            connected_hint = QtWidgets.QLabel("v6.3 和 v6.3.1 支持连笔。请在采集页开启「允许汉字连笔」。")
-            connected_hint.setWordWrap(True)
-            form.addRow("", connected_hint)
+            form.addRow("生成方式", QtWidgets.QLabel("6.3.4 · 整字与部件回放"))
             self.same_character = QtWidgets.QCheckBox("优先使用已录同字")
             self.same_character.setObjectName("sameCharacterConnected")
             self.same_character.setChecked(True)
@@ -202,7 +187,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.parallelism.addItem('高并行（按本机资源）', 'max')
             self.parallelism.setToolTip(
                 f'自动模式最多 4 进程，高并行最多 {MAX_WORKERS} 进程。实际并发受目标字数、CPU 和可用内存限制。'
-                '进程不可用时保留完成结果并串行恢复。v4 使用串行。'
+                '进程不可用时保留完成结果并串行恢复。'
             )
             generation_form.addRow('计算方式', compact_field(self.parallelism))
             self.candidate_preferences = QtCore.QSettings("InkStruct", "Generation")
@@ -214,7 +199,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.candidate_limit.setSuffix(" 份")
             self.candidate_limit.setValue(self.preferred_candidate_limit())
             self.candidate_limit.setToolTip(
-                "v6.2 和 v6.3 系列支持多候选。实际份数取决于真实来源和完整检查；"
+                "优先保留作者原录和完整部件候选。实际份数取决于真实来源和完整检查；"
                 "增加上限会增加尝试次数、生成时间和包体。"
             )
             generation_form.addRow("每字成品上限", compact_field(self.candidate_limit))
@@ -225,7 +210,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             score_options = QtWidgets.QHBoxLayout()
             self.source_score = QtWidgets.QCheckBox("计算来源分")
             self.source_score.setObjectName("generation_source_score")
-            self.source_score.setToolTip("按标准笔位的来源计分。v4 缺少逐笔来源记录。")
+            self.source_score.setToolTip("按候选的笔迹来源计分。")
             self.diversity_score = QtWidgets.QCheckBox("计算多样性分")
             self.diversity_score.setObjectName("generation_diversity_score")
             self.diversity_score.setToolTip("按默认排版实际可轮换的不同字形数计分。")
@@ -458,16 +443,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
         def update_candidate_hint(self):
             from .generation_variants import candidate_attempt_limit
 
-            method = self.method.currentData()
-            if method not in MULTI_CANDIDATE_METHODS:
-                self.candidate_hint.setText("当前生成方式只保留 1 份主字形。v6.2 和 v6.3 系列支持多候选。")
-            elif self.candidate_limit.value() == 1:
-                self.candidate_hint.setText("每字只保留 1 份。" + ("有合格连笔时优先使用。" if method in CONNECTED_METHODS else ""))
-            else:
-                attempts = candidate_attempt_limit(self.candidate_limit.value())
-                self.candidate_hint.setText(
-                    f"数量包含原主字形；每字最多 {attempts} 次方案尝试，不足时保留实际合格份数。"
-                )
+            self.candidate_hint.setText("制作字体包时可分别选择整字回放、纯部件、混合和仅参考字形。")
 
         def refresh(self):
             self.publish_button.setEnabled(bool(self.last_generated_run) and not self.busy)
@@ -630,7 +606,9 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
                 self.target_summary.setToolTip(str(origin.get("path") or identity.get("path") or ""))
             if "output" in value:
                 scores = value.get("scores", {})
-                lines = []
+                counts = value.get("categories", {})
+                lines = [" · ".join(f"{label} {counts.get(code, 0)} 字" for code, label in
+                         (("R","整字回放"),("P","纯部件"),("M","混合"),("S","仅参考")))] if counts else []
                 if "source_score" in scores:
                     lines.append(f"来源分 {scores['source_score']:.2f} · 整字回放 {scores['replayed_count']} 字")
                 if "diversity_score" in scores:

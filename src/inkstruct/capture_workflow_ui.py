@@ -599,7 +599,7 @@ class CaptureLifecycleMixin:
     def configure_han_task(self, path=None):
         self.new_capture_task(path=path)
 
-    def new_capture_task(self, _checked=False, *, path=None, stage_key="add68"):
+    def new_capture_task(self, _checked=False, *, path=None, stage_key="components450"):
         from .capture_task_dialog import CaptureTaskDialog
 
         try:

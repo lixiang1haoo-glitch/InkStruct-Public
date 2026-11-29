@@ -220,6 +220,19 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.contents.itemCollapsed.connect(self.remember_expansion)
         self.inventory.addWidget(self.contents)
 
+        self.generation_choices = {}
+        self.generation_filter = QtWidgets.QWidget()
+        category_row = QtWidgets.QHBoxLayout(self.generation_filter)
+        category_row.setContentsMargins(0, 0, 0, 0)
+        category_row.addWidget(QtWidgets.QLabel("6.3.4 入包字形"))
+        for code, label in (("R", "整字回放"), ("P", "纯部件"), ("M", "混合"), ("S", "仅参考字形")):
+            choice = QtWidgets.QCheckBox(label)
+            choice.setChecked(code in {"R", "P"})
+            self.generation_choices[code] = choice
+            category_row.addWidget(choice)
+            choice.toggled.connect(self.invalidate_publication)
+        category_row.addStretch()
+        layout.addWidget(self.generation_filter)
         self.options = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(self.options)
         self.options_toggle = section(layout, "更多制作选项", self.options)
@@ -331,6 +344,11 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         if self.run.text():
             menu.addAction("不加入汉字批次", self.run.clear)
 
+    def selected_rules(self):
+        from dataclasses import replace
+        return replace(self.rule_settings, generation_categories=frozenset(
+            key for key, box in self.generation_choices.items() if box.isChecked()))
+
     def publication_inputs(self):
         return tuple(field.text().strip() for field in (self.writer, self.run, self.symbols, self.name))
 
@@ -386,7 +404,7 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         revision = self.attempted_review = self.review_revision
         reviewed_stamp = self.review_stamp
         groups = self.selected_publication_groups() if self.review is not None else None
-        rules = self.rule_settings
+        rules = self.selected_rules()
 
         def work(emit):
             def progress(label, done, total):
@@ -689,6 +707,10 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.build_button.setEnabled(idle and self.review_result is not None and bool(self.name.text().strip())
                                      and bool(self.review_result["coverage"]))
         self.rules_button.setEnabled(idle and self.review_result is not None)
+        batch = (self.review_result or {}).get("batch") or {}
+        if self.review_result is not None or not self.run.text():
+            self.generation_filter.setVisible(batch.get("categories") is not None)
+        self.generation_filter.setEnabled(self.job is None)
         for fields in (self.publication_fields, self.materials, self.options):
             fields.setEnabled(self.job is None)
         self.contents.setEnabled(self.review is not None and self.job is None)
@@ -1005,7 +1027,7 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         writer, run, symbols, name = inputs
         kind, stamp = self.kind.currentData(), self.review_stamp
         groups, expected = self.review_groups, self.review_result["coverage"]
-        rules = self.rule_settings
+        rules = self.selected_rules()
         count = sum(expected.values())
         local = self.local_capacity.isChecked() or count > exchange_codec.MAX_CANDIDATES
         if local and not self.confirm_local(count):

@@ -93,6 +93,10 @@ def generated_records(run, writer, *, character=None):
     protocol = _read(root / "protocol.json")
     characters = protocol["characters"]
     selected = characters if character is None else (character,) if character in characters else ()
+    if protocol.get("schema") == "inkstruct_634_run_v1":
+        from ..v634.workflow import records
+        yield from records(root, writer, protocol, selected)
+        return
     yield from protocol_records(root, writer, protocol, selected, include_sources=character is not None)
 
 
@@ -155,6 +159,9 @@ def protocol_records(root, writer, protocol, characters, *, include_sources=Fals
 
 
 def make_generated(glyph, row, payload, protocol):
+    if protocol and protocol.get("schema") == "inkstruct_634_run_v1":
+        from ..v634.workflow import adapt
+        return adapt(glyph)
     if payload.get("grouped") or (protocol and protocol.get("schema_version") == "inkstruct_v63_grouped_run_v1"):
         from ..v63_package import make_grouped
         return make_grouped(glyph)
@@ -296,7 +303,7 @@ def make_generated(glyph, row, payload, protocol):
 
 def font_candidate_priority(summary):
     whole_replay = summary.get("generation_mode") == "same_character" and "v63_standard_slots" in summary
-    priority = 0 if summary["source_kind"] == "recorded" or whole_replay else 1
+    priority = 0 if summary["source_kind"] == "recorded" or whole_replay or summary.get("generation_category") == "R" else 1
     if (summary.get("symbol_construction", {}).get("rule") == "hbar-from-h-and-minus"
             and summary["symbol_construction"]["sources"][1]["character"] == "-"):
         priority += 1
@@ -650,6 +657,8 @@ def build_font(
         if run:
             for glyph, row, payload, protocol in generated_records(run, writer):
                 t, m, s = make_generated(glyph, row, payload, protocol)
+                if s.get("generation_category") and s["generation_category"] not in rules.generation_categories:
+                    continue
                 append(
                     t,
                     m,
