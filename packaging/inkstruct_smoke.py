@@ -831,7 +831,7 @@ def verify_large_fonts(window, out, wait, paths):
 
     workflow = window.generator.centralWidget()
     count = workflow.candidate_limit
-    assert workflow.method.currentData() == 'v634' and count.minimum() == 1 and count.maximum() == 64
+    assert workflow.method.currentData() == 'v636' and count.minimum() == 1 and count.maximum() == 64
     window.tabs.setCurrentIndex(1)
     for value, attempts in ((8, 32), (64, 256)):
         count.setValue(value)
@@ -841,11 +841,11 @@ def verify_large_fonts(window, out, wait, paths):
     assert not count.isEnabled() and count.value() == 64
     workflow.busy = False
     workflow.refresh()
-    assert workflow.method.count() == 1 and count.isEnabled()
+    assert workflow.method.count() == 2 and count.isEnabled()
     window.generator.grab().save(str(out / 'candidate-64.png'))
     count.setValue(8)
     workflow.candidate_preferences.sync()
-    emit('candidate-controls', counts=[8, 64], method='v634', busy_lock=True, generation_started=False)
+    emit('candidate-controls', counts=[8, 64], method='v636', busy_lock=True, generation_started=False)
 
     checked = []
     for index, path in enumerate(paths, 1):
@@ -1596,7 +1596,7 @@ def verify_windows_style(window, app, out, wait, font_path=None):
         window.close()
 
 
-def verify_v634(window, out, wait):
+def verify_v636(window, out, wait):
     from inkstruct.application import database_path
     from inkstruct.generation_workflow import GenerationWorkflow, read, write
     from inkstruct.fonts.core import FontPackage
@@ -1608,12 +1608,30 @@ def verify_v634(window, out, wait):
     from inkstruct.v634.recommend import recommend
 
     widget = window.generator.centralWidget()
-    assert widget.method.count() == 1 and widget.method.currentData() == 'v634'
+    assert widget.method.count() == 2 and widget.method.itemData(1) == 'v636-strict' and widget.method.currentData() == 'v636'
     assert widget.same_character.isChecked()
     database = database_path()
     repo = StructureRepository(database)
-    source = out / 'samples'
-    writer = 'fixture'
+    from struct import pack
+    from unittest.mock import patch
+    from inkstruct.capture_management import CaptureCatalog
+    from inkstruct.sample_library_ui import SampleLibraryPage
+
+    # Start at the same sample library menu as a migrating GFont user.
+    catalog = CaptureCatalog(out / 'imported-samples')
+    panel = SampleLibraryPage(catalog, '', window)
+    wait(lambda: panel.job is None)
+    specimen = out / 'recorded.gfont'
+    specimen.write_bytes(pack(">IH", 3, 0) + pack(">I", 4) + bytes(6) + pack(">IIHI", 650, 1, 0, 1)
+                         + pack(">HI4fI2B", ord("一"), 4, -235, -235, 235, -235, 2, 0, 1))
+    select = next(action for action in panel.import_button.menu().actions() if 'GFont' in action.text())
+    with patch.object(QtWidgets.QFileDialog, 'getOpenFileName', return_value=(str(specimen), "")), \
+         patch.object(QtWidgets.QMessageBox, 'exec', return_value=QtWidgets.QMessageBox.StandardButton.Yes):
+        select.trigger()
+        wait(lambda: panel.job is None and bool(panel.writer.text()))
+    writer = panel.writer.text()
+    source = catalog.task_root('han') / 'samples' / writer
+    assert len(list(source.glob('*/*.json'))) == 1
     characters = '明林休'
     for character in characters:
         graph = repo.get(character)
@@ -1636,14 +1654,15 @@ def verify_v634(window, out, wait):
                   'capture': {'canvas_width': 100, 'canvas_height': 100}, 'strokes': strokes})
 
     service = GenerationWorkflow(window.workspace, database)
-    target = characters + '林林相森木非'
-    result = service.generate(writer, source, 'v634', target, candidate_limit=4, preparation=lambda *_: None)
+    target = characters + '一林林相森木非'
+    result = service.generate(writer, source, 'v636', target, candidate_limit=4, preparation=lambda *_: None)
     assert not result['failed_count'] and result['completed_count'] == len(set(target))
     run = Path(result['output'])
     batch = next(b for b in batch_history(service.root/'outputs') if b['path']==run)
     assert list(inspect_candidates(batch, '明'))[0][1][0].raw_order == 1
+    assert read(run / 'protocol.json')['categories']['一'][0] == 'R'
     accepted = {}
-    for kinds in ('RP','RPMS'):
+    for kinds in ('RP','RPAMS'):
         rules = PublicationRules(generation_categories=frozenset(kinds))
         file = out / (kinds + '.inkfont')
         review = review_selection(writer,run,None,kinds,rules=rules)
@@ -1652,7 +1671,7 @@ def verify_v634(window, out, wait):
         assert review['coverage'] == candidate_coverage(font.records,font.provenance)
         assert all(p['generation_category'] in kinds for p in font.provenance.values())
         accepted[kinds] = len(font.records)
-    assert accepted['RP'] < accepted['RPMS'] and set(result['categories']) == set('RPMS')
+    assert accepted['RP'] < accepted['RPAMS'] and set(result['categories']) <= set('RPAMS')
     from inkstruct.capture_task_dialog import CaptureTaskDialog
     from inkstruct.capture_management import CaptureCatalog
     owner = QtWidgets.QWidget(window)
@@ -1674,8 +1693,8 @@ def verify_v634(window, out, wait):
         task.dispose()
     extra = recommend(font, 8)
     assert len(set(extra)) == 8 and not set(characters).intersection(extra)
-    return dict(app_version=APP_VERSION, frozen=bool(getattr(sys,'frozen',False)), method='6.3.4',
-                categories=result['categories'], review_matches_package=accepted, supplement=extra)
+    return dict(app_version=APP_VERSION, frozen=bool(getattr(sys,'frozen',False)), method='6.3.6',
+                categories=result['categories'], sample_library_gfont_replay=True, review_matches_package=accepted, supplement=extra)
 
 
 def verify_score_replay(batch, output):
@@ -1709,7 +1728,7 @@ def main():
     parser.add_argument('--candidate-check', action='store_true')
     parser.add_argument('--math-settings-check', action='store_true')
     parser.add_argument('--windows-style-check', action='store_true')
-    parser.add_argument('--v634-check', action='store_true')
+    parser.add_argument('--v636-check', action='store_true')
     parser.add_argument('--large-font-check', action='store_true')
     parser.add_argument('--large-font', action='append', type=Path, default=[])
     parser.add_argument('--experience-resources', type=Path)
@@ -1725,12 +1744,12 @@ def main():
         parser.error('--math-settings-check is separate from the other checks')
     if args.experience_resources is not None:
         if any((args.font, args.samples, args.generation_profile, args.candidate_check, args.math_settings_check,
-                args.windows_style_check, args.v634_check, args.large_font_check, args.large_font, args.export_only)):
+                args.windows_style_check, args.v636_check, args.large_font_check, args.large_font, args.export_only)):
             parser.error('--experience-resources is a separate manual import check')
-    elif args.v634_check:
+    elif args.v636_check:
         if any((args.font, args.samples, args.generation_profile, args.candidate_check, args.math_settings_check,
                 args.windows_style_check, args.large_font_check, args.large_font, args.export_only)):
-            parser.error('--v634-check is a separate synthetic generation check')
+            parser.error('--v636-check is a separate synthetic generation check')
     elif args.windows_style_check:
         if sys.platform != "win32" or any((args.samples, args.generation_profile,
                                            args.candidate_check, args.math_settings_check,
@@ -1753,7 +1772,7 @@ def main():
         parser.error('--font and --samples are required unless --generation-profile is supplied')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    if (args.large_font_check or args.math_settings_check or args.windows_style_check or args.v634_check
+    if (args.large_font_check or args.math_settings_check or args.windows_style_check or args.v636_check
             or args.experience_resources):
         # Recovery files must be private too, not only Qt preferences/workspace.
         os.environ['INKSTRUCT_LAYOUT_PREVIEW_HOME'] = str(out / 'private')
@@ -1801,9 +1820,9 @@ def main():
             time.sleep(0.01)
         raise AssertionError((notices, w.editor.status.text()))
 
-    if args.v634_check:
+    if args.v636_check:
         try:
-            result = verify_v634(w, out, wait)
+            result = verify_v636(w, out, wait)
             (out / 'verification.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
         finally:
             w.close()
@@ -1982,9 +2001,9 @@ def main():
     # Both pipelines start from real captures, using the actual UI worker handlers.
     workflow = w.generator.centralWidget()
     assert [workflow.method.itemData(i) for i in range(workflow.method.count())] == [
-        "v634"
+        "v636", "v636-strict"
     ]
-    assert workflow.method.currentData() == "v634"
+    assert workflow.method.currentData() == "v636"
     assert not workflow.generate_button.isEnabled()
     workflow.writer.setText(args.writer)
     workflow.samples.setText(str(args.samples))
@@ -2001,7 +2020,7 @@ def main():
     from inkstruct.assets.resolver import AssetResolver
     from inkstruct.document.editing import SourceSession
     generation_reports = {}
-    for method in ("v634",):
+    for method in ("v636",):
         workflow.method.setCurrentIndex(workflow.method.findData(method))
         assert workflow.generate_button.isEnabled(), workflow.log.toPlainText()
         workflow.last_generated_run = None
@@ -2035,7 +2054,7 @@ def main():
     # User default is independent of last selection or old settings.
     from inkstruct.desktop import main as generator
     fresh = generator(["check"], create_only=True, workspace=out/"fresh", database=None)
-    assert fresh.centralWidget().method.currentData() == "v634"
+    assert fresh.centralWidget().method.currentData() == "v636"
     fresh.close()
     # Exercise the real library handler, including the worker-to-UI summary.
     original_picker = QtWidgets.QFileDialog.getOpenFileNames
@@ -2300,7 +2319,7 @@ def main():
         "preview_companion_process": True,
         "preview_cache_within_budget": editor.canvas.preview_cache.weight <= editor.canvas.preview_cache.max_weight,
         "generation": generation_reports,
-        "default_generation_method": "v634",
+        "default_generation_method": "v636",
         "source_font": str(args.font),
         "input_and_paste": True,
         "frozen_document_exact": True,

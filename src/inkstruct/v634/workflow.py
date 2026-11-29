@@ -38,6 +38,7 @@ def build_archive(writer, batch, repo, folder, cancelled=lambda: False, *, metho
                 id=raw.sample_id,
                 digest=raw.source_sha256,
                 pressure=raw.pressure_available,
+                timing=raw.capture.get("timing_available") is not False,
                 strokes=strokes,
             )
         )

@@ -111,6 +111,17 @@ def read_glyphs(path):
     return size, declared, glyphs
 
 
+def decode_strokes(coords, ops, units):
+    """Convert GFont coordinates to baseline-relative em, preserving pen lifts."""
+    strokes = []
+    for op, (x, y) in zip(ops, struct.iter_unpack(">ff", coords), strict=True):
+        if not op:
+            strokes.append([])
+        strokes[-1].append([0.5 + x / units, y / units])
+    codec.trajectory_shape({"strokes": strokes})
+    return strokes
+
+
 def convert(paths, destination, progress):
     index, members = {}, {}
     points = 0
@@ -136,13 +147,7 @@ def convert(paths, destination, progress):
                     if not ops or not codec.valid_character(char):
                         continue
                     usable = True
-                    strokes = []
-                    for op, (x, y) in zip(ops, struct.iter_unpack(">ff", coords)):
-                        if not op:
-                            strokes.append([])
-                        strokes[-1].append([0.5 + x / units, y / units])
-                    payload = {"strokes": strokes}
-                    codec.trajectory_shape(payload)
+                    payload = {"strokes": decode_strokes(coords, ops, units)}
                     raw = codec.encode(payload)
                     cid = codec.digest(ord(char).to_bytes(2, "big") + raw)[:48]
                     candidates = index.setdefault(char, [])

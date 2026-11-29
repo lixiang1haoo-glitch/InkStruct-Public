@@ -208,6 +208,7 @@ class SampleLibraryPage(QtWidgets.QWidget):
         self.import_button = QtWidgets.QPushButton('导入样本')
         menu = QtWidgets.QMenu(self.import_button)
         menu.addAction('采集包、旧 ZIP 或 JSON…', lambda: self.pick_import(False))
+        menu.addAction('GFont 手写样本…', self.pick_gfont)
         menu.addAction('样本目录…', lambda: self.pick_import(True))
         self.import_button.setMenu(menu)
         heading.addWidget(self.refresh_button)
@@ -865,6 +866,11 @@ class SampleLibraryPage(QtWidgets.QWidget):
         if path:
             self.preview_import(path)
 
+    def pick_gfont(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, '导入 GFont 手写样本', '', 'GFont v3/v5 (*.gfont)')
+        if path:
+            self.preview_import(path)
+
     def preview_import(self, path):
         if self.job is not None:
             return
@@ -887,10 +893,13 @@ class SampleLibraryPage(QtWidgets.QWidget):
         box = QtWidgets.QMessageBox(self)
         box.setWindowTitle('核对样本及书写者归属')
         box.setTextFormat(QtCore.Qt.PlainText)
-        box.setText(f'来源书写者 {bundle.name}（{bundle.writer}）\n原始样本书写者 {origins}\n'
+        source_label = (f'GFont 文件 {bundle.name}\n'
+                        if bundle.samples and bundle.samples[0].value.get('capture', {}).get('source_format') == 'gfont'
+                        else f'来源书写者 {bundle.name}（{bundle.writer}）\n原始样本书写者 {origins}\n')
+        box.setText(source_label +
                     f'目标书写者 {target}\n\n新增 {len(review.new)} · 重复 {len(review.duplicates)}'
                     f' · 冲突 {len(review.conflicts)}\n\n确认新增样本均由目标书写者录制。重复和冲突项会跳过。'
-                    f'{legacy_hint}')
+                    f'{legacy_hint}' + ''.join('\n' + notice for notice in bundle.notices))
         headings = (('新增', (item.row for item in review.new)), ('重复', review.duplicates), ('冲突', review.conflicts))
         box.setDetailedText('\n'.join(f'{label} · {row.character} · {row.writer} · {row.sample_id}'
                                       for label, rows in headings for row in rows))

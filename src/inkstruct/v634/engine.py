@@ -180,7 +180,8 @@ def render(char, kind, groups):
             for j, (x, y) in enumerate(xy):
                 point = {"x": float(x), "y": float(y)}
                 if raw:
-                    point["t_ms"] = clock + max(0, raw[j][3] - raw[0][3])
+                    if sample.get("timing", True):
+                        point["t_ms"] = clock + max(0, raw[j][3] - raw[0][3])
                     if sample["pressure"]:
                         point["pressure"] = raw[j][2]
                 points.append(point)
@@ -193,7 +194,7 @@ def render(char, kind, groups):
                     points=points,
                     dynamic_origin={
                         "pressure": "inherited" if sample and sample["pressure"] else "absent",
-                        "time": "inherited_retimed" if sample else "absent",
+                        "time": "inherited_retimed" if sample and sample.get("timing", True) else "absent",
                         "pen_state": "absent",
                     },
                 )

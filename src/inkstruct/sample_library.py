@@ -116,6 +116,7 @@ class CaptureBundle:
     writer: str
     name: str
     samples: tuple[BundleSample, ...]
+    notices: tuple[str, ...] = ()
 
 
 def bundle_sample(raw, path):
@@ -235,6 +236,9 @@ def open_bundle(path):
 def open_source(path):
     """Read the versioned bundle, or a single-writer legacy JSON/ZIP/directory."""
     path = Path(path)
+    if path.is_file() and path.suffix.lower() == '.gfont':
+        from .gfont_samples import open_gfont_samples
+        return open_gfont_samples(path)
     if path.suffix.lower() == '.inkcapture':
         return open_bundle(path)
     if path.is_file() and is_zipfile(path):

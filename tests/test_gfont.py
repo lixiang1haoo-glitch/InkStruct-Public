@@ -117,3 +117,49 @@ def test_batch_publish_error_rolls_back_only_new_fonts(tmp_path, monkeypatch):
         load(paths, root)
     assert list(root.glob("*.inkfont")) == [original]
     assert original.read_bytes() == before
+
+@pytest.mark.parametrize("version", [3, 5])
+def test_gfont_sample_library_to_author_font(tmp_path, version):
+    from inkstruct.capture_management import CaptureCatalog
+    from inkstruct.sample_library import open_source, SampleLibrary, inventory
+    from inkstruct.samples import scan_samples
+    from inkstruct.structures import build_database
+    from inkstruct.generation_workflow import GenerationWorkflow
+    from inkstruct.fonts.importer import build_font
+
+    path = source(tmp_path / "我的样本.gfont", version)
+    original = path.read_bytes()
+    bundle = open_source(path)
+    library = SampleLibrary(CaptureCatalog(tmp_path / "catalog"))
+    review = library.review(bundle, "")
+    assert review.create_writer and len(review.new) == 3
+    assert library.import_confirmed(bundle, "", review) == 3
+    writer = review.writer
+    moved = path.rename(tmp_path / "renamed.gfont")
+    assert len(library.review(open_source(moved), writer).duplicates) == 3
+    assert moved.read_bytes() == original
+    rows, errors = inventory(library.catalog, writer)
+    assert not errors and sorted(r.kind for r in rows) == ["han", "symbol", "symbol"]
+    folder = library.catalog.task_root("han") / "samples" / writer
+    samples, errors, _ = scan_samples(folder, writer)
+    assert not errors and len(samples) == 1 and not samples[0].pressure_available
+    db = tmp_path / "structures.db"
+    import json
+    graphics, dictionary = tmp_path / "graphics", tmp_path / "dictionary"
+    graphics.write_text(json.dumps(dict(character="一", strokes=[""], medians=[[[100,500],[850,500]]])), encoding="utf8")
+    dictionary.write_text(json.dumps(dict(character="一", decomposition="一", radical="一", matches=[[]])), encoding="utf8")
+    build_database(graphics, dictionary, db, source_version="fixture")
+    flow = GenerationWorkflow(tmp_path / "gen", db)
+    result = flow.generate(writer, folder, "v636", "一", candidate_limit=1, preparation=lambda *_: None)
+    font = tmp_path / "result.inkfont"
+    assert result["completed_count"] == 1 and set(result["categories"]) == {"R"}
+    build_font(font, writer=writer, run=Path(result["output"]), name="原录")
+    package = FontPackage(font)
+    assert {rec["generation_category"] for rec in package.provenance.values()} == {"R"}
+    glyph, = package.glyphs()
+    assert glyph.strokes[0][0][0] < glyph.strokes[0][-1][0]
+    from inkstruct.fonts.importer import generated_records
+    [(candidate, _, _, _)] = list(generated_records(Path(result["output"]), writer, character="一"))
+    for stroke in candidate["strokes"]:
+        assert stroke["dynamic_origin"]["time"] == stroke["dynamic_origin"]["pressure"] == "absent"
+        assert all("t_ms" not in point and "pressure" not in point for point in stroke["points"])
