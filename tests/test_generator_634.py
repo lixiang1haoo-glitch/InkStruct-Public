@@ -52,7 +52,7 @@ def test_reject_mislabeled_reference():
 
 
 def test_supplement_prefers_direct_and_companion_coverage():
-    assert set(METHODS) == {"v634"}
+    assert set(METHODS) == {"v636", "v636-strict", "v634"}
     assert len(catalog()) == 6866
     font = SimpleNamespace(
         records=[dict(character="的", candidate_id="one")],

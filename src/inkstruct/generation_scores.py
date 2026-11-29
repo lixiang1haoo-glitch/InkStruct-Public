@@ -57,7 +57,7 @@ def _score_block(characters):
     root, writer, protocol, source, diversity, stop = _worker_config
     if protocol is None:
         records = (record for ch in characters for record in generated_records(root, writer, character=ch))
-    elif protocol.get("schema") == "inkstruct_634_run_v1":
+    elif protocol.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1"}:
         from .v634.workflow import records as candidates634
         records = candidates634(root,writer,protocol,characters)
     else:

@@ -103,7 +103,7 @@ def batch_info(run, writer):
             "method": method, "status": status, "protocol": protocol,
             "failed": data.get("failed", []), "pending": pending,
             "has_pool": "candidate_pool" in data, "categories": data.get("categories")
-            if data.get("schema") == "inkstruct_634_run_v1" else None}
+            if data.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1"} else None}
 
 
 def batch_label(info):

@@ -224,10 +224,10 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.generation_filter = QtWidgets.QWidget()
         category_row = QtWidgets.QHBoxLayout(self.generation_filter)
         category_row.setContentsMargins(0, 0, 0, 0)
-        category_row.addWidget(QtWidgets.QLabel("6.3.4 入包字形"))
-        for code, label in (("R", "整字回放"), ("P", "纯部件"), ("M", "混合"), ("S", "仅参考字形")):
+        category_row.addWidget(QtWidgets.QLabel("入包字形"))
+        for code, label in (("R", "整字回放"), ("P", "纯部件"), ("A","原录含单笔"), ("M", "混合"), ("S", "仅参考字形")):
             choice = QtWidgets.QCheckBox(label)
-            choice.setChecked(code in {"R", "P"})
+            choice.setChecked(code in {"R", "P", "A"})
             self.generation_choices[code] = choice
             category_row.addWidget(choice)
             choice.toggled.connect(self.invalidate_publication)

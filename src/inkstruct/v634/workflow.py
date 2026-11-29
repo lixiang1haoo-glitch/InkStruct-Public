@@ -19,7 +19,7 @@ from .engine import Engine
 CATEGORIES = {"R": "整字回放", "P": "纯部件", "M": "混合", "S": "仅参考字形"}
 
 
-def build_archive(writer, batch, repo, folder, cancelled=lambda: False):
+def build_archive(writer, batch, repo, folder, cancelled=lambda: False, *, method="v634"):
     def check():
         if cancelled():
             raise InterruptedError("已取消建档")
@@ -43,14 +43,22 @@ def build_archive(writer, batch, repo, folder, cancelled=lambda: False):
         )
     if not samples:
         raise ValueError("没有包含有效笔迹的样本。")
-    bank, roots = extract(samples, Structures(repo), check)
+    if method in {"v636", "v636-strict"}:
+        from ..v636.archive import build
+
+        archive = build(samples, Structures(repo), check, strict=method == "v636-strict")
+    else:
+        bank, roots = extract(samples, Structures(repo), check)
+        archive = dict(samples=samples, roots=roots, bank=bank)
+    archive["writer"] = writer
+    version = "6.3.6" if method in {"v636", "v636-strict"} else "6.3.4"
     folder.mkdir(parents=True)
-    path = folder / "author634.json.gz"
+    path = folder / f"author{method[1:]}.json.gz"
     with gzip.open(path, "wb", compresslevel=2) as file:
-        file.write(encoded(dict(writer=writer, samples=samples, roots=roots, bank=bank)))
+        file.write(encoded(archive))
     record = dict(
-        method="v634",
-        workflow_version="6.3.4",
+        method=method,
+        workflow_version=version,
         index_sha256=batch["index_sha256"],
         database_sha256=sha256_file(repo.path),
         effective_donors=len(samples),
@@ -60,7 +68,8 @@ def build_archive(writer, batch, repo, folder, cancelled=lambda: False):
     )
     write(folder / "application-build.json", record)
     return record, dict(
-        profile=str(path), message=f"建档完成 · {len(samples)} 份原录 · {len(bank)} 个可复用部件"
+        profile=str(path),
+        message=f"建档完成 · {len(samples)} 份原录 · {len(archive['bank'])} 个可复用部件",
     )
 
 
@@ -69,6 +78,10 @@ def load_engine(repo, writer, profile):
         archive = json.load(file)
     if archive["writer"] != writer:
         raise ValueError("档案作者不符")
+    if profile.get("method") in {"v636", "v636-strict"}:
+        from ..v636.engine import Engine as AuthorEngine
+
+        return AuthorEngine(repo, archive)
     return Engine(repo, archive)
 
 
@@ -85,7 +98,9 @@ def compute(engine, char, limit, replay):
         unique = {}
         for candidate in candidates:
             adapt(candidate)
-            key = sha(encoded([[(p["x"], p["y"]) for p in s["points"]] for s in candidate["strokes"]]))
+            key = sha(
+                encoded([[(p["x"], p["y"]) for p in s["points"]] for s in candidate["strokes"]])
+            )
             unique.setdefault(key, candidate)
         data = gzip.compress(encoded(list(unique.values())), compresslevel=2, mtime=0)
         return data, [c["category"] for c in unique.values()], None
@@ -139,14 +154,28 @@ def results(repo, writer, profile, chars, limit, replay, workers, cancelled):
         yield char, compute(engine, char, limit, replay)
 
 
-def run(output, writer, requested, repo, profile, progress, cancelled, manifest, limit, replay, workers=1):
+def run(
+    output,
+    writer,
+    requested,
+    repo,
+    profile,
+    progress,
+    cancelled,
+    manifest,
+    limit,
+    replay,
+    workers=1,
+):
     output.mkdir(parents=True)
     write(output / "target-manifest.json", manifest)
     info = dict(
-        schema="inkstruct_634_run_v1",
+        schema="inkstruct_636_run_v1"
+        if profile.get("method") in {"v636", "v636-strict"}
+        else "inkstruct_634_run_v1",
         writers=[writer],
-        method="6.3.4",
-        version="6.3.4",
+        method=profile.get("workflow_version", "6.3.4"),
+        version=profile.get("workflow_version", "6.3.4"),
         characters=[],
         requested_characters=requested,
         failed=[],
@@ -181,7 +210,11 @@ def run(output, writer, requested, repo, profile, progress, cancelled, manifest,
     attempted = set(info["characters"]) | {row["character"] for row in info["failed"]}
     info["pending"] = [c for c in requested if c not in attempted]
     info["status"] = (
-        "cancelled" if info["pending"] else "completed_with_errors" if info["failed"] else "completed"
+        "cancelled"
+        if info["pending"]
+        else "completed_with_errors"
+        if info["failed"]
+        else "completed"
     )
     write(output / "protocol.json", info)
     result = dict(
@@ -216,7 +249,10 @@ def records(root, writer, protocol, characters):
             yield (
                 candidate,
                 None,
-                {"stroke_sources": candidate["sources"], "legacy_source_hash": sha(encoded(candidate))},
+                {
+                    "stroke_sources": candidate["sources"],
+                    "legacy_source_hash": sha(encoded(candidate)),
+                },
                 protocol,
             )
 
@@ -226,14 +262,28 @@ def adapt(candidate):
     if len(strokes) != len(sources) or any(s["order"] != i for i, s in enumerate(sources, 1)):
         raise ValueError("字形来源与笔迹数不符")
     refs = [s["order"] for s in sources if s["kind"] == "reference"]
-    author = [s["order"] for s in sources if s["kind"] == "author_complete_component"]
+    version = candidate.get("version", "6.3.4")
+    singles = [
+        s["order"] for s in sources if s["kind"] == "author_single_stroke" and version == "6.3.6"
+    ]
+    author = [
+        s["order"]
+        for s in sources
+        if s["kind"] == "author_complete_component" or s["order"] in singles
+    ]
     kind = candidate["category"]
     if kind == "R":
         valid = len(author) == len(strokes) and all(
             s["character"] == char and s["path"] == "root" for s in sources
         )
     elif kind == "P":
-        valid = len(author) == len(strokes) and len({tuple(s["slots"]) for s in sources}) >= 2
+        valid = (
+            len(author) == len(strokes)
+            and not singles
+            and (version == "6.3.6" or len({tuple(s["slots"]) for s in sources}) >= 2)
+        )
+    elif kind == "A":
+        valid = bool(singles) and len(author) == len(strokes)
     elif kind == "M":
         valid = bool(refs and author)
     else:
@@ -250,12 +300,16 @@ def adapt(candidate):
     )
     summary = dict(
         source_kind="generated",
-        author_source_status="reference_only" if kind == "S" else "partial" if kind == "M" else "complete",
+        author_source_status="reference_only"
+        if kind == "S"
+        else "partial"
+        if kind == "M"
+        else "complete",
         task_status="completed",
         protocol_status="valid",
         review_status="unreviewed",
-        generation_version="6.3.4",
-        generation_method="6.3.4",
+        generation_version=version,
+        generation_method=version,
         generation_mode="same_character" if kind == "R" else "cross_character",
         generation_category=kind,
         component_keys=sorted({s["component"] for s in sources if s["component"]}),

@@ -93,7 +93,7 @@ def generated_records(run, writer, *, character=None):
     protocol = _read(root / "protocol.json")
     characters = protocol["characters"]
     selected = characters if character is None else (character,) if character in characters else ()
-    if protocol.get("schema") == "inkstruct_634_run_v1":
+    if protocol.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1"}:
         from ..v634.workflow import records
         yield from records(root, writer, protocol, selected)
         return
@@ -159,7 +159,7 @@ def protocol_records(root, writer, protocol, characters, *, include_sources=Fals
 
 
 def make_generated(glyph, row, payload, protocol):
-    if protocol and protocol.get("schema") == "inkstruct_634_run_v1":
+    if protocol and protocol.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1"}:
         from ..v634.workflow import adapt
         return adapt(glyph)
     if payload.get("grouped") or (protocol and protocol.get("schema_version") == "inkstruct_v63_grouped_run_v1"):

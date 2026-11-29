@@ -38,7 +38,7 @@ count = f.candidate_limit
 assert count.minimum() == 1 and count.maximum() == MAX_CANDIDATES == 64
 assert count.objectName() == 'generation_candidate_limit'
 assert count.sizeHint().width() <= count.width() < 150
-assert f.method.isHidden() and f.parallelism.width() < 300
+assert not f.method.isHidden() and f.parallelism.width() < 300
 assert f.writer.width() <= 340 and f.samples.width() > f.writer.width()
 w.resize(620, 820)
 app.processEvents()
@@ -70,7 +70,7 @@ else:
     f.busy = False
     f.refresh()
     assert count.isEnabled()
-    assert f.method.count() == 1 and f.method.currentData() == 'v634'
+    assert f.method.count() == 2 and f.method.currentData() == 'v636'
     assert count.isEnabled() and count.value() == 8
     from inkstruct.generation_targets import target_manifest
     f.completed({'message':'已选字表','target_manifest':target_manifest('孔正','孔正')})
@@ -80,7 +80,7 @@ else:
     count.setValue(12)
     pending.pop()()
     assert calls[-1][1]['candidate_limit'] == 8
-    assert f.method.count() == 1 and f.method.currentData() == 'v634'
+    assert f.method.count() == 2 and f.method.currentData() == 'v636'
     count.setValue(1)
     assert count.value()==1
     count.setValue(MAX_CANDIDATES)

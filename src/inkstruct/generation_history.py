@@ -78,7 +78,7 @@ def inspect_candidates(batch, character):
         data = protocol or {}
         version = str(data.get("version") or glyph.get("generator") or "未记录")
         sources = payload.get("stroke_sources") or (row or {}).get("stroke_sources") or []
-        if data.get("schema") == "inkstruct_634_run_v1":
+        if data.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1"}:
             strokes = [StrokeSource(tuple(str(i+1) for i in origin["slots"]), xy(stroke["points"]),
                                     "整字回放" if glyph["category"] == "R" else source_kind(origin["kind"]),
                                     origin["character"], origin["sample_id"], origin["source_sha256"],

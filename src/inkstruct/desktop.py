@@ -7,7 +7,7 @@ from datetime import datetime
 from importlib.util import find_spec
 from pathlib import Path
 
-from .generation_workflow import CONNECTED_METHODS, METHODS, MULTI_CANDIDATE_METHODS, GenerationWorkflow, identity, resources
+from .generation_workflow import CONNECTED_METHODS, MULTI_CANDIDATE_METHODS, GenerationWorkflow, identity, resources
 
 
 def _qt():
@@ -126,14 +126,14 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.sample_notice.hide()
             self.method = QtWidgets.QComboBox()
             self.method.setObjectName("generation_method")
-            for key, label in METHODS.items():
-                self.method.addItem(label, key)
-            self.method.hide()
+            self.method.addItem("原录优先（宽松）", "v636")
+            self.method.addItem("严格判定", "v636-strict")
+            self.method.setToolTip("严格判定只使用证据较充分的部件和单笔，可能增加参考笔画。")
             form.addRow("作者", compact_field(self.writer, maximum=340))
             form.addRow("样本目录", row)
             form.addRow("样本与档案", self.sample_summary)
             form.addRow("", self.sample_notice)
-            form.addRow("生成方式", QtWidgets.QLabel("6.3.4 · 整字与部件回放"))
+            form.addRow("6.3.6 生成方式", self.method)
             self.same_character = QtWidgets.QCheckBox("优先使用已录同字")
             self.same_character.setObjectName("sameCharacterConnected")
             self.same_character.setChecked(True)
@@ -443,7 +443,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
         def update_candidate_hint(self):
             from .generation_variants import candidate_attempt_limit
 
-            self.candidate_hint.setText("制作字体包时可分别选择整字回放、纯部件、混合和仅参考字形。")
+            self.candidate_hint.setText("制作字体包时可分别选择整字回放、纯部件、含作者单笔的零参考字形、混合和仅参考字形。")
 
         def refresh(self):
             self.publish_button.setEnabled(bool(self.last_generated_run) and not self.busy)
@@ -608,7 +608,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
                 scores = value.get("scores", {})
                 counts = value.get("categories", {})
                 lines = [" · ".join(f"{label} {counts.get(code, 0)} 字" for code, label in
-                         (("R","整字回放"),("P","纯部件"),("M","混合"),("S","仅参考")))] if counts else []
+                         (("R","整字回放"),("P","纯部件"),("A","原录含单笔"),("M","混合"),("S","仅参考")))] if counts else []
                 if "source_score" in scores:
                     lines.append(f"来源分 {scores['source_score']:.2f} · 整字回放 {scores['replayed_count']} 字")
                 if "diversity_score" in scores:

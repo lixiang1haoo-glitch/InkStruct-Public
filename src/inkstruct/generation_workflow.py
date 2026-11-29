@@ -16,18 +16,19 @@ from pathlib import Path
 
 from .samples import sha256_file
 
-METHODS = {"v634": "6.3.4"}
+METHODS = {"v636": "6.3.6", "v636-strict": "6.3.6", "v634": "6.3.4"}
+ARCHIVE_METHODS = frozenset(METHODS)
 VERSION = "desktop-corrected-v61-20261014.1"
 V62_VERSION = "desktop-semantic-v62-20261020.1"
 V63_VERSION = "desktop-connected-v63-2"
-CONNECTED_METHODS = {"v63", "v631", "v634"}
+CONNECTED_METHODS = {"v63", "v631", "v634", "v636", "v636-strict"}
 MULTI_CANDIDATE_METHODS = {"v62", *CONNECTED_METHODS}
 SOURCE_METHODS = {"v61", *MULTI_CANDIDATE_METHODS}
 
 
 def workflow_version(method):
-    if method == "v634":
-        return "6.3.4"
+    if method in METHODS:
+        return METHODS[method]
     if method == "v631":
         # v6.3.1 preserves the layout of both split and connected profiles.
         return V63_VERSION
@@ -155,7 +156,7 @@ class GenerationWorkflow:
             result["import"] = True
             if not self.database.is_file():
                 raise ValueError("结构库缺失，请重新安装完整应用。")
-            if method != "v634" and method in SOURCE_METHODS and not all(p.is_file() for p in corrections()):
+            if method not in ARCHIVE_METHODS and method in SOURCE_METHODS and not all(p.is_file() for p in corrections()):
                 raise ValueError("参考修正资源缺失，请重新安装完整应用。")
             result["start"] = True
             state = self.state(writer, source)
@@ -217,7 +218,7 @@ class GenerationWorkflow:
                     and profile.get("workflow_version") == workflow_version(method)
                     and path.is_file() and sha256_file(path) == profile.get("sha256")
                     and sha256_file(self.database) == profile.get("database_sha256")
-                    and (method == "v634" or method not in CONNECTED_METHODS or connected_profile_valid(profile))):
+                    and (method in ARCHIVE_METHODS or method not in CONNECTED_METHODS or connected_profile_valid(profile))):
                 notify("沿用档案", str(path))
                 return profile
         else:
@@ -240,7 +241,7 @@ class GenerationWorkflow:
         notify("建档完成", result["message"] + " " + result["profile"])
         return profile
 
-    def import_samples(self, writer, source, method="v634"):
+    def import_samples(self, writer, source, method="v636"):
         report = self._import_batch(writer, source, method)
         write(self.state_path(writer, source), {"import": report, "profiles": {}})
         return {"message": f"导入 {report['accepted_count']} 份样本；跳过 {report['rejected_count']} 个文件。", "report": str(Path(report['index']).with_name('import_report.json'))}
@@ -266,9 +267,9 @@ class GenerationWorkflow:
         if sha256_file(Path(batch["index"])) != batch["index_sha256"]:
             raise ValueError("导入样本索引已改变，请重新导入后建档。")
         repo = StructureRepository(self.database)
-        if method == "v634":
+        if method in ARCHIVE_METHODS:
             from .v634.workflow import build_archive
-            return build_archive(writer, batch, repo, self.root / "profiles" / identity(), cancelled)
+            return build_archive(writer, batch, repo, self.root / "profiles" / identity(), cancelled, method=method)
         index = Path(batch["index"])
         profile, path = build_profile(writer, index, repo,
                                       self.root / "profiles" / identity(),
@@ -357,7 +358,7 @@ class GenerationWorkflow:
             completed_characters = result.get("completed_characters", "")
         else:
             output = self.root / "outputs" / run_id
-            if method == "v634":
+            if method in ARCHIVE_METHODS:
                 from .v634.workflow import run
                 result = run(output, writer, requested, repository, profile, progress, cancelled,
                              manifest, candidate_limit, same_character, workers)

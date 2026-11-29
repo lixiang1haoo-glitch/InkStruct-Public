@@ -32,7 +32,7 @@ def recorded_order():
 
 def package_evidence(font):
     categories, components = {}, set()
-    rank = {"R": 4, "P": 3, "M": 2, "U": 1, "S": 0}
+    rank = {"R": 5, "P": 4, "A": 3, "M": 2, "U": 1, "S": 0}
     for row in font.records:
         if not row.get("enabled", True):
             continue
@@ -65,7 +65,7 @@ def recommend(font, count, recorded=(), cancelled=lambda: False):
     # Missing glyphs and reference-only glyphs have full direct value. Partial and
     # unclassified historical candidates still benefit from guaranteed whole replay.
     weights = {
-        c: max(1, row[0]) * ({"M": 0.70, "U": 0.45}.get(kinds.get(c), 1.0))
+        c: max(1, row[0]) * ({"M": 0.70, "U": 0.45, "A": 0.30}.get(kinds.get(c), 1.0))
         for c, row in rows.items()
         if c not in already and kinds.get(c) != "P"
     }
