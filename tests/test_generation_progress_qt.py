@@ -78,7 +78,7 @@ def assert_fill_boundary():
     scale = raster.devicePixelRatio()
     for y, fill in [(area.top() + 5, "#d7ebd0"), (area.bottom() - 3, "#248b40")]:
         assert raster.pixelColor(round((boundary - 3) * scale), round(y * scale)) == QtGui.QColor(fill)
-        assert raster.pixelColor(round((boundary + 3) * scale), round(y * scale)) == QtGui.QColor("#f6faf6")
+        assert raster.pixelColor(round((boundary + 3) * scale), round(y * scale)) == graph.palette().base().color()
 
 assert_label_alignment()
 assert_fill_boundary()

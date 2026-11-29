@@ -40,25 +40,25 @@ def test_missing_index_and_method_specific_state_do_not_enable_generation(tmp_pa
     db = tmp_path / 'structure'
     db.write_bytes(b'db')
     flow = GenerationWorkflow(tmp_path/'work', db)
-    assert list(METHODS) == ['v63', 'v62', 'v61', 'v4', 'v631']
-    ready = flow.readiness('alice', str(source), 'v4')
+    assert list(METHODS) == ['v634']
+    ready = flow.readiness('alice', str(source), 'v634')
     assert ready['import'] and ready['start'] and not ready['profile'] and not ready['generate']
     with pytest.raises(ValueError, match='导入'):
-        flow.build_profile('alice', str(source), 'v4')
-    assert not flow.readiness('../other', str(source), 'v4')['import']
+        flow.build_profile('alice', str(source), 'v634')
+    assert not flow.readiness('../other', str(source), 'v634')['import']
     index = tmp_path/'index.jsonl'
     index.write_text('{}\n')
     profile = tmp_path/'profile.json'
     profile.write_text('{}')
     state = {'import': {'index': str(index), 'index_sha256': sha256_file(index), 'accepted_count': 1},
-             'profiles': {'v4': {'path': str(profile), 'workflow_version': VERSION,
+             'profiles': {'v634': {'path': str(profile), 'workflow_version': '6.3.4',
                                 'index_sha256': sha256_file(index)}}}
     write(flow.state_path('alice', source), state)
-    assert flow.readiness('alice', str(source), 'v4')['generate']
+    assert flow.readiness('alice', str(source), 'v634')['generate']
     assert not flow.readiness('alice', str(source), 'v61')['generate']
     index.unlink()
-    assert not flow.readiness('alice', str(source), 'v4')['generate']
-    assert not flow.readiness('alice', str(source), 'v4')['profile']
+    assert not flow.readiness('alice', str(source), 'v634')['generate']
+    assert not flow.readiness('alice', str(source), 'v634')['profile']
 
 
 def test_import_is_immutable_and_invalidates_profiles(tmp_path):
@@ -70,13 +70,13 @@ def test_import_is_immutable_and_invalidates_profiles(tmp_path):
                                    {'x':80,'y':30,'pressure':.5,'t_ms':50}]}]}
     (source/'one.json').write_text(json.dumps(sample))
     flow = GenerationWorkflow(tmp_path/'work', tmp_path/'no-db')
-    flow.import_samples('alice', str(source), 'v4')
+    flow.import_samples('alice', str(source), 'v634')
     state = flow.state('alice', source)
     old = Path(state['import']['index'])
     before = old.read_bytes()
-    state['profiles'] = {'v4': {'pretend': 'old'}}
+    state['profiles'] = {'v634': {'pretend': 'old'}}
     write(flow.state_path('alice', source), state)
-    flow.import_samples('alice', str(source), 'v4')
+    flow.import_samples('alice', str(source), 'v634')
     new = flow.state('alice', source)
     assert new['import']['index'] != str(old) and old.read_bytes() == before
     assert not new['profiles']
@@ -99,13 +99,13 @@ def test_sample_change_status_and_failed_update_keep_successful_pair(tmp_path, m
                 {"message": "ready"})
 
     monkeypatch.setattr(flow, "_build_profile", profile)
-    flow.update_samples("alice", source, "v4")
+    flow.update_samples("alice", source, "v634")
     old = flow.state("alice", source)
-    status = flow.sample_status("alice", source, "v4")
+    status = flow.sample_status("alice", source, "v634")
     assert not status["changed"] and status["imported"] == status["donors"] == 1
     moved = path.with_name("moved.json")
     path.rename(moved)
-    assert flow.sample_status("alice", source, "v4", status)["changed"]
+    assert flow.sample_status("alice", source, "v634", status)["changed"]
     sample["strokes"][0]["points"][0]["x"] += 1
     moved.write_text(json.dumps(sample), encoding="utf-8")
 
@@ -114,20 +114,20 @@ def test_sample_change_status_and_failed_update_keep_successful_pair(tmp_path, m
 
     monkeypatch.setattr(flow, "_build_profile", fail)
     with pytest.raises(ValueError, match="建档失败"):
-        flow.update_samples("alice", source, "v4")
+        flow.update_samples("alice", source, "v634")
     assert flow.state("alice", source) == old
     assert Path(old["import"]["index"]).is_file()
-    assert Path(old["profiles"]["v4"]["path"]).is_file()
+    assert Path(old["profiles"]["v634"]["path"]).is_file()
     foreign = {**sample, "writer_id": "bob"}
     path.write_text(json.dumps(foreign), encoding="utf-8")
-    assert flow.sample_status("alice", source, "v4", status)["foreign"] == ["bob"]
+    assert flow.sample_status("alice", source, "v634", status)["foreign"] == ["bob"]
     with pytest.raises(ValueError, match="包含其他书写者"):
-        flow.update_samples("alice", source, "v4")
+        flow.update_samples("alice", source, "v634")
     assert flow.state("alice", source) == old
     monkeypatch.setattr(flow, "_build_profile", profile)
     path.unlink()
-    flow.update_samples("alice", source, "v4")
-    assert not flow.sample_status("alice", source, "v4")["changed"]
+    flow.update_samples("alice", source, "v634")
+    assert not flow.sample_status("alice", source, "v634")["changed"]
     assert flow.state("alice", source)["import"]["index"] != old["import"]["index"]
 
 
@@ -146,7 +146,7 @@ def test_generation_prepares_only_what_changed(tmp_path, monkeypatch):
     flow = GenerationWorkflow(tmp_path / "work", db)
     stages, used_profiles = [], []
 
-    def build(writer, method, batch):
+    def build(writer, method, batch, cancelled):
         path = tmp_path / f"{len(stages)}-{method}.json"
         write(path, {"method": method})
         return ({"path": str(path), "sha256": sha256_file(path), "index_sha256": batch["index_sha256"],
@@ -159,10 +159,10 @@ def test_generation_prepares_only_what_changed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(flow, "_build_profile", build)
     monkeypatch.setattr(generation_workflow, "corrections", lambda: [])
-    monkeypatch.setattr(generation_workflow, "generate_v61", generate)
+    monkeypatch.setattr("inkstruct.v634.workflow.run", generate)
     monkeypatch.setattr(structures, "StructureRepository", lambda path: SimpleNamespace(characters=lambda: ["一"]))
 
-    def start(method="v62", cancelled=lambda: False):
+    def start(method="v634", cancelled=lambda: False):
         return flow.generate("alice", source, method, "一",
                              preparation=lambda stage, _: stages.append(stage), cancelled=cancelled)
 
@@ -174,11 +174,15 @@ def test_generation_prepares_only_what_changed(tmp_path, monkeypatch):
     assert stages == ["核对样本", "沿用档案", "生成字形"]
     assert flow.state("alice", source) == first and used_profiles[0] == used_profiles[1]
     stages.clear()
-    start("v61")
+    # An older archive version reuses the source index and rebuilds the profile.
+    path = flow.state_path("alice", source)
+    state = flow.state("alice", source)
+    state["profiles"]["v634"]["workflow_version"] = "old"
+    write(path, state)
+    start()
     assert stages == ["核对样本", "建档", "建档完成", "生成字形"]
     previous = flow.state("alice", source)
     assert previous["import"] == first["import"]
-    assert set(previous["profiles"]) == {"v61", "v62"}
 
     write(source / "two.json", {**sample, "sample_id": "two"})
     with monkeypatch.context() as patch:
@@ -219,9 +223,9 @@ from inkstruct.generation_targets import target_manifest
 app=QtWidgets.QApplication([])
 w=main(['check'], create_only=True, workspace=Path(sys.argv[1]), database=Path(sys.argv[1])/'no-db')
 f=w.centralWidget()
-assert [f.method.itemData(i) for i in range(f.method.count())] == ['v63', 'v62', 'v61', 'v4', 'v631']
-assert f.method.currentData()=='v63'
-assert 'v6.3 和 v6.3.1 支持连笔' in ''.join(x.text() for x in f.findChildren(QtWidgets.QLabel))
+assert [f.method.itemData(i) for i in range(f.method.count())] == ['v634']
+assert f.method.currentData()=='v634'
+assert '6.3.4 · 整字与部件回放' in ''.join(x.text() for x in f.findChildren(QtWidgets.QLabel))
 assert f.candidate_limit.isEnabled()
 assert f.same_character.isChecked()
 assert not f.source_score.isChecked() and not f.diversity_score.isChecked()
@@ -256,9 +260,9 @@ panel.record({'scored_count': 32, 'score_total': 80})
 assert '已评分 32 / 80 字' == panel.detail.text()
 panel.finish({'completed_count':80,'requested_count':80,'failed_count':0,'scoring_status':'cancelled'})
 assert '评分未完成' in panel.heading.text()
-f.method.setCurrentIndex(1)
+assert f.method.isHidden()
 fresh=main(['check'], create_only=True, workspace=Path(sys.argv[1]))
-assert fresh.centralWidget().method.currentData()=='v63'
+assert fresh.centralWidget().method.currentData()=='v634'
 QtCore.QThreadPool.globalInstance().waitForDone()
 '''
     result = subprocess.run([sys.executable, '-c', code, str(tmp_path)], env={**os.environ,'QT_QPA_PLATFORM':'offscreen'}, capture_output=True, text=True, timeout=15, check=False)

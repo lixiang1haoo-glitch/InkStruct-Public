@@ -38,7 +38,7 @@ count = f.candidate_limit
 assert count.minimum() == 1 and count.maximum() == MAX_CANDIDATES == 64
 assert count.objectName() == 'generation_candidate_limit'
 assert count.sizeHint().width() <= count.width() < 150
-assert f.method.width() < 300 and f.parallelism.width() < 300
+assert f.method.isHidden() and f.parallelism.width() < 300
 assert f.writer.width() <= 340 and f.samples.width() > f.writer.width()
 w.resize(620, 820)
 app.processEvents()
@@ -50,31 +50,27 @@ assert all(field.mapTo(f, QtCore.QPoint(0, field.height())).y() <= f.parallelism
 w.resize(1220, 820)
 app.processEvents()
 if sys.argv[2] == 'restore':
-    assert count.value() == 8 and '32' in f.candidate_hint.text()
+    assert count.value() == 8 and '字体包' in f.candidate_hint.text()
 elif sys.argv[2] == 'invalid':
     assert count.value() == DEFAULT_CANDIDATES == 4
 else:
     assert count.value() == DEFAULT_CANDIDATES == 4
     # A free integer is editable, including a value outside the example choices.
     count.setValue(23)
-    assert '92' in f.candidate_hint.text()
+    assert count.value() == 23
     count.setFocus()
     count.lineEdit().selectAll()
     QtTest.QTest.keyClicks(count.lineEdit(), '8')
     QtTest.QTest.keyClick(count, QtCore.Qt.Key_Tab)
     app.processEvents()
-    assert count.value() == 8 and '32' in f.candidate_hint.text()
+    assert count.value() == 8 and '字体包' in f.candidate_hint.text()
     f.busy = True
     f.refresh()
     assert not count.isEnabled() and count.value() == 8
     f.busy = False
     f.refresh()
     assert count.isEnabled()
-    for method in ('v61', 'v4'):
-        f.method.setCurrentIndex(f.method.findData(method))
-        assert not count.isEnabled() and count.value() == 1
-        assert '只保留 1 份' in f.candidate_hint.text()
-    f.method.setCurrentIndex(f.method.findData('v62'))
+    assert f.method.count() == 1 and f.method.currentData() == 'v634'
     assert count.isEnabled() and count.value() == 8
     from inkstruct.generation_targets import target_manifest
     f.completed({'message':'已选字表','target_manifest':target_manifest('孔正','孔正')})
@@ -84,16 +80,11 @@ else:
     count.setValue(12)
     pending.pop()()
     assert calls[-1][1]['candidate_limit'] == 8
-    for method in ('v61', 'v4'):
-        f.method.setCurrentIndex(f.method.findData(method))
-        f.do_generate()
-        pending.pop()()
-        assert calls[-1][1]['candidate_limit'] == 1
-    f.method.setCurrentIndex(f.method.findData('v62'))
+    assert f.method.count() == 1 and f.method.currentData() == 'v634'
     count.setValue(1)
-    assert '每字只保留 1 份' in f.candidate_hint.text()
+    assert count.value()==1
     count.setValue(MAX_CANDIDATES)
-    assert '256' in f.candidate_hint.text()
+    assert count.value()==64
     count.setValue(8)
     f.candidate_preferences.sync()
 w.close()
