@@ -1613,7 +1613,6 @@ def verify_v636(window, out, wait):
     database = database_path()
     repo = StructureRepository(database)
     from struct import pack
-    from unittest.mock import patch
     from inkstruct.capture_management import CaptureCatalog
     from inkstruct.sample_library_ui import SampleLibraryPage
 
@@ -1625,10 +1624,15 @@ def verify_v636(window, out, wait):
     specimen.write_bytes(pack(">IH", 3, 0) + pack(">I", 4) + bytes(6) + pack(">IIHI", 650, 1, 0, 1)
                          + pack(">HI4fI2B", ord("一"), 4, -235, -235, 235, -235, 2, 0, 1))
     select = next(action for action in panel.import_button.menu().actions() if 'GFont' in action.text())
-    with patch.object(QtWidgets.QFileDialog, 'getOpenFileName', return_value=(str(specimen), "")), \
-         patch.object(QtWidgets.QMessageBox, 'exec', return_value=QtWidgets.QMessageBox.StandardButton.Yes):
+    picker, confirm = QtWidgets.QFileDialog.getOpenFileName, QtWidgets.QMessageBox.exec
+    try:
+        QtWidgets.QFileDialog.getOpenFileName = lambda *args: (str(specimen), "")
+        QtWidgets.QMessageBox.exec = lambda box: QtWidgets.QMessageBox.StandardButton.Yes
         select.trigger()
         wait(lambda: panel.job is None and bool(panel.writer.text()))
+    finally:
+        QtWidgets.QFileDialog.getOpenFileName = picker
+        QtWidgets.QMessageBox.exec = confirm
     writer = panel.writer.text()
     source = catalog.task_root('han') / 'samples' / writer
     assert len(list(source.glob('*/*.json'))) == 1
