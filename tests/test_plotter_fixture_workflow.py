@@ -43,7 +43,7 @@ def exercise(workspace):
     p = MachinePanel(None, worker_factory=lambda w: N1Worker(w, serial_factory=opened),
                      ports=lambda: [SimpleNamespace(portName=lambda: profile.port, serialNumber=lambda: "sim")])
     p.set_workspace(workspace)
-    p.save_profile(profile)
+    p.save_profile(mock.verified_profile(profile))
     p.show()
     p.set_document(snapshot, 6, True, template)
     p.confirm = lambda *_: True

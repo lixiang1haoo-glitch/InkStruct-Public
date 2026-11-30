@@ -33,6 +33,11 @@ class SimulatedGrbl:
         self.hard_limits = "$21=0"
         self.report = lambda state, coords: f"<{state}|WPos:{coords}|WCO:0,0,0>"
 
+    def verified_profile(self, profile):
+        from dataclasses import replace
+        from inkstruct.plotter.grbl import ControlEvidence
+        return replace(profile, control_evidence=ControlEvidence(self.firmware, 1., 1., profile.pen_drive))
+
     def write(self, data):
         self.packets.append(data)
         for line in data.splitlines(keepends=True):
@@ -65,6 +70,9 @@ class SimulatedGrbl:
                 self.responses.extend((self.unit_setting, "$20=0", self.hard_limits))
             elif data == b"$I\n":
                 self.responses.extend((self.firmware, "[OPT:VMPHL,15,1023]"))
+            elif data == b"$J=G91 G21 X1 F60\n":
+                self.position[0] += 1.
+                self.run_reports = 2
             elif data.startswith(b"G1 "):
                 if self.fail_next_motion:
                     self.unavailable = True
@@ -393,7 +401,7 @@ def wait():
     assert panel.busy is None, panel.report.text()
 
 try:
-    panel.save_profile(DeviceProfile.create("测试 N1", "COM3", "first"))
+    panel.save_profile(transport.verified_profile(DeviceProfile.create("测试 N1", "COM3", "first")))
     setup = DeviceDialog(panel)
     assert setup.devices.count() == 1
     setup.link.click()
@@ -763,6 +771,7 @@ profile = DeviceProfile("device", "N1", "COM-test", axes=DeviceAxes(mirror_x=Tru
 from dataclasses import replace
 from inkstruct.plotter.profiles import DeviceDatum
 profile = replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="retained"))
+profile = transport.verified_profile(profile)
 dialog.save_profile(profile)
 dialog.confirm = lambda *_: True
 dialog.set_document(snapshot, 0, True)
@@ -875,6 +884,7 @@ profile = DeviceProfile("device", "N1", "COM-test", area=WorkArea(0, 0, 100, 100
                         limit_area_enabled=True)
 from inkstruct.plotter.profiles import DeviceDatum
 profile = replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero"))
+profile = transport.verified_profile(profile)
 p.save_profile(profile)
 p.confirm = lambda *_: True
 try:

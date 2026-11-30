@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..resource_catalog import atomic_json, catalog_write
-from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, PEN_DOWN, PenDrive
+from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, PEN_DOWN, ControlEvidence, PenDrive
 from .physical import PaperRegistration, WorkArea, machine_point
 
 
@@ -153,6 +153,7 @@ class DeviceProfile:
     pen_heights: tuple = ()
     stop_generation: str = ""
     pen_drive: PenDrive = PenDrive()
+    control_evidence: ControlEvidence | None = None
 
     def accepts_sheet(self, record):
         return bool(self.datum and self.datum.boot_mode and record and record.get("generation") == self.datum.id
@@ -190,6 +191,10 @@ class DeviceProfile:
             object.__setattr__(self, "offset", machine_point(self.offset))
         if type(self.feed) is not int or not 60 <= self.feed <= MAX_WRITE_FEED:
             raise ValueError(f"XY 运动速度应在 60–{MAX_WRITE_FEED} mm/min 内。")
+        if isinstance(self.control_evidence, dict):
+            object.__setattr__(self, "control_evidence", ControlEvidence(**self.control_evidence))
+        if self.control_evidence is not None and not isinstance(self.control_evidence, ControlEvidence):
+            raise ValueError("写字机识别记录无效。")
         if isinstance(self.pen_drive, dict):
             object.__setattr__(self, "pen_drive", PenDrive(**self.pen_drive))
         if not isinstance(self.pen_drive, PenDrive):

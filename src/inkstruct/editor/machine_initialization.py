@@ -1,6 +1,8 @@
 """Guided commissioning of one connected plotter."""
 from PySide6 import QtWidgets
 
+from dataclasses import replace
+
 from ..plotter.physical import WorkArea
 from ..plotter.profiles import DeviceAxes
 from ..settings_pages import label, scroll_page
@@ -11,6 +13,9 @@ class InitializationDialog(QtWidgets.QDialog):
     def __init__(self, panel, parent, *, detect=False):
         super().__init__(parent)
         self.panel = panel
+        self.probe_step = "down"
+        self.next_probe_step = ""
+        self.probe_connection = panel.connection_id
         self.read_after_connect = False
         self.disconnect_pending = False
         self.fault = ""
@@ -38,6 +43,15 @@ class InitializationDialog(QtWidgets.QDialog):
         form.addWidget(self.nudge)
         self.raise_pen = panel.button("抬笔", panel.raise_pen)
         form.addWidget(self.raise_pen)
+        self.probe_direction = QtWidgets.QComboBox()
+        self.probe_direction.setAccessibleName("设备说明中的落笔方式")
+        self.probe_direction.addItem("Z 负向落笔", False)
+        self.probe_direction.addItem("Z 正向落笔", True)
+        self.probe_direction.addItem("其他 / 尚不清楚", None)
+        self.probe_direction.setCurrentIndex(int(panel.profile.pen_drive.positive))
+        form.addWidget(self.probe_direction)
+        self.probe_raise = panel.button("原地抬笔 / 没看到落笔", self.retry_pen)
+        form.addWidget(self.probe_raise)
 
         self.calibration = QtWidgets.QWidget()
         axes = QtWidgets.QFormLayout(self.calibration)
@@ -92,11 +106,13 @@ class InitializationDialog(QtWidgets.QDialog):
         self.advance = panel.button("", self.next_step)
         self.advance.setProperty("inkRole", "primary")
         layout.addWidget(pair_widget((self.stop, self.cancel, self.advance)))
+        panel.worker.succeeded.connect(self.probe_done)
         panel.machine_state.connect(self.refresh)
         panel.connection_changed.connect(self.connection_changed)
         panel.machine_error.connect(self.show_error)
         for option in self.modes.values():
             option.toggled.connect(self.refresh)
+        self.probe_direction.currentIndexChanged.connect(self.refresh)
         self.refresh()
 
     def draft_axes(self):
@@ -139,11 +155,48 @@ class InitializationDialog(QtWidgets.QDialog):
             self.read_after_connect = False
             self.read_position()
 
+    def retry_pen(self):
+        self.fault = ""
+        self.next_probe_step = "down"
+        drive, height = self.probe_settings()
+        self.panel.submit("probe-up", height, drive)
+
+    def probe_settings(self):
+        drive = replace(self.panel.profile.pen_drive, positive=bool(self.probe_direction.currentData()))
+        height = self.panel.profile.writing_height if drive == self.panel.profile.pen_drive else drive.default
+        return drive, height
+
+    def probe_done(self, kind, _status):
+        if kind in {"probe-down", "probe-up", "probe-units"}:
+            self.probe_step = self.next_probe_step
+            self.next_probe_step = ""
+            self.refresh()
+
+    def probe_advance(self):
+        panel = self.panel
+        step = self.probe_step
+        if step == "confirm":
+            try:
+                panel.accept_control_probe()
+                if panel.profile.datum and panel.profile.datum.boot_mode:
+                    panel.message("笔控与点动已确认。原校准已保留，请恢复当前停靠位置。")
+                    self.accept()
+            except (OSError, ValueError) as error:
+                self.show_error(f"识别结果未保存。{error}")
+            return
+        operation, self.next_probe_step = {
+            "down": ("probe-down", "up"), "up": ("probe-up", "units"),
+            "units": ("probe-units", "confirm")}[step]
+        drive, height = self.probe_settings()
+        panel.submit(operation, panel.confirmed_area if step == "units" else height, drive)
+
     def next_step(self):
         panel = self.panel
         self.fault = ""
         trial = panel.dock_trial
-        if self.disconnect_pending:
+        if panel.needs_control_probe:
+            self.probe_advance()
+        elif self.disconnect_pending:
             panel.submit("disconnect")
         elif panel.device is None:
             self.read_after_connect = bool(trial and not trial.mode)
@@ -182,11 +235,28 @@ class InitializationDialog(QtWidgets.QDialog):
         connected = panel.device is not None
         idle = panel.busy is None
         readable = connected and idle and panel.pen_raised
-        self.choice.setVisible(trial is None)
+        probing = panel.needs_control_probe
+        if probing and panel.connection_id != self.probe_connection:
+            self.probe_step = "down"
+            self.probe_connection = panel.connection_id
+        self.choice.setVisible(trial is None and not probing)
         self.choice.setEnabled(idle)
         n = len(trial.readings) + 1 if rebooting else 0
         enabled = readable
-        if calibrating:
+        if probing:
+            direction = "正向" if self.probe_direction.currentData() else "负向"
+            title, instructions, action = {
+                "down": ("核对笔尖 · 落笔", f"放好测试纸。当前设备设置为 Z {direction}落笔。确认与设备说明一致后，观察笔尖是否落到纸面。可以在上方选择设备说明中的落笔方向。", "测试原地落笔"),
+                "up": ("核对笔尖 · 抬笔", "看到笔尖确实落下后，点击抬笔并观察。若没有落下，请用上方的原地抬笔按钮返回。", "已看到落笔，测试抬笔"),
+                "units": ("识别点动距离", "确认笔尖已离开纸面，周围至少留出 1 mm 余量。点击后仅沿设备 X 正向试动 1 mm，请观察笔架。", "已看到抬笔，试动 1 mm"),
+                "confirm": ("核对试动结果", "设备已停稳。如果看到笔架移动了一小步，点击确认；未观察到移动时请取消并检查设备。", "已看到移动，继续初始化"),
+            }[self.probe_step]
+            enabled = idle and self.probe_direction.currentData() is not None
+            if self.probe_direction.currentData() is None:
+                instructions = "请查阅设备说明，或导出配套软件成功升降笔时的指令。当前支持 Z 轴笔控。"
+            if not idle:
+                instructions = "正在等候控制器回报并确认停稳。"
+        elif calibrating:
             title = "检测完成 · 校准 X/Y" if trial.readings else "停靠点已确认 · 校准 X/Y"
             instructions = ("固定测试纸，点动至笔尖四周 100 mm 内均可绘制的位置。试画的两轴各长 50 mm，"
                             "X 应向右，Y 应向下。核对方向和比例后保存。")
@@ -225,7 +295,7 @@ class InitializationDialog(QtWidgets.QDialog):
             instructions = "请保持笔尖不动，等待读取结束。" if panel.busy != "disconnect" else "请等断开完成后再关闭电源。"
             action = title
         elif self.fault:
-            title = ("读取失败 · " if rebooting or trial is None else "校准未完成 · ") + title
+            title = "设备识别未完成" if probing else ("读取失败 · " if rebooting or trial is None else "校准未完成 · ") + title
             instructions = self.fault
             if not connected and rebooting and not self.disconnect_pending:
                 instructions += " 确认设备已通电，再重试本轮。"
@@ -240,12 +310,17 @@ class InitializationDialog(QtWidgets.QDialog):
             if calibrating and self.bounds:
                 x, y = panel.device.position[:2]
                 pen += f" · 设备当前读数 X {x:.3f} · Y {y:.3f} mm"
-            self.position.setText(pen)
+            self.position.setText("观察纸面上的实际笔尖动作。" if probing else pen)
         else:
             self.position.setText(panel.position_label.text())
-        self.nudge.setVisible(not rebooting)
+        self.probe_direction.setVisible(probing)
+        self.probe_direction.setEnabled(idle and self.probe_step == "down")
+        self.probe_raise.setText("没看到落笔，原地抬笔" if self.probe_step == "up" else "原地抬笔，重新核对")
+        self.probe_raise.setVisible(probing and self.probe_step != "confirm")
+        self.probe_raise.setEnabled(idle and self.probe_direction.currentData() is not None)
+        self.nudge.setVisible(not rebooting and not probing)
         panel.refresh_motion_controls(self.nudge, connected and idle and not rebooting)
-        self.raise_pen.setVisible(connected and not panel.pen_raised)
+        self.raise_pen.setVisible(connected and not panel.pen_raised and not probing)
         self.raise_pen.setEnabled(idle)
         self.calibration.setVisible(calibrating)
         self.calibration.setEnabled(readable)

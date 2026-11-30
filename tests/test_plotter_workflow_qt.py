@@ -37,7 +37,7 @@ def exercise(folder):
         p.set_workspace(folder)
         if not p.profile:
             profile = DeviceProfile("id","N1","test")
-            p.save_profile(replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")))
+            p.save_profile(replace(mock.verified_profile(profile), datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")))
         p.confirm = lambda *_: True
         p.set_document(snap,0,True)
         p.show()

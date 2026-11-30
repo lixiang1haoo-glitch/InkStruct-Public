@@ -99,6 +99,7 @@ def test_qt_register_during_motion_preserves_active_session_and_stop(tmp_path):
     panel = MachinePanel(None, ports=lambda: [port(first.port,first.serial), port("COM4","")],
                          worker_factory=lambda p: N1Worker(p, serial_factory=open_serial))
     panel.set_workspace(tmp_path)
+    first = serial.verified_profile(first)
     panel.save_profile(first)
     panel.confirm = lambda *_: True
     serial.position[:] = (12., 15., 0.)

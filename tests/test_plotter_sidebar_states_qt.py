@@ -40,7 +40,7 @@ def test_small_sidebar_keyboard_and_job_states(tmp_path, monkeypatch):
     try:
         blocked("设备管理")
         profile = DeviceProfile("fixture", "测试 N1", "test")
-        panel.save_profile(replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")))
+        panel.save_profile(replace(transport.verified_profile(profile), datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")))
         panel.refresh_ports()
         blocked("连接所选")
         snap = LayoutSnapshot("snapshot", "key", "document", 0, PageProfile(70, 60, 5),

@@ -81,6 +81,21 @@ class PenDrive:
         return low - margin <= height <= high + margin
 
 
+@dataclass(frozen=True)
+class ControlEvidence:
+    firmware: str
+    declared_scale: float | None
+    measured_scale: float
+    drive: PenDrive
+
+    def __post_init__(self):
+        if isinstance(self.drive, dict):
+            object.__setattr__(self, "drive", PenDrive(**self.drive))
+        if (not isinstance(self.firmware, str) or not isinstance(self.drive, PenDrive)
+                or self.declared_scale not in (None, 1., 25.4) or self.measured_scale not in (1., 25.4)):
+            raise ValueError("无效的写字机识别记录。")
+
+
 class PenHeightUnconfirmed(ValueError):
     """The controller is idle, but its reported Z did not follow the manual command."""
 
@@ -263,6 +278,10 @@ class GrblLink:
         self.saw_reset = False
         self.mm_per_report_unit = None
         self.native_offset = None
+        self.native_status = None
+        self.probing_jog = False
+        self.probe_pen_scale = None
+        self.probe_raised = False
         self.motion_active = False
         self.xy_window = None
         self.referenced_idle_xy = None
@@ -293,6 +312,7 @@ class GrblLink:
         if line.startswith("<"):
             previous = self.native_offset
             status = decode_status(line, previous, last_axis=self.drive.last_axis)
+            self.native_status = status
             self.native_offset = status.offset
             self.last_status = status.in_millimetres(self.mm_per_report_unit)
             self.status_count += 1
@@ -303,7 +323,7 @@ class GrblLink:
                 state = self.last_status.state
                 if state.startswith("Hold") and not local_hold:
                     raise ExternalHold("设备在作业中被外部暂停。")
-                if state.split(":")[0] not in {"Idle", "Run", "Hold"}:
+                if state.split(":")[0] not in {"Idle", "Run", "Hold"} and not (self.probing_jog and state == "Jog"):
                     raise MachineError(f"作业中设备进入 {state} 状态。")
                 if self.xy_window is not None:
                     self.xy_window.observe(self.last_status)
@@ -402,7 +422,7 @@ class GrblLink:
                 self.pump()
         raise MachineError(f"设备未确认 {command}。")
 
-    def connect(self):
+    def connect(self, evidence=None, *, commissioning=False):
         # Read status before any command. Settings are queried, never rewritten.
         try:
             state = self.status()
@@ -425,13 +445,20 @@ class GrblLink:
         unit_settings = [line for line in settings if re.match(r"^\$13\s*=", line)]
         unit = (re.fullmatch(r"\$13\s*=\s*([01])(?:\.0+)?\s*(?:\([^()]*\))?", unit_settings[0])
                 if len(unit_settings) == 1 else None)
-        if unit is None:
+        if unit is None and (unit_settings or not commissioning):
             raise MachineError("无法确认 Grbl 的 $13 回报单位。需要 0（毫米）或 1（英寸）。")
-        self.mm_per_report_unit = 25.4 if unit[1] == "1" else 1.0
+        self.declared_scale = (25.4 if unit[1] == "1" else 1.0) if unit else None
+        self.mm_per_report_unit = self.declared_scale or 1.
         if self.trace:
-            self.trace.record("回报单位", f"$13={unit[1]} · 每单位 {self.mm_per_report_unit:g} mm")
+            self.trace.record("回报单位", f"$13={unit[1]} · 每单位 {self.mm_per_report_unit:g} mm" if unit else "未声明，等待实测")
         identity = self.command("$I")
         self.firmware_report = next((line for line in identity if line.startswith("[VER:")), "")
+        self.control_verified = bool(evidence and evidence.firmware == self.firmware_report
+                                     and evidence.declared_scale == self.declared_scale and evidence.drive == self.drive)
+        if self.control_verified:
+            self.mm_per_report_unit = evidence.measured_scale
+            if self.trace:
+                self.trace.record("已复用设备识别", f"实测每单位 {self.mm_per_report_unit:g} mm")
         hard_limits = [line for line in settings if re.match(r"^\$21\s*=", line)]
         self.segment_unbounded_travel = not (
             len(hard_limits) == 1 and re.fullmatch(r"\$21\s*=\s*1(?:\.0+)?\s*(?:\([^()]*\))?", hard_limits[0])
@@ -452,6 +479,101 @@ class GrblLink:
                     # This optional query cannot qualify a connection for automatic recovery.
                     break
         return status
+
+    def _probe_idle(self, control, matches, observe=None):
+        # Poll past early Idle acknowledgements. Only fresh, stable endpoint
+        # reports count; a stalled or unsupported actuator cannot pass on ok.
+        deadline = monotonic() + 4
+        previous = None
+        stable = False
+        while monotonic() < deadline:
+            state = self.status(control)
+            raw = self.native_status
+            if raw.position is None:
+                raise MachineError("检测期间未收到有效坐标。")
+            if observe:
+                observe(raw.position)
+            stable = False
+            if state.state == "Idle":
+                scale = self.probe_pen_scale or 25.4
+                stable = previous is not None and math.dist(previous, raw.position) * scale <= STATIONARY_TOLERANCE_MM
+                if stable and matches(raw.position):
+                    self.motion_active = False
+                    return raw
+                previous = raw.position
+            else:
+                previous = None
+            sleep(.04)
+        if not stable:
+            raise MachineError("检测动作未能确认停稳，请核对设备状态。")
+        self.motion_active = False
+        raise ValueError("设备应答后，稳定坐标与检测动作不符。请核对笔控类型和设备回包。")
+
+    def probe_pen(self, down, control, *, height):
+        self.probe_raised = False
+        if down:
+            self.probe_pen_scale = None
+        self.require_idle(control, check_reference=False)
+        before = self.native_status.position
+        if not self.drive.accepts(height) or down and abs(height) < .1:
+            raise ValueError("请核对已选择的落笔方向和笔高。")
+        target = height if down else PEN_UP
+        if down and abs(before[2]) > Z_TOLERANCE_MM / 25.4:
+            raise ValueError("先点击原地抬笔，确认笔尖抬起后再检测落笔。")
+        self.command("G21 G90 G94", control)
+        self.motion_active = True
+        self.pen(target, control)
+        def matches(xyz):
+            candidates = (self.probe_pen_scale,) if not down and self.probe_pen_scale else (1., 25.4)
+            scales = [s for s in candidates if abs(xyz[2] * s - target) <= Z_TOLERANCE_MM
+                      and math.dist(before[:2], xyz[:2]) * s <= XY_TOLERANCE_MM]
+            if down and len(scales) == 1:
+                self.probe_pen_scale = scales[0]
+            return bool(scales) and (not down or self.probe_pen_scale is not None)
+        raw = self._probe_idle(control, matches)
+        self.probe_raised = not down
+        return raw.in_millimetres(self.mm_per_report_unit)
+
+    def probe_units(self, control, area=None):
+        scale = self.probe_pen_scale
+        if scale is None or not self.probe_raised:
+            raise ValueError("请先在测试纸上核对落笔和抬笔。")
+        self.require_idle(control, check_reference=False)
+        initial = self.native_status.position
+        self.require_idle(control, check_reference=False)
+        start = self.native_status.position
+        if math.dist(initial, start) * scale > STATIONARY_TOLERANCE_MM:
+            raise ValueError("试动前的坐标仍在变化，请等设备停稳后重试。")
+        if abs(start[2] * scale) > Z_TOLERANCE_MM:
+            raise ValueError("请先确认笔尖已抬起。")
+        if area:
+            xy = tuple(v * scale for v in start[:2])
+            area.require(xy, "检测起点")
+            area.require((xy[0] + 1., xy[1]), "检测终点")
+        self.probing_jog = self.motion_active = True
+        try:
+            self.command("$J=G91 G21 X1 F60", control)
+            def matches(xyz):
+                delta = tuple((b - a) * scale for a, b in zip(start, xyz))
+                return math.dist(delta, (1., 0., 0.)) <= XY_TOLERANCE_MM
+            def observe(xyz):
+                dx, dy, dz = ((b - a) * scale for a, b in zip(start, xyz))
+                if (not -XY_TOLERANCE_MM <= dx <= 1. + XY_TOLERANCE_MM
+                        or abs(dy) > XY_TOLERANCE_MM or abs(dz) > Z_TOLERANCE_MM):
+                    raise MachineError("相对试动的方向、距离或笔高与指令不符，已停止。")
+                if area and not area.contains((xyz[0]*scale, xyz[1]*scale), inset=-XY_TOLERANCE_MM):
+                    raise MachineError("相对试动超出已确认的工作范围。")
+            raw = self._probe_idle(control, matches, observe)
+        except CommandRejected as error:
+            self.motion_active = False
+            raise ValueError(f"设备拒绝相对点动。请导出通信日志核对固件能力。{error}") from error
+        finally:
+            self.probing_jog = False
+        self.mm_per_report_unit = scale
+        self.last_status = raw.in_millimetres(scale)
+        if self.trace:
+            self.trace.record("相对点动实测", f"原始起点={start} 终点={raw.position} · 每单位 {scale:g} mm")
+        return self.last_status
 
     def require_idle(self, control=None, *, for_motion=False, timeout=2.5, check_reference=True):
         status = self.status(control, timeout=timeout)

@@ -69,6 +69,17 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
                    if b.isVisible())
 
     def commission(w):
+        assert not w.nudge.isVisible() and not w.trial_button.isVisible()
+        before = len(controller.commands)
+        for prompt in ("测试原地落笔", "已看到落笔，测试抬笔", "已看到抬笔，试动 1 mm", "已看到移动，继续初始化"):
+            assert w.advance.text() == prompt
+            w.advance.click()
+            wait()
+        assert controller.commands[before:].count(b"$J=G91 G21 X1 F60\n") == 1
+        assert panel.profile.control_evidence.measured_scale == 1.
+        # The user positions the head at their chosen physical dock.
+        w.nudge.buttons[(-1, 0)].click()
+        wait()
         assert w.nudge.isVisible() and not w.trial_button.isVisible()
         w.modes[mode].click()
         operations.clear()

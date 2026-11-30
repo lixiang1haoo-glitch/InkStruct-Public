@@ -16,7 +16,7 @@ from ..document.flow_template import FlowTemplate, same_layout_revision
 from ..plotter.adapters import adapt_page, can_export_with_image_omission
 from ..plotter.export import ROUTING_VERSION
 from ..plotter.communication import CommunicationLog
-from ..plotter.grbl import PenDrive, DEFAULT_WRITE_FEED, PEN_UP, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM
+from ..plotter.grbl import DEFAULT_WRITE_FEED, PEN_UP, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM
 from ..plotter.physical import PaperRegistration, WorkArea, machine_point, position_page
 from ..plotter.profiles import DeviceDatum, PageAlignment, PlotterProfiles
 from ..plotter.qt_connection import N1Worker, serial_ports
@@ -380,6 +380,8 @@ class MachinePanel(QtWidgets.QWidget):
                  (not old.serial and old.port != profile.port))):
             profile = replace(profile, datum=None, area=None, offset=None)
             confirm_range = False
+        if old and old.id == profile.id and (old.serial, old.port) != (profile.serial, profile.port):
+            profile = replace(profile, control_evidence=None)
         if old and old.id == profile.id and old.pen_drive != profile.pen_drive:
             if self.device or getattr(self.worker, "retained_port", None):
                 raise ValueError("请先断开串口再修改笔控设置。")
@@ -542,6 +544,9 @@ class MachinePanel(QtWidgets.QWidget):
         return self.submit("return", self.frame, self.confirmed_area, self.profile.feed)
 
     def recovery_options(self):
+        if self.needs_control_probe:
+            self.open_initialization()
+            return
         if not self.device or self.datum_located or self.dock_trial:
             self.open_devices()
             return
@@ -596,6 +601,26 @@ class MachinePanel(QtWidgets.QWidget):
             dialog.exec()
         finally:
             dialog.deleteLater()
+
+    @property
+    def needs_control_probe(self):
+        return self.device is not None and getattr(self.worker, "needs_probe", False)
+
+    def accept_control_probe(self):
+        evidence = self.worker.measured_control
+        if not self.needs_control_probe or self.busy or evidence is None:
+            raise ValueError("请先完成本次连接的检测。")
+        profile = self.profile
+        previous = profile.control_evidence
+        old_scale = previous.measured_scale if previous else evidence.declared_scale
+        if (old_scale != evidence.measured_scale or
+                previous and previous.firmware != evidence.firmware):
+            profile = replace(profile, datum=None, offset=None, area=None)
+        self._persist_profile(replace(profile, pen_drive=evidence.drive, control_evidence=evidence))
+        self.worker.accept_control(evidence)
+        self.worker.trace.record("用户确认", "笔尖动作和短距离试动均已核对")
+        self.invalidate_datum()
+        self.refresh_buttons()
 
     def open_initialization(self, parent=None, *, detect=False):
         from .machine_initialization import InitializationDialog
@@ -762,7 +787,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def is_moving(self):
-        return self.busy in {"dry", "write", "axis-trial", "jog", "device-jog", "return", "page-return", "pen", "calibrate-line", "calibrate-height"}
+        return self.busy in {"probe-down", "probe-up", "probe-units", "dry", "write", "axis-trial", "jog", "device-jog", "return", "page-return", "pen", "calibrate-line", "calibrate-height"}
 
     @property
     def pen_raised(self):
@@ -1218,6 +1243,8 @@ class MachinePanel(QtWidgets.QWidget):
         needs_datum = connected and not self.datum_located
         self.confirm_range_button.setVisible(bool(connected and (needs_datum or not self.range_ready)))
         self.confirm_range_button.setText("初始化或恢复停靠点…" if needs_datum else "确认工作范围…")
+        if self.needs_control_probe:
+            self.confirm_range_button.setText("开始设备识别…")
         self.confirm_range_button.setEnabled(positioning)
         self.align_button.setEnabled(bool(ready and available and not self.dock_trial))
         self.align_button.setText("用本页恢复停靠点…" if needs_datum else "设置纸面原点…")
@@ -1305,7 +1332,11 @@ class MachinePanel(QtWidgets.QWidget):
         if trial and not trial.mode and motion and kind != "pen":
             self.message("三轮重启期间请保持笔尖位置不变。")
             return False
-        recovery_action = kind in {"jog", "device-jog", "pen"}
+        probe_action = kind in {"probe-up", "probe-down", "probe-units"}
+        if self.needs_control_probe and motion and not (probe_action or kind == "pen"):
+            self.message("请先在设备管理的初始化向导中核对笔尖和点动。", error=True)
+            return False
+        recovery_action = probe_action or kind in {"jog", "device-jog", "pen"}
         if motion and not self.datum_located and not recovery_action and not (commissioning and kind == "axis-trial"):
             self.message("请先恢复停靠点。", error=True)
             return False
@@ -1380,8 +1411,8 @@ class MachinePanel(QtWidgets.QWidget):
                 return False
         self.motion_phase = ""
         self.busy = kind
-        if kind == "connect" and self.profile.pen_drive != PenDrive():
-            args = (*args, self.profile.pen_drive)
+        if kind == "connect":
+            args = (*args, self.profile.pen_drive, self.profile.control_evidence)
         if not self.worker.submit(kind, *args):
             if kind == "connect" and not retained:
                 self.release_session_lock()
@@ -1409,7 +1440,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     def recover_connection(self, status):
         saved, self.previous_checkpoint = self.previous_checkpoint, None
-        if (self.dock_trial or getattr(self.worker, "reset_on_connect", False)
+        if (self.needs_control_probe or self.dock_trial or getattr(self.worker, "reset_on_connect", False)
                 or not getattr(self.worker, "stable_on_connect", False)):
             return False
         self.frame = restored_frame(self.profile, saved, status)
@@ -1420,7 +1451,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     def confirm_zero_dock(self, status):
         token = self.connection_id
-        if self.device is not status or self.busy or self.dock_trial or self.datum_located:
+        if self.needs_control_probe or self.device is not status or self.busy or self.dock_trial or self.datum_located:
             return
         if self.confirm("恢复停靠点", "笔尖现在确实停在初始化时的停靠点吗？"):
             def confirmed(fresh):
@@ -1458,7 +1489,7 @@ class MachinePanel(QtWidgets.QWidget):
     def refresh_motion_controls(self, pad, can_move):
         feed = self.profile.feed if self.profile else DEFAULT_WRITE_FEED
         can_edit = bool(self.profile and self.busy is None and not self.closing)
-        pad.show_motion_settings(feed, can_move=can_move, can_edit=can_edit)
+        pad.show_motion_settings(feed, can_move=can_move and not self.needs_control_probe, can_edit=can_edit)
 
     def change_feed(self, value):
         if not self.profile or self.busy or self.closing or self.profile.feed == value:
@@ -1476,7 +1507,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def can_pause_for_pen(self):
-        return self.is_moving and self.busy not in {"pen", "calibrate-height"}
+        return self.is_moving and self.busy not in {"pen", "calibrate-height", "probe-down", "probe-up", "probe-units"}
 
     def eventFilter(self, watched, event):
         if (watched is getattr(self, "pen_button", None) and not watched.isEnabled()
@@ -1709,6 +1740,9 @@ class MachinePanel(QtWidgets.QWidget):
             self.position_label.setText("串口已保留 · 待核对设备状态" if getattr(self.worker, "retained_port", None)
                                         else "设备尚未连接")
             self.preview.point = None
+        elif self.needs_control_probe:
+            self.position_label.setText("设备已连接 · 待识别笔控与点动")
+            self.preview.point = None
         else:
             x, y, z = self.device.position
             prefix = "待恢复停靠点"
@@ -1735,6 +1769,9 @@ class MachinePanel(QtWidgets.QWidget):
                    "write": "书写完成。设备已抬笔并处于 Idle。",
                    "jog": "点动完成。",
                    "device-jog": "点动完成。",
+                   "probe-down": "设备已应答并报告落笔高度，请观察笔尖。",
+                   "probe-up": "设备已应答并报告抬笔高度，请观察笔尖。",
+                   "probe-units": "1 mm 试动读数已核对，请确认笔架移动。",
                    "return": "笔尖已抬起并到达目标位置。",
                    "page-return": "本页已写完，笔尖已抬起并回停靠点，可以取纸。",
                    "pen": "设备回报已到达抬笔高度。" if self.pen_raised else "设备回报已到达落笔高度。",
@@ -1757,6 +1794,8 @@ class MachinePanel(QtWidgets.QWidget):
             self.position_callback = None
             recovered = False
             if kind == "connect":
+                if self.needs_control_probe:
+                    self.dock_trial = None
                 try:
                     recovered = self.recover_connection(status)
                 except (OSError, ValueError, TypeError, KeyError) as error:
@@ -1764,7 +1803,9 @@ class MachinePanel(QtWidgets.QWidget):
             self.apply_profile(activate=recovered)
             if kind == "connect":
                 message = "已连接。请在设备管理中完成停靠点初始化。"
-                if self.dock_trial:
+                if self.needs_control_probe:
+                    message = "已连接。请打开初始化向导，核对笔尖动作和点动。"
+                elif self.dock_trial:
                     message = "已重连，请在初始化向导中记录本轮重启读数。"
                 elif recovered:
                     message = "已恢复停靠点和本机纸面原点。"
@@ -1772,8 +1813,6 @@ class MachinePanel(QtWidgets.QWidget):
                     message = "请选择已实测的版式并恢复停靠点，或重新初始化。"
                     if at_zero(status.position[:2]) and self.pen_raised:
                         QtCore.QTimer.singleShot(0, lambda: self.confirm_zero_dock(status))
-                if getattr(self.worker, "mm_per_report_unit", None) == 25.4:
-                    message += " 设备声明按英寸回报，已换算为毫米。首次使用请在测试纸上先原地核对落笔、抬笔。"
             message += checkpoint_error
         elif kind in {"position-read", "position-datum"}:
             pending, self.position_callback = self.position_callback, None

@@ -335,6 +335,8 @@ class DeviceDialog(QtWidgets.QDialog):
         readable = ready and self.panel.pen_raised
         self.raise_button.setVisible(ready and not self.panel.pen_raised)
         self.datum_status.setText("停靠点已定位。" if located else "请恢复停靠点。" if datum else "设备尚未初始化。")
+        if self.panel.needs_control_probe:
+            self.datum_status.setText("请先完成笔尖和点动识别。")
         self.datum_register.setText("重新初始化…" if datum else "开始初始化…")
         self.datum_register.setEnabled(ready and not trial)
         self.redetect.setVisible(datum is not None)

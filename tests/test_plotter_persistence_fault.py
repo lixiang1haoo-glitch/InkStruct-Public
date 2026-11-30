@@ -167,7 +167,7 @@ def test_unaligned_sidebar_and_recovery_pen_during_jog(tmp_path):
     panel = MachinePanel(None, worker_factory=lambda w: N1Worker(w, serial_factory=opened),
                          ports=lambda: [SimpleNamespace(portName=lambda: "sim", serialNumber=lambda: "usb-id")])
     panel.set_workspace(tmp_path)
-    panel.save_profile(device())
+    panel.save_profile(serial.verified_profile(device()))
     panel.confirm = lambda *_: True
     def wait(until):
         deadline = monotonic() + 10
