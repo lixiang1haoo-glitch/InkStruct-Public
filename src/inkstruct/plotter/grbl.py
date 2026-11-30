@@ -232,6 +232,7 @@ class XYWindow:
     distance: float = 0.0
     progress: float = 0.0
     seen_run: bool = False
+    lowering_from: float | None = None
 
     def arm(self, targets):
         for point in targets:
@@ -242,11 +243,18 @@ class XYWindow:
         if status.position is None:
             raise MachineError("运动期间未收到有效坐标。")
         x, y, z = status.position
-        self.seen_run |= status.state == "Run"
         point = (x, y)
-        if ((self.area is not None and not self.area.contains(point, inset=-XY_TOLERANCE_MM))
-                or abs(z - self.z) > Z_TOLERANCE_MM):
+        if self.area is not None and not self.area.contains(point, inset=-XY_TOLERANCE_MM):
             raise MachineError("运动坐标偏离已确认的工作范围或笔高。")
+        if abs(z - self.z) > Z_TOLERANCE_MM:
+            if self.lowering_from is not None:
+                low, high = sorted((self.lowering_from, self.z))
+                if (low - Z_TOLERANCE_MM <= z <= high + Z_TOLERANCE_MM
+                        and math.dist(point, self.points[0]) <= XY_TOLERANCE_MM):
+                    return
+            raise MachineError("运动坐标偏离已确认的工作范围或笔高。")
+        self.lowering_from = None
+        self.seen_run |= status.state == "Run" and math.dist(point, self.points[0]) > XY_TOLERANCE_MM
 
         # Use the earliest valid projection, so a nearby later segment cannot
         # release send credit before the earlier segment has been traversed.
@@ -747,7 +755,30 @@ class GrblLink:
         finally:
             self.xy_window = None
 
-    def move_path(self, state, points, area, feed, z, control, *, segment_travel=True):
+    def start_ink_path(self, window, target, feed, control, next_status):
+        # Admit only the first bounded segment on the Z acknowledgement. Reports
+        # can still describe a stationary tip part-way through its descent.
+        self.pen(window.z, control)
+        next_status = self.send_xy_packet([target], [self.xy_command(target, feed)], control, next_status)
+        deadline = self.motion_time() + 5.
+        while window.lowering_from is not None:
+            state = self.xy_status(control)
+            if window.lowering_from is not None and self.motion_time() >= deadline:
+                if state.state == "Idle":
+                    # The first XY has been acknowledged. Drain the planner before
+                    # treating an unmoving entry point as safe to lift and park.
+                    self.command("G4 P0", control)
+                    state = self.xy_status(control)
+                    if window.lowering_from is None:
+                        break
+                    if state.state == "Idle" and state.offset is not None:
+                        raise PageInterrupted("设备已停稳，但笔尖未到达指定高度。", state)
+                raise MachineError("落笔后未能确认笔高，已停止发送后续笔段。")
+            if window.lowering_from is not None:
+                sleep(ENDPOINT_POLL)
+        return next_status
+
+    def move_path(self, state, points, area, feed, z, control, *, segment_travel=True, lower_pen=False):
         state = self.manual_at_rest(state, control)
         if self.segment_unbounded_travel and segment_travel and area is None and z == self.drive.up:
             return self.bounded_pen_up(state, points, feed, control)
@@ -758,12 +789,24 @@ class GrblLink:
             pending.extend(machine_point(tuple(a + (b - a) * i / steps for a, b in zip(start, point, strict=True)))
                            for i in range(1, steps + 1))
             start = point
+        if lower_pen:
+            if monotonic() - self.status_at > .5:
+                state = self.verify_rest(control, state)
+            if not pending:
+                self.pen(z, control)
+                return self.wait_idle(control, z=z, poll=ENDPOINT_POLL, anchor=state)
         next_status = monotonic()
         try:
             while pending:
                 window = self.xy_window = XYWindow(area, z, [state.position[:2]])
+                if lower_pen:
+                    window.lowering_from = state.position[2]
+                    next_status = self.start_ink_path(window, pending.popleft(), feed, control, next_status)
+                    lower_pen = False
                 no_progress_until = self.motion_time() + 1.5 + MAX_PENDING_MM * 60 / feed
                 while pending:
+                    if window.distance and control.pause_at_idle.is_set():
+                        break
                     origin = window.points[-1]
                     distance = window.distance - window.progress
                     targets, lines = [], []
@@ -781,8 +824,6 @@ class GrblLink:
                         size += len(line) + 1
                     if lines:
                         next_status = self.send_xy_packet(targets, lines, control, next_status)
-                        if control.pause_at_idle.is_set():
-                            break
                         no_progress_until = self.motion_time() + 1.5 + MAX_PENDING_MM * 60 / feed
                     else:
                         end = self.xy_status(control)
@@ -907,13 +948,11 @@ class GrblLink:
         for number, stroke in enumerate(page.strokes[start:], start + 1):
             state = self.move_path(state, stroke.points[:1], area, feed, self.drive.up, control,
                                    segment_travel=segment_travel)
-            if not dry_run:
-                if journal is not None:
-                    save_stroke_progress(journal, number, True, state, control)
-                self.pen(height, control)
-                state = self.wait_idle(control, z=height, poll=ENDPOINT_POLL, anchor=state)
+            if not dry_run and journal is not None:
+                save_stroke_progress(journal, number, True, state, control)
             state = self.move_path(state, stroke.points[1:], area, feed,
-                                   self.drive.up if dry_run else height, control, segment_travel=segment_travel)
+                                   self.drive.up if dry_run else height, control,
+                                   segment_travel=segment_travel, lower_pen=not dry_run)
             if not dry_run:
                 self.pen(self.drive.up, control)
                 state = self.wait_idle(control, z=self.drive.up, poll=ENDPOINT_POLL, anchor=state)

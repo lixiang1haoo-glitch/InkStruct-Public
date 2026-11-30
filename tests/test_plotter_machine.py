@@ -576,7 +576,7 @@ def test_short_points_are_batched_to_six_and_preserve_pen_order():
     page = PlotPage(0, 50, 50, (PlotStroke("dense", points),))
     link.run_page(position_page(page, PaperRegistration((0, 0))), WorkArea(0, 0, 50, 50), MotionControl(), feed=2500)
     packets = [p.splitlines() for p in serial.packets if p.startswith(b"G1 X")]
-    assert [len(p) for p in packets] == [6, 6, 2]
+    assert [len(p) for p in packets] == [1, 6, 6, 1]
     assert [line for p in packets for line in p] == [link.xy_command(point, 2500).encode() for point in points[1:]]
     arm = serial.commands.index(b"G1 Z-1.6 F5000\n")
     assert b"G1 X10.5000 Y10.0000 F2500\n" in serial.commands[arm + 1:]
