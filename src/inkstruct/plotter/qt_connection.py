@@ -179,6 +179,7 @@ class N1Worker(QtCore.QThread):
                             raise MachineError("USB 设备与档案不符，请断开串口后重新选择写字机。")
                         self.trace.record("连接", "复用已打开的串口" if recovering else "已打开所选串口")
                         result = link.connect()
+                        self.mm_per_report_unit = link.mm_per_report_unit
                         fresh = link.require_idle()
                         self.stable_on_connect = (result.offset is not None and fresh.offset == result.offset
                                                   and dist(result.position, fresh.position) <= STATIONARY_TOLERANCE_MM)

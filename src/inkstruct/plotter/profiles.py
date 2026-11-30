@@ -229,11 +229,12 @@ class PlotterProfiles:
         return [DeviceProfile.from_storage(profile) for profile in self.read()["devices"].values()]
 
     @catalog_write
-    def save(self, profile):
+    def save(self, profile, *, select=True):
         data = self.read()
         device = asdict(profile)
         data["devices"][profile.id] = device
-        data["selected"] = profile.id
+        if select:
+            data["selected"] = profile.id
         atomic_json(self.path, data)
 
     @catalog_write

@@ -162,8 +162,9 @@ def test_add_and_refresh_unidentified_port_only_opens_explicit_selection(tmp_pat
         ok.click()
         return dialog.result()
     try:
-        monkeypatch.setattr(QtWidgets.QDialog, "exec", choose)
+        from inkstruct.editor.machine_devices import AddDeviceDialog
         settings.add_button.click()
+        choose(settings.findChild(AddDeviceDialog))
         assert panel.profile.port == "COM9" and not opened
         panel.confirm = lambda title, *_: confirmed.append(title) or True
         settings.link.click()

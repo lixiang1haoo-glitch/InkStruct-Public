@@ -165,6 +165,7 @@ class MachinePanel(QtWidgets.QWidget):
     page_selected = QtCore.Signal(int)
     status_changed = QtCore.Signal(str)
     machine_state = QtCore.Signal()
+    profiles_changed = QtCore.Signal()
     connection_changed = QtCore.Signal(bool)
     machine_error = QtCore.Signal(str)
 
@@ -357,6 +358,15 @@ class MachinePanel(QtWidgets.QWidget):
                 self.device_picker.addItem(item.name, item.id)
             if self.profile:
                 self.device_picker.setCurrentIndex(self.device_picker.findData(self.profile.id))
+        self.profiles_changed.emit()
+
+    def register_device(self, profile):
+        if self.profile is None:
+            self.save_profile(profile)
+            return
+        self.store.save(profile, select=False)
+        self.profiles.append(profile)
+        self.reload_profiles()
 
     def save_profile(self, profile, *, confirm_range=False):
         if self.busy is not None:
@@ -419,7 +429,8 @@ class MachinePanel(QtWidgets.QWidget):
         self.set_workspace(self.store.path.parent)
 
     def select_profile(self, identifier):
-        if self.device is not None or self.busy is not None or self.dock_trial:
+        if (self.device is not None or self.busy is not None or self.dock_trial
+                or getattr(self.worker, "retained_port", None)):
             return False
         item = next((p for p in self.profiles if p.id == identifier), None)
         if item is None:
@@ -599,14 +610,16 @@ class MachinePanel(QtWidgets.QWidget):
     def open_devices(self, parent=None):
         from .machine_devices import DeviceDialog
 
-        if self.busy is not None:
+        if self.closing:
             return
-        self.refresh_ports()
-        dialog = DeviceDialog(self, parent)
-        try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
+        dialog = self.findChild(DeviceDialog)
+        if dialog is None:
+            self.refresh_ports()
+            dialog = DeviceDialog(self)
+            dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def capture_position(self, callback, *, datum=False, commissioning=False):
         if self.device is None:
@@ -1195,7 +1208,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.refresh_control_sections(retained)
         self.page_list.setEnabled(document_ready and not busy)
         self.device_picker.setEnabled(not connected and not retained and not busy)
-        self.manage_devices.setEnabled(not busy)
+        self.manage_devices.setEnabled(not self.closing)
         self.release_port_button.setVisible(retained)
         self.release_port_button.setEnabled(not busy)
         self.link_button.setText("重新读取状态" if retained else "断开" if connected else "连接")
@@ -1758,6 +1771,8 @@ class MachinePanel(QtWidgets.QWidget):
                     message = "请选择已实测的版式并恢复停靠点，或重新初始化。"
                     if at_zero(status.position[:2]) and self.pen_raised:
                         QtCore.QTimer.singleShot(0, lambda: self.confirm_zero_dock(status))
+                if getattr(self.worker, "mm_per_report_unit", None) == 25.4:
+                    message += " 设备声明按英寸回报，已换算为毫米。首次使用请在测试纸上先原地核对落笔、抬笔。"
             message += checkpoint_error
         elif kind in {"position-read", "position-datum"}:
             pending, self.position_callback = self.position_callback, None

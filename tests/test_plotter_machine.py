@@ -512,8 +512,8 @@ def test_grbl_reconnect_discards_the_startup_ack_before_querying_units():
     assert not link.responses
 
 
-@pytest.mark.parametrize("setting", ["$13=1", "$13=1 (report inches, bool)", "$13=0.5", "$13=unknown"])
-def test_grbl_connect_rejects_unknown_or_nonmetric_reporting(setting):
+@pytest.mark.parametrize("setting", ["$13=2", "$13=0.5", "$13=unknown", ""])
+def test_grbl_connect_rejects_unknown_reporting_units(setting):
     serial = SimulatedGrbl()
     serial.unit_setting = setting
     with pytest.raises(MachineError, match="毫米"):

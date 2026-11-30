@@ -110,6 +110,18 @@ class Status:
     offset: tuple[float, float, float] | None
     limits: str
 
+    def in_millimetres(self, scale):
+        if scale is None or scale == 1.0:
+            return self
+        def convert(vector):
+            if vector is None:
+                return None
+            result = tuple(value * scale for value in vector)
+            if not all(math.isfinite(value) for value in result):
+                raise MachineError("设备坐标换算为毫米后不是有限数值。")
+            return result
+        return Status(self.state, convert(self.position), convert(self.offset), self.limits)
+
 
 def position_vector(value: str, last_axis=False):
     entries = value.split(",")
@@ -249,7 +261,8 @@ class GrblLink:
         self.status_count = 0
         self.status_at = 0.0
         self.saw_reset = False
-        self.metric = False
+        self.mm_per_report_unit = None
+        self.native_offset = None
         self.motion_active = False
         self.xy_window = None
         self.referenced_idle_xy = None
@@ -278,11 +291,13 @@ class GrblLink:
         if line.startswith("<") or line.lower().startswith(("alarm:", "error:")):
             self.recent_reports.append(line[:512])
         if line.startswith("<"):
-            previous = self.last_status.offset if self.last_status else None
-            self.last_status = decode_status(line, previous, last_axis=self.drive.last_axis)
+            previous = self.native_offset
+            status = decode_status(line, previous, last_axis=self.drive.last_axis)
+            self.native_offset = status.offset
+            self.last_status = status.in_millimetres(self.mm_per_report_unit)
             self.status_count += 1
             self.status_at = monotonic()
-            if self.metric and previous is not None and self.last_status.offset != previous:
+            if self.mm_per_report_unit is not None and previous is not None and self.native_offset != previous:
                 raise MachineError("设备工作坐标偏置已变化。")
             if self.motion_active:
                 state = self.last_status.state
@@ -408,11 +423,13 @@ class GrblLink:
         settings = self.command("$$")
         # CX-Elite appends the setting description after the numeric value.
         unit_settings = [line for line in settings if re.match(r"^\$13\s*=", line)]
-        if len(unit_settings) != 1 or not re.fullmatch(
-            r"\$13\s*=\s*0(?:\.0+)?\s*(?:\([^()]*\))?", unit_settings[0]
-        ):
-            raise MachineError("无法确认设备状态使用毫米。请在设备侧核对 Grbl 的 $13 设置。")
-        self.metric = True
+        unit = (re.fullmatch(r"\$13\s*=\s*([01])(?:\.0+)?\s*(?:\([^()]*\))?", unit_settings[0])
+                if len(unit_settings) == 1 else None)
+        if unit is None:
+            raise MachineError("无法确认 Grbl 的 $13 回报单位。需要 0（毫米）或 1（英寸）。")
+        self.mm_per_report_unit = 25.4 if unit[1] == "1" else 1.0
+        if self.trace:
+            self.trace.record("回报单位", f"$13={unit[1]} · 每单位 {self.mm_per_report_unit:g} mm")
         identity = self.command("$I")
         self.firmware_report = next((line for line in identity if line.startswith("[VER:")), "")
         hard_limits = [line for line in settings if re.match(r"^\$21\s*=", line)]
@@ -438,7 +455,7 @@ class GrblLink:
 
     def require_idle(self, control=None, *, for_motion=False, timeout=2.5, check_reference=True):
         status = self.status(control, timeout=timeout)
-        if not self.metric or status.state != "Idle" or status.position is None:
+        if self.mm_per_report_unit is None or status.state != "Idle" or status.position is None:
             raise MachineError(f"需要设备处于 Idle 并返回有效的毫米工作坐标，当前状态为 {status.state}。")
         if (check_reference and self.referenced_idle_xy is not None
                 and math.dist(status.position[:2], self.referenced_idle_xy) > XY_TOLERANCE_MM):

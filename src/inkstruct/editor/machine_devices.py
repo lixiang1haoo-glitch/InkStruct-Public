@@ -211,9 +211,14 @@ class DeviceDialog(QtWidgets.QDialog):
         self.devices.currentItemChanged.connect(self.select)
         self.use_range.toggled.connect(self.refresh)
         panel.machine_state.connect(self.refresh)
+        panel.profiles_changed.connect(self.reload_devices)
         self.reload()
 
     def reload(self):
+        self.reload_devices()
+        self.load()
+
+    def reload_devices(self):
         with QtCore.QSignalBlocker(self.devices):
             self.devices.clear()
             for device in self.panel.profiles:
@@ -221,7 +226,6 @@ class DeviceDialog(QtWidgets.QDialog):
                 item.setData(QtCore.Qt.ItemDataRole.UserRole, device.id)
                 if device == self.panel.profile:
                     self.devices.setCurrentItem(item)
-        self.load()
 
     def load(self):
         self.range_context = None
@@ -234,15 +238,23 @@ class DeviceDialog(QtWidgets.QDialog):
             self.reload()
 
     def add(self):
-        dialog = AddDeviceDialog(self.panel, self)
+        dialog = self.findChild(AddDeviceDialog)
+        if dialog is None:
+            dialog = AddDeviceDialog(self.panel, self)
+            dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.accepted.connect(lambda: self.register(dialog.profile()))
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def register(self, profile):
         try:
-            if dialog.exec():
-                self.panel.save_profile(dialog.profile())
-                self.reload()
+            self.panel.register_device(profile)
         except (OSError, ValueError) as error:
             self.error.setText(str(error))
-        finally:
-            dialog.deleteLater()
+            return
+        self.refresh()
+        self.error.setText(f"已添加「{profile.name}」。")
 
     def rename_device(self):
         old = self.panel.profile
@@ -332,9 +344,9 @@ class DeviceDialog(QtWidgets.QDialog):
                                     and area.contains(self.panel.device.position[:2]))))
         self.datum_reset.setVisible(located)
         self.devices.setEnabled(idle and not connected and not retained and not trial)
-        self.add_button.setEnabled(idle and not connected and not retained and not trial)
+        self.add_button.setEnabled(not self.panel.closing)
         self.rename_button.setEnabled(bool(profile and idle and not trial))
-        self.remove_button.setEnabled(bool(profile and self.add_button.isEnabled()))
+        self.remove_button.setEnabled(bool(profile and self.devices.isEnabled()))
         self.editor.setEnabled(idle and bool(profile) and not retained)
         self.direction.setEnabled(not connected and not trial)
         self.z_axis.setEnabled(not connected and not trial)
