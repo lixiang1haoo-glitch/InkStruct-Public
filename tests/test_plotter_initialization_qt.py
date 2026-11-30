@@ -157,7 +157,16 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
         assert datum.restart_positions == (() if mode else ((0, 0),) * 4)
         assert datum.boot_mode == (mode or "zero") and manager.redetect.isVisible()
         assert panel.frame == origin
-        visit(lambda w: w.cancel.click())
+        def reinitialize(w):
+            assert w.height_controls.isVisible() and not w.choice.isVisible()
+            assert w.heading.text() == "校准落笔和抬笔高度"
+            before = len(controller.commands)
+            w.advance.click()
+            wait()
+            assert w.choice.isVisible() and not w.height_controls.isVisible()
+            assert len(controller.commands) == before
+            w.cancel.click()
+        visit(reinitialize)
         assert panel.datum_located and panel.profile.datum == datum
         def cancel_restart(w):
             assert w.modes[""].isChecked()

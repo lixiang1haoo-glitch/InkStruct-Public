@@ -127,6 +127,9 @@ class N1Worker(QtCore.QThread):
         self.requests.put(("accept-control", (evidence,), None))
         self.needs_probe = False
 
+    def update_pen_drive(self, drive):
+        self.requests.put(("update-pen-drive", (drive,), None))
+
     def restore_idle_reference(self, xy):
         # Ordered ahead of any subsequent motion submitted by the GUI.
         self.requests.put(("restore-idle-reference", (xy,), None))
@@ -146,6 +149,17 @@ class N1Worker(QtCore.QThread):
                 if kind == "accept-control":
                     if link and args[0] == self.measured_control:
                         self.drive = link.drive = args[0].drive
+                    continue
+                if kind == "update-pen-drive":
+                    if link and not self.needs_probe and not self.retained_port:
+                        # A direction edit can put the current Z outside the new pen range.
+                        # Manual lift still checks a fresh reading against this last known position.
+                        status = link.last_status
+                        if status and status.state == "Idle" and status.position:
+                            z = status.position[2]
+                            if self.drive.accepts(z):
+                                link.last_test_z = z
+                        self.drive = link.drive = args[0]
                     continue
                 if kind == "restore-idle-reference":
                     if link is not None and not self.retained_port:
@@ -227,9 +241,6 @@ class N1Worker(QtCore.QThread):
                                                   previous_drive=self.drive)
                             if control.manual_reference_lost:
                                 raise MachineError("试笔时 XY 位置已变化，请恢复位置。")
-                            if kind == "height-up":
-                                self.measured_control = ControlEvidence(link.firmware_report, link.declared_scale,
-                                                                        link.mm_per_report_unit, draft_drive)
                         finally:
                             link.drive = self.drive
                     elif kind == "probe-down" or kind == "probe-up":

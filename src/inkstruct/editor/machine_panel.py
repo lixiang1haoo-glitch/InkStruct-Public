@@ -606,9 +606,26 @@ class MachinePanel(QtWidgets.QWidget):
     def needs_control_probe(self):
         return self.device is not None and getattr(self.worker, "needs_probe", False)
 
-    def accept_control_probe(self, *, heights_only=False):
+    def _save_pen_settings(self, profile, evidence):
+        heights = dict(profile.pen_heights)
+        if profile.active_pen:
+            heights[profile.active_pen] = evidence.drive.default
+        self._persist_profile(replace(profile, pen_heights=tuple(heights.items()),
+                                      pen_drive=evidence.drive, control_evidence=evidence))
+
+    def save_pen_drive(self, drive):
+        profile = self.profile
+        if self.device is None or self.busy or self.needs_control_probe or not profile.control_evidence:
+            raise ValueError("请连接设备并完成笔控识别后再保存。")
+        evidence = replace(profile.control_evidence, drive=drive)
+        self._save_pen_settings(profile, evidence)
+        self.worker.update_pen_drive(drive)
+        self.worker.trace.record("保存笔高", f"落笔 Z={drive.default:g}，抬笔 Z={drive.up:g} mm")
+        self.refresh_buttons()
+
+    def accept_control_probe(self):
         evidence = self.worker.measured_control
-        if self.device is None or self.needs_control_probe == heights_only or self.busy or evidence is None:
+        if not self.needs_control_probe or self.busy or evidence is None:
             raise ValueError("请先完成本次连接的检测。")
         profile = self.profile
         previous = profile.control_evidence
@@ -616,15 +633,10 @@ class MachinePanel(QtWidgets.QWidget):
         if (old_scale != evidence.measured_scale or
                 previous and previous.firmware != evidence.firmware):
             profile = replace(profile, datum=None, offset=None, area=None)
-        heights = dict(profile.pen_heights)
-        if profile.active_pen:
-            heights[profile.active_pen] = evidence.drive.default
-        self._persist_profile(replace(profile, pen_heights=tuple(heights.items()),
-                                      pen_drive=evidence.drive, control_evidence=evidence))
+        self._save_pen_settings(profile, evidence)
         self.worker.accept_control(evidence)
-        self.worker.trace.record("用户确认", "已确认升降笔坐标" if heights_only else "笔尖动作和短距离试动均已核对")
-        if not heights_only:
-            self.invalidate_datum()
+        self.worker.trace.record("用户确认", "笔尖动作和短距离试动均已核对")
+        self.invalidate_datum()
         self.refresh_buttons()
 
     def open_initialization(self, parent=None, *, detect=False, heights_only=False):

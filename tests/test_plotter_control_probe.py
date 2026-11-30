@@ -219,8 +219,7 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
         wait()
         assert panel.profile.pen_drive.positive and panel.profile.control_evidence.measured_scale == 1.
         assert panel.profile.datum == profile.datum and not panel.datum_located
-        if old_calibration:
-            assert wizard.result() == QtWidgets.QDialog.DialogCode.Accepted
+        assert wizard.choice.isVisible() and not wizard.height_controls.isVisible()
         wizard.reject()
         # Independent tuning uses only Z and keeps the device calibration.
         serial.commands.clear()
@@ -232,7 +231,7 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
         assert tuner.down_z.value() == 4.6 and serial.commands == []
         tuner.try_pen.click()
         wait()
-        assert serial.position[2] == 4.6 and not tuner.advance.isEnabled()
+        assert serial.position[2] == 4.6 and tuner.advance.isEnabled()
         tuner.up_z.setValue(.8)
         tuner.try_pen.click()
         wait()
@@ -242,6 +241,36 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
         assert panel.profile.pen_drive.up == .8 and panel.profile.writing_height == 4.6
         assert panel.profile.datum == profile.datum
         assert not any(cmd.startswith((b"$J", b"G1 X")) for cmd in serial.commands)
+        # COM4 report: a valid 6/2 draft saves with no previous trial, or
+        # directly after a down trial while the toggle offers "试抬笔".
+        for test_down in (False, True):
+            tuner = InitializationDialog(panel, panel, heights_only=True)
+            tuner.show()
+            tuner.down_z.setValue(5.9)
+            tuner.up_z.setValue(2.)
+            tuner.down_z.setValue(6.)
+            serial.commands.clear()
+            if test_down:
+                tuner.try_pen.click()
+                wait()
+                assert tuner.try_pen.text() == "试抬笔" and serial.position[2] == 6.
+            saved_at = list(serial.commands)
+            assert saved_at == [] or test_down
+            assert tuner.advance.isEnabled()
+            tuner.advance.click()
+            wait()
+            assert tuner.result() == QtWidgets.QDialog.DialogCode.Accepted
+            saved = panel.store.devices()[0]
+            assert (saved.writing_height, saved.pen_drive.up) == (6., 2.)
+            assert saved.control_evidence.measured_scale == 1. and saved.datum == profile.datum
+            assert serial.commands == saved_at
+        tuner = InitializationDialog(panel, panel, heights_only=True)
+        tuner.show()
+        tuner.down_z.setValue(1.)
+        assert not tuner.advance.isEnabled()
+        assert "至少相隔" in tuner.instructions.text()
+        tuner.cancel.click()
+        assert panel.store.devices()[0].writing_height == 6.
         panel.submit("disconnect")
         wait()
         panel.shutdown()
@@ -254,7 +283,7 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
         assert set(serial.commands) == {b"?", b"$$\n", b"$I\n"}
         assert panel.submit("device-jog", (1.,0.), None, 1200)
         wait()
-        assert serial.position == [2., 0., .8] and panel.worker.drive.positive
+        assert serial.position == [2., 0., 2.] and panel.worker.drive.positive
     finally:
         panel.shutdown()
         panel.close()
