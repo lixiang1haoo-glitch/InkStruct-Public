@@ -1741,7 +1741,7 @@ class MachinePanel(QtWidgets.QWidget):
                                         else "设备尚未连接")
             self.preview.point = None
         elif self.needs_control_probe:
-            self.position_label.setText("设备已连接 · 待识别笔控与点动")
+            self.position_label.setText("设备已连接 · 待识别笔控与点动" + (" · 笔高未确认" if self.pen_height_uncertain else ""))
             self.preview.point = None
         else:
             x, y, z = self.device.position

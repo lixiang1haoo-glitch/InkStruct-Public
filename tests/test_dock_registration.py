@@ -151,7 +151,7 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
     panel = MachinePanel(None, worker_factory=lambda w: N1Worker(w, serial_factory=transport),
                          ports=lambda: [port])
     panel.set_workspace(tmp_path)
-    panel.save_profile(DeviceProfile.create("N1", "sim", "usb-id"))
+    panel.save_profile(serial.verified_profile(DeviceProfile.create("N1", "sim", "usb-id")))
     panel.confirm = lambda *_: True
     template = FlowTemplate()
     pages = tuple(Page(i, (), (PaintOp(str(i), ((6+i, 7.), (8+i, 9.)), .3),)) for i in range(3))
@@ -356,14 +356,14 @@ def test_clean_window_close_away_from_dock_restores_full_mapping(tmp_path):
     from test_plotter_machine import SimulatedGrbl
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    p = device()
+    serial = SimulatedGrbl()
+    p = serial.verified_profile(device())
     store = PlotterProfiles(tmp_path)
     store.save(p)
     key = "archived-layout"
     mark = PageAlignment((10., 15.))
     store.save_sheet(p, key, mark.a, (80, 95), 3, layout={"family": "other-template",
                      "title": "实验报告 · 第 3 页", "size": [210, 297]})
-    serial = SimulatedGrbl()
     serial.position[:] = [20., 35., 0.]
 
     def wait(panel):

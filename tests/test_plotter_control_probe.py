@@ -20,6 +20,8 @@ class ProbeController(SimulatedGrbl):
 
     def raw_report(self, state, coords):
         raw = ",".join(f"{float(v)/self.scale:.3f}" for v in coords.split(","))
+        if state == 'Run' and any(cmd.startswith(b'$J=') for cmd in self.commands[-2:]):
+            state = 'Jog'
         return f"<{state}|MPos:{raw}|Bf:15,512|FS:0,0|WCO:0.000,0.000,0.000>"
 
     def write_line(self, data):
