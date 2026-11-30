@@ -166,6 +166,7 @@ class MachinePanel(QtWidgets.QWidget):
     status_changed = QtCore.Signal(str)
     machine_state = QtCore.Signal()
     profiles_changed = QtCore.Signal()
+    shutting_down = QtCore.Signal()
     connection_changed = QtCore.Signal(bool)
     machine_error = QtCore.Signal(str)
 
@@ -1896,6 +1897,7 @@ class MachinePanel(QtWidgets.QWidget):
     def shutdown(self):
         closing_profile, closing_frame = self.profile, self.frame if self.datum_located and not self.busy else None
         self.closing = True
+        self.shutting_down.emit()
         for work in (self.estimate_work, self.session_work, self.placement_work):
             work.cancel()
         self.page_executor.shutdown(wait=False, cancel_futures=True)

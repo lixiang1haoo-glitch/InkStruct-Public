@@ -212,6 +212,7 @@ class DeviceDialog(QtWidgets.QDialog):
         self.use_range.toggled.connect(self.refresh)
         panel.machine_state.connect(self.refresh)
         panel.profiles_changed.connect(self.reload_devices)
+        panel.shutting_down.connect(self.close)
         self.reload()
 
     def reload(self):
@@ -439,9 +440,9 @@ class DeviceDialog(QtWidgets.QDialog):
         self.panel.submit("device-jog", profile.axes.map(x, y), self.panel.confirmed_area, profile.feed)
 
     def reject(self):
-        if self.panel.is_moving:
+        if not self.panel.closing and self.panel.is_moving:
             self.error.setText("请先完成或停止设备运动。")
             return
-        if self.panel.busy in {"position-read", "position-datum"}:
+        if not self.panel.closing and self.panel.busy in {"position-read", "position-datum"}:
             return
         super().reject()

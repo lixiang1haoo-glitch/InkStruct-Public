@@ -146,7 +146,10 @@ def test_qt_register_during_motion_preserves_active_session_and_stop(tmp_path):
         wait_for(lambda: panel.busy is None and panel.worker.retained_port is None)
         assert panel.select_profile(panel.profiles[-1].id) and panel.profile.port == "COM4"
         assert manager.devices.currentItem().text().endswith("COM4")
+        panel.shutdown()
+        assert not manager.isVisible()
     finally:
         release.set()
-        panel.shutdown()
+        if not panel.closing:
+            panel.shutdown()
         panel.close()
