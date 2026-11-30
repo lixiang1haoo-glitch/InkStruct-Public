@@ -37,6 +37,14 @@ def test_profiles_remain_compatible_and_new_drive_is_device_local():
     assert positive.writing_height == 4 and original.writing_height == -1.1
     assert reconnect_key(original) != reconnect_key(positive)
     assert DeviceProfile.from_storage(asdict(positive)) == positive
+    legacy.pop("writing_z_feed")
+    assert DeviceProfile.from_storage(legacy).job_z_feed == 5000
+    assert positive.job_z_feed == 3000
+    explicit = replace(positive, writing_z_feed=1200)
+    assert DeviceProfile.from_storage(asdict(explicit)).job_z_feed == 1200
+    assert reconnect_key(explicit) == reconnect_key(positive)
+    with pytest.raises(ValueError):
+        replace(positive, writing_z_feed=-1)
 
 
 @pytest.mark.parametrize("positive", [False, True])
@@ -48,8 +56,11 @@ def test_print_page_uses_selected_physical_z_and_keeps_xy_checks(positive):
     page = position_page(page_fixture(), PaperRegistration((0, 0)))
     link.run_page(page, None, MotionControl())
     z = [c for c in serial.commands if c.startswith(b"G1 Z")]
-    assert z.count(b"G1 Z4 F300\n" if positive else b"G1 Z-1.6 F5000\n") == len(page.strokes)
-    assert z[-1] == (b"G1 Z0 F300\n" if positive else b"G1 Z0 F5000\n")
+    assert z.count(b"G1 Z4 F3000\n" if positive else b"G1 Z-1.6 F5000\n") == len(page.strokes)
+    assert z[-1] == (b"G1 Z0 F3000\n" if positive else b"G1 Z0 F5000\n")
+    serial.commands.clear()
+    link.run_page(page, None, MotionControl(), z_feed=1200)
+    assert all(c.endswith(b"F1200\n") for c in serial.commands if c.startswith(b"G1 Z"))
     link.referenced_idle_xy = (100., 100.)
     start = len(serial.commands)
     with pytest.raises(MachineError, match="待机期间"):
@@ -168,7 +179,9 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
         dialog.show()
         dialog.direction.setCurrentIndex(1)
         dialog.z_axis.setCurrentIndex(1)
+        dialog.writing_z_feed.setValue(2340)
         dialog.save_button.click()
+        assert panel.store.devices()[0].job_z_feed == panel.profile.job_z_feed == 2340
         assert panel.profile.pen_drive == PenDrive(True, True)
         dialog.link.click()
         wait(lambda: panel.busy is None and panel.device is not None)

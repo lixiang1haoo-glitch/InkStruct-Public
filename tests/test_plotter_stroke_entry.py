@@ -20,7 +20,7 @@ def test_page_accepts_descent_only_at_entry_and_preserves_progress(drive, outcom
     placed = position_page(PlotPage(0, 30, 30, (PlotStroke("corner", points),)), PaperRegistration((0., 0.)))
     first = (link.xy_command(points[1], 5000) + "\n").encode()
     second = (link.xy_command(points[2], 5000) + "\n").encode()
-    down = f"G1 Z{drive.default:g} F{300 if drive.positive else 5000}\n".encode()
+    down = f"G1 Z{drive.default:g} F{drive.writing_z_feed}\n".encode()
     journal = []
 
     class Journal:
@@ -44,8 +44,7 @@ def test_page_accepts_descent_only_at_entry_and_preserves_progress(drive, outcom
                 delayed.append(report("Run", f"10.5,10,{middle}"))
             elif outcome == "wrong_xy":
                 delayed.append(report("Run", f"10,9.5,{drive.default}"))
-        if cmd == second:
-            assert not delayed
+
     serial.report = lambda state, xyz: delayed.popleft() if delayed else report(state, xyz)
     serial.on_write = on_write
     def write():
@@ -53,13 +52,19 @@ def test_page_accepts_descent_only_at_entry_and_preserves_progress(drive, outcom
 
     if outcome == "ok":
         write()
+        between = serial.trace[serial.trace.index(first):serial.trace.index(second)]
+        assert not any(isinstance(v, str) and f",{drive.default}|WCO:" in v for v in between)
         assert serial.position == [11., 11., drive.up]
         assert journal == [(0, True), (1, False)]
     else:
         with pytest.raises(MachineError):
             write()
         assert journal == [(0, True)]
-        assert second not in serial.commands
+        assert serial.commands.count(down) == 1
+        if outcome != "z_rejected":
+            # Segments can already be in the planner before the next report.
+            assert second in serial.commands
+            assert not any(c.startswith(b"G1 Z") for c in serial.commands[serial.commands.index(first):])
     if outcome == "z_rejected":
         assert first not in serial.commands
     else:
@@ -75,7 +80,7 @@ def test_stalled_lowering_drains_queued_segment_before_recoverable_fault():
     first = b"G1 X11.0000 Y10.0000 F5000\n"
     clock = [0.]
     def stall(cmd):
-        if cmd == first:
+        if cmd.startswith(b"G1 X") and first in serial.commands:
             serial.position[:] = [10., 10., -.5]
         if cmd == b"?" and first in serial.commands:
             clock[0] += .25
@@ -88,4 +93,4 @@ def test_stalled_lowering_drains_queued_segment_before_recoverable_fault():
         link.run_page(page, None, MotionControl(), feed=5000)
     assert failure.value.anchor.position == (10., 10., -.5)
     assert b"G4 P0\n" in serial.commands[serial.commands.index(first):]
-    assert b"G1 X11.0000 Y11.0000 F5000\n" not in serial.commands
+    assert b"G1 X11.0000 Y11.0000 F5000\n" in serial.commands

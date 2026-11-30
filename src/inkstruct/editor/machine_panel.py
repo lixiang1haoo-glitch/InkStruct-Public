@@ -1674,7 +1674,7 @@ class MachinePanel(QtWidgets.QWidget):
                 self.prepare_session()
             if self.journal:
                 self.journal = replace(self.journal, placement=self.placement_details())
-            options.update(height=self.profile.writing_height, start=start, journal=self.journal)
+            options.update(z_feed=self.profile.job_z_feed, height=self.profile.writing_height, start=start, journal=self.journal)
         if self.submit(kind, job, area, self.profile.feed, options):
             self.preview_button.setChecked(False)
             self.toggle_preview()

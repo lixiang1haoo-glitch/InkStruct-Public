@@ -154,6 +154,11 @@ class DeviceProfile:
     stop_generation: str = ""
     pen_drive: PenDrive = PenDrive()
     control_evidence: ControlEvidence | None = None
+    writing_z_feed: int | None = None
+
+    @property
+    def job_z_feed(self):
+        return self.pen_drive.writing_z_feed if self.writing_z_feed is None else self.writing_z_feed
 
     def accepts_sheet(self, record):
         return bool(self.datum and self.datum.boot_mode and record and record.get("generation") == self.datum.id
@@ -189,6 +194,9 @@ class DeviceProfile:
             object.__setattr__(self, "datum", None)
         if self.offset is not None:
             object.__setattr__(self, "offset", machine_point(self.offset))
+        if self.writing_z_feed is not None and (type(self.writing_z_feed) is not int
+                                                or not 60 <= self.writing_z_feed <= MAX_WRITE_FEED):
+            raise ValueError(f"书写升降笔速度应在 60–{MAX_WRITE_FEED} mm/min 内。")
         if type(self.feed) is not int or not 60 <= self.feed <= MAX_WRITE_FEED:
             raise ValueError(f"XY 运动速度应在 60–{MAX_WRITE_FEED} mm/min 内。")
         if isinstance(self.control_evidence, dict):

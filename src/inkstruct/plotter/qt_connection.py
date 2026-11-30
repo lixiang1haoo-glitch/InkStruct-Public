@@ -300,7 +300,7 @@ class N1Worker(QtCore.QThread):
                         options = dict(settings[0]) if settings else {}
                         dock = options.pop("failure_dock", None)
                         self.trace.record("作业", f"页={page.index + 1} · 笔数={len(page.strokes)} · 速度={feed} · "
-                                          f"工作范围={area} · 从已完成 {options.get('start', 0)} 笔开始")
+                                          f"书写Z速度={options.get('z_feed', link.drive.writing_z_feed)} · 工作范围={area} · 从已完成 {options.get('start', 0)} 笔开始")
                         try:
                             result = link.run_page(page, area, control, dry_run=kind == "dry", feed=feed, **options)
                         except PageInterrupted as error:
