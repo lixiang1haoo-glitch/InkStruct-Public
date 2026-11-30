@@ -162,7 +162,7 @@ class DeviceProfile:
     @property
     def writing_height(self):
         height = dict(self.pen_heights).get(self.active_pen, self.pen_drive.default)
-        return height if self.pen_drive.accepts(height) else self.pen_drive.default
+        return height if self.pen_drive.accepts_down(height) else self.pen_drive.default
 
     @classmethod
     def create(cls, name, port, serial=""):

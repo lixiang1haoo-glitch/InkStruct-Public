@@ -26,13 +26,14 @@ class PenCalibration(QtWidgets.QDialog):
         form.addWidget(label("笔具名称（可输入新名称）"))
         form.addWidget(self.name)
         self.height = QtWidgets.QDoubleSpinBox()
-        self.height.setRange(*((.1, 10.) if panel.profile.pen_drive.positive else (PEN_DOWN, -.1)))
+        drive = panel.profile.pen_drive
+        self.height.setRange(*((drive.up + .1, 10.) if drive.positive else (PEN_DOWN, drive.up - .1)))
         self.height.setDecimals(2)
         self.height.setSingleStep(.1)
         self.height.setSuffix(" mm")
         self.height.setValue(.1 if panel.profile.pen_drive.positive else -.1)
         self.name.currentTextChanged.connect(self.select_pen)
-        form.addWidget(label("① 从接近 0 的高度开始。每次调低一点，点「试触纸」，直到笔尖刚好接触纸面。"))
+        form.addWidget(label("① 从接近抬笔坐标的位置开始。每次微调坐标，点「试触纸」，直到笔尖刚好接触纸面。"))
         form.addWidget(self.height)
         self.touch = panel.button("试触纸", self.contact)
         form.addWidget(self.touch)
@@ -53,9 +54,9 @@ class PenCalibration(QtWidgets.QDialog):
 
     def select_pen(self, name):
         drive = self.panel.profile.pen_drive
-        near_zero = .1 if drive.positive else -.1
-        value = dict(self.panel.profile.pen_heights).get(name, near_zero)
-        self.height.setValue(value if drive.accepts(value) else near_zero)
+        near_up = drive.up + (.1 if drive.positive else -.1)
+        value = dict(self.panel.profile.pen_heights).get(name, near_up)
+        self.height.setValue(value if drive.accepts_down(value) else near_up)
         self.reset_test()
 
     def reset_test(self, *_):

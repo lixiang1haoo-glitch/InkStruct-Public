@@ -8,9 +8,9 @@ from .grbl import PEN_UP, STATIONARY_TOLERANCE_MM, Z_TOLERANCE_MM
 from .physical import machine_point
 
 
-def idle_xy(status):
+def idle_xy(status, up=PEN_UP):
     if (status is None or status.state != "Idle" or not status.position
-            or abs(status.position[2] - PEN_UP) > Z_TOLERANCE_MM):
+            or abs(status.position[2] - up) > Z_TOLERANCE_MM):
         raise ValueError("请抬笔、停稳并重新读取位置。")
     return machine_point(status.position[:2])
 
@@ -29,10 +29,10 @@ class DockTrial:
     origin: tuple | None = None
     trial_axes: object = None
 
-    def record_restart(self, connection, status):
+    def record_restart(self, connection, status, up=PEN_UP):
         if self.mode or not connection or connection == self.connection:
             raise ValueError("请保持笔尖不动，重启设备并手动重连。")
-        point = idle_xy(status)
+        point = idle_xy(status, up)
         self.connection = connection
         self.readings.append(point)
         if len(self.readings) == 3:
@@ -49,14 +49,14 @@ class DockTrial:
 def reconnect_key(profile):
     parts = [profile.id, profile.serial, asdict(profile.axes), profile.datum.id]
     if profile.pen_drive.positive or profile.pen_drive.last_axis:
-        parts.append(asdict(profile.pen_drive))
+        parts.append({"positive": profile.pen_drive.positive, "last_axis": profile.pen_drive.last_axis})
     return digest(parts)
 
 
 def idle_checkpoint(profile, frame, status):
     if frame is None or not profile.serial or not profile.datum or not profile.datum.boot_mode:
         return None
-    xy = idle_xy(status)
+    xy = idle_xy(status, profile.pen_drive.up)
     if status.offset is None or at_zero(xy):
         return None
     return dict(schema="dock-idle-v1", identity=reconnect_key(profile), xy=xy,
@@ -64,7 +64,7 @@ def idle_checkpoint(profile, frame, status):
 
 
 def restored_frame(profile, saved, status):
-    xy = idle_xy(status)
+    xy = idle_xy(status, profile.pen_drive.up)
     if (at_zero(xy) or status.offset is None or not profile.serial or not profile.datum
             or not profile.datum.boot_mode or not saved or saved.get("schema") != "dock-idle-v1"
             or saved.get("identity") != reconnect_key(profile)

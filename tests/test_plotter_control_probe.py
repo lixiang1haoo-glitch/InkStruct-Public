@@ -194,25 +194,25 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
         assert not panel.submit("device-jog", (1.,0.), None, 2500)
         wizard = InitializationDialog(panel, panel)
         wizard.show()
-        wizard.probe_direction.setCurrentIndex(2)
-        assert not wizard.advance.isEnabled() and not wizard.probe_raise.isEnabled()
+        wizard.reverse.click()
+        assert not wizard.advance.isEnabled()
         assert not any(cmd.startswith((b"G1 ", b"$J=")) for cmd in serial.commands)
-        wizard.probe_direction.setCurrentIndex(1)
-        wizard.advance.click()
+        wizard.try_pen.click()
         wait()
         assert serial.position[2] == 4.
-        # User did not see the physical pen drop, although firmware reported Z4.
-        wizard.probe_raise.click()
+        wizard.try_pen.click()
         wait()
-        assert serial.position[2] == 0. and wizard.probe_step == "down"
+        assert serial.position[2] == 0.
         assert not any(cmd.startswith(b"$J=") for cmd in serial.commands)
         wizard.reject()
         assert panel.store.devices()[0].control_evidence is None
         wizard = InitializationDialog(panel, panel)
         wizard.show()
-        wizard.probe_direction.setCurrentIndex(1)
-        for _ in range(3):
-            wizard.advance.click()
+        wizard.reverse.click()
+        wizard.up_z.setValue(.6)
+        wizard.down_z.setValue(4.5)
+        for button in (wizard.try_pen, wizard.try_pen, wizard.advance):
+            button.click()
             wait()
         assert wizard.probe_step == "confirm" and panel.store.devices()[0].control_evidence is None
         wizard.advance.click()
@@ -222,6 +222,26 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
         if old_calibration:
             assert wizard.result() == QtWidgets.QDialog.DialogCode.Accepted
         wizard.reject()
+        # Independent tuning uses only Z and keeps the device calibration.
+        serial.commands.clear()
+        tuner = InitializationDialog(panel, panel, heights_only=True)
+        tuner.show()
+        plus = next(button for button in tuner.findChildren(QtWidgets.QPushButton)
+                    if button.accessibleName() == "增大落笔 Z 坐标")
+        plus.click()
+        assert tuner.down_z.value() == 4.6 and serial.commands == []
+        tuner.try_pen.click()
+        wait()
+        assert serial.position[2] == 4.6 and not tuner.advance.isEnabled()
+        tuner.up_z.setValue(.8)
+        tuner.try_pen.click()
+        wait()
+        assert tuner.advance.isEnabled(), panel.report.text()
+        tuner.advance.click()
+        wait()
+        assert panel.profile.pen_drive.up == .8 and panel.profile.writing_height == 4.6
+        assert panel.profile.datum == profile.datum
+        assert not any(cmd.startswith((b"$J", b"G1 X")) for cmd in serial.commands)
         panel.submit("disconnect")
         wait()
         panel.shutdown()
@@ -234,7 +254,37 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
         assert set(serial.commands) == {b"?", b"$$\n", b"$I\n"}
         assert panel.submit("device-jog", (1.,0.), None, 1200)
         wait()
-        assert serial.position == [2., 0., 0.] and panel.worker.drive.positive
+        assert serial.position == [2., 0., .8] and panel.worker.drive.positive
     finally:
         panel.shutdown()
         panel.close()
+
+
+@pytest.mark.parametrize("drive", [PenDrive(up=-.3, down=-1.3), PenDrive(True, up=.7, down=4.2)])
+def test_saved_height_across_write_travel_pause_and_parking(drive):
+    from inkstruct.plotter.physical import PaperRegistration, WorkArea, position_page
+    from test_plotter_machine import page_fixture
+
+    serial = SimulatedGrbl()
+    link, control = GrblLink(serial, drive=drive), MotionControl(drive=drive)
+    link.connect()
+    area = WorkArea(-5, -5, 100, 100)
+    page = position_page(page_fixture(), PaperRegistration((10, 20)))
+    def heights():
+        return [float(line.split()[1][1:]) for line in serial.commands if line.startswith(b"G1 Z")]
+    for dry in (True, False):
+        serial.commands.clear()
+        link.run_page(page, area, control, dry_run=dry)
+        assert set(heights()) == ({drive.up} if dry else {drive.up, drive.default})
+        assert heights()[-1] == drive.up
+    state = link.set_pen(True, None, control)
+    assert control.request_idle_pause(drive.up)
+    link.pen_state = lambda status: control.resume_idle() if status.position[2] == drive.up else None
+    serial.commands.clear()
+    link.manual_at_rest(state, control)
+    assert heights() == [drive.up, drive.default]
+    serial.commands.clear()
+    end, parked = link.park_interrupted_page(state, control, area, (0, 0), 2500)
+    assert parked and end.position == (0., 0., drive.up)
+    assert set(heights()) == {drive.up}
+    assert link.confirm_datum_position(control).position == end.position

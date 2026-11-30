@@ -67,14 +67,23 @@ class PenDrive:
     """The selected device's physical Z convention. Never infer direction from a position."""
     positive: bool = False
     last_axis: bool = False
+    up: float = PEN_UP
+    down: float | None = None
 
     def __post_init__(self):
         if type(self.positive) is not bool or type(self.last_axis) is not bool:
             raise ValueError("笔控设置无效")
 
+        if not self.accepts(self.up) or not self.accepts_down(self.default):
+            raise ValueError("请核对升降笔坐标和方向，两点至少相隔 0.1 mm。")
+
     @property
     def default(self):
-        return 4.0 if self.positive else PEN_DOWN
+        return (4.0 if self.positive else PEN_DOWN) if self.down is None else self.down
+
+    def accepts_down(self, height):
+        gap = (height - self.up) if self.positive else (self.up - height)
+        return self.accepts(height) and gap >= .1 - 1e-9
 
     def accepts(self, height, margin=0.):
         low, high = (0., 10.) if self.positive else (PEN_DOWN, 0.)
@@ -266,6 +275,7 @@ class GrblLink:
         self.paused_seconds = 0.0
         self.serial = serial
         self.drive = drive
+        self.last_test_z = None
         self.trace = trace
         self.phase = phase
         self.progress = progress
@@ -282,6 +292,7 @@ class GrblLink:
         self.probing_jog = False
         self.probe_pen_scale = None
         self.probe_raised = False
+        self.probe_contact = None
         self.motion_active = False
         self.xy_window = None
         self.referenced_idle_xy = None
@@ -513,13 +524,12 @@ class GrblLink:
         self.probe_raised = False
         if down:
             self.probe_pen_scale = None
+            self.probe_contact = None
         self.require_idle(control, check_reference=False)
         before = self.native_status.position
-        if not self.drive.accepts(height) or down and abs(height) < .1:
+        if not self.drive.accepts(height) or down and not self.drive.accepts_down(height):
             raise ValueError("请核对已选择的落笔方向和笔高。")
-        target = height if down else PEN_UP
-        if down and abs(before[2]) > Z_TOLERANCE_MM / 25.4:
-            raise ValueError("先点击原地抬笔，确认笔尖抬起后再检测落笔。")
+        target = height if down else self.drive.up
         self.command("G21 G90 G94", control)
         self.motion_active = True
         self.pen(target, control)
@@ -527,10 +537,16 @@ class GrblLink:
             candidates = (self.probe_pen_scale,) if not down and self.probe_pen_scale else (1., 25.4)
             scales = [s for s in candidates if abs(xyz[2] * s - target) <= Z_TOLERANCE_MM
                       and math.dist(before[:2], xyz[:2]) * s <= XY_TOLERANCE_MM]
-            if down and len(scales) == 1:
+            if not down and self.probe_contact is not None:
+                contact_target, raw_z = self.probe_contact
+                scales = [s for s in scales if abs((xyz[2] - raw_z) * s -
+                                                    (target - contact_target)) <= Z_TOLERANCE_MM]
+            if len(scales) == 1 and (down or self.probe_contact is not None):
                 self.probe_pen_scale = scales[0]
-            return bool(scales) and (not down or self.probe_pen_scale is not None)
+            return bool(scales)
         raw = self._probe_idle(control, matches)
+        if down:
+            self.probe_contact = (height, raw.position[2])
         self.probe_raised = not down
         return raw.in_millimetres(self.mm_per_report_unit)
 
@@ -544,7 +560,7 @@ class GrblLink:
         start = self.native_status.position
         if math.dist(initial, start) * scale > STATIONARY_TOLERANCE_MM:
             raise ValueError("试动前的坐标仍在变化，请等设备停稳后重试。")
-        if abs(start[2] * scale) > Z_TOLERANCE_MM:
+        if abs(start[2] * scale - self.drive.up) > Z_TOLERANCE_MM:
             raise ValueError("请先确认笔尖已抬起。")
         if area:
             xy = tuple(v * scale for v in start[:2])
@@ -588,10 +604,10 @@ class GrblLink:
 
     def confirm_datum_position(self, control, *, retry_unstable=False):
         first = self.require_idle(control)
-        if abs(first.position[2] - PEN_UP) > Z_TOLERANCE_MM:
+        if abs(first.position[2] - self.drive.up) > Z_TOLERANCE_MM:
             raise ValueError("请先抬笔，再记录机身基准。")
         second = self.require_idle(control)
-        if (abs(second.position[2] - PEN_UP) > Z_TOLERANCE_MM
+        if (abs(second.position[2] - self.drive.up) > Z_TOLERANCE_MM
                 or math.dist(first.position[:2], second.position[:2]) > XY_TOLERANCE_MM):
             if retry_unstable:
                 raise ValueError("笔尖读数尚未稳定，请保持笔尖不动后重试。")
@@ -721,7 +737,7 @@ class GrblLink:
                 for index in range(1, steps + 1):
                     target = machine_point(tuple(a + (b - a) * index / steps
                                                  for a, b in zip(start, end, strict=True)))
-                    window = XYWindow(None, PEN_UP, [state.position[:2]])
+                    window = XYWindow(None, self.drive.up, [state.position[:2]])
                     self.xy_window = window
                     self.send_xy_packet([target], [self.xy_command(target, feed)], control, monotonic())
                     state = self.finish_xy(window, feed, control)
@@ -733,7 +749,7 @@ class GrblLink:
 
     def move_path(self, state, points, area, feed, z, control, *, segment_travel=True):
         state = self.manual_at_rest(state, control)
-        if self.segment_unbounded_travel and segment_travel and area is None and z == PEN_UP:
+        if self.segment_unbounded_travel and segment_travel and area is None and z == self.drive.up:
             return self.bounded_pen_up(state, points, feed, control)
         start = state.position[:2]
         pending = deque()
@@ -794,10 +810,12 @@ class GrblLink:
             raise MachineError("笔尖未确认停稳，或设备坐标已变化。")
         return fresh
 
-    def change_height(self, state, target, control, *, manual=False):
+    def change_height(self, state, target, control, *, manual=False, previous_drive=None):
         if not self.drive.accepts(target):
             raise ValueError("笔尖高度超出设备支持的范围。")
-        if not self.drive.accepts(state.position[2], Z_TOLERANCE_MM):
+        if not (self.drive.accepts(state.position[2], Z_TOLERANCE_MM)
+                or manual and previous_drive and previous_drive.accepts(state.position[2], Z_TOLERANCE_MM)
+                or manual and self.last_test_z is not None and abs(state.position[2] - self.last_test_z) <= Z_TOLERANCE_MM):
             raise MachineError("当前 Z 坐标超出升降笔范围。")
         self.pen(target, control)
         if manual:
@@ -829,7 +847,7 @@ class GrblLink:
             return state
         anchor = state.position[:2]
         original_z = (max(0., min(10., state.position[2])) if self.drive.positive else
-                      min(PEN_UP, max(PEN_DOWN, state.position[2])))
+                      min(0., max(PEN_DOWN, state.position[2])))
         state = self.verify_rest(control, state)
         self.phase("paused")
         self.pen_state(state)
@@ -837,7 +855,7 @@ class GrblLink:
             self.checkpoint(control)
             target = control.take_height()
             if target is not None:
-                with self.trace.paused_pen(target) if self.trace else nullcontext():
+                with self.trace.paused_pen(target, self.drive.up) if self.trace else nullcontext():
                     state = self.change_height(state, target, control)
                 self.pen_state(state)
             if control.stop_requested.wait(.05):
@@ -859,25 +877,26 @@ class GrblLink:
         if dock is None or state.offset is None or (area is not None and not (
                 area.contains(state.position[:2]) and area.contains(dock))):
             return state, False
-        state = self.move_path(state, (machine_point(dock),), area, feed, PEN_UP, control)
+        state = self.move_path(state, (machine_point(dock),), area, feed, self.drive.up, control)
         state = self.verify_rest(control, state)
         if math.dist(state.position[:2], dock) > XY_TOLERANCE_MM:
             raise MachineError("未确认到达停靠点。")
+        self.referenced_idle_xy = state.position[:2]
         return state, True
 
     def enter_motion(self, control, *, anchor=None):
         self.motion_active = True
         self.phase("running")
         self.command("G21 G90 G94", control)
-        self.pen(PEN_UP, control)
-        return self.wait_idle(control, z=PEN_UP, anchor=anchor)
+        self.pen(self.drive.up, control)
+        return self.wait_idle(control, z=self.drive.up, anchor=anchor)
 
     def run_page(self, page: MachinePage, area: WorkArea | None, control: MotionControl, *,
                  dry_run=False, feed=DEFAULT_WRITE_FEED, state=None,
                  segment_travel=True, commissioning=False, height=None, start=0, journal=None):
         validate_feed(feed)
         height = self.drive.default if height is None else height
-        if not self.drive.accepts(height) or abs(height) < .1 or not 0 <= start <= len(page.strokes):
+        if not self.drive.accepts(height) or not self.drive.accepts_down(height) or not 0 <= start <= len(page.strokes):
             raise ValueError('笔高或续写笔序无效。')
         segment_travel = segment_travel and not commissioning
         if state is None:
@@ -886,7 +905,7 @@ class GrblLink:
         state = self.enter_motion(control, anchor=state)
         total = len(page.strokes)
         for number, stroke in enumerate(page.strokes[start:], start + 1):
-            state = self.move_path(state, stroke.points[:1], area, feed, PEN_UP, control,
+            state = self.move_path(state, stroke.points[:1], area, feed, self.drive.up, control,
                                    segment_travel=segment_travel)
             if not dry_run:
                 if journal is not None:
@@ -894,10 +913,10 @@ class GrblLink:
                 self.pen(height, control)
                 state = self.wait_idle(control, z=height, poll=ENDPOINT_POLL, anchor=state)
             state = self.move_path(state, stroke.points[1:], area, feed,
-                                   PEN_UP if dry_run else height, control, segment_travel=segment_travel)
+                                   self.drive.up if dry_run else height, control, segment_travel=segment_travel)
             if not dry_run:
-                self.pen(PEN_UP, control)
-                state = self.wait_idle(control, z=PEN_UP, poll=ENDPOINT_POLL, anchor=state)
+                self.pen(self.drive.up, control)
+                state = self.wait_idle(control, z=self.drive.up, poll=ENDPOINT_POLL, anchor=state)
                 if journal is not None:
                     save_stroke_progress(journal, number, False, state, control)
             self.progress(number, total)
@@ -905,8 +924,8 @@ class GrblLink:
                 self.motion_active = False
                 control.interrupted_cleanly = True
                 return state
-        self.pen(PEN_UP, control)
-        return self.wait_idle(control, z=PEN_UP, anchor=state)
+        self.pen(self.drive.up, control)
+        return self.wait_idle(control, z=self.drive.up, anchor=state)
 
     def trial_axes(self, axes, area, feed, control, *, confirmed_area=None):
         state = self.require_idle(control, for_motion=True)
@@ -938,22 +957,24 @@ class GrblLink:
         state = self.enter_motion(control)
         if math.dist(start, state.position[:2]) > XY_TOLERANCE_MM:
             raise MachineError("抬笔后起点坐标变化，运动已停止。")
-        return self.move_path(state, (end,), area, feed, PEN_UP, control, segment_travel=segment_travel)
+        return self.move_path(state, (end,), area, feed, self.drive.up, control, segment_travel=segment_travel)
 
-    def set_pen(self, down: bool, area: WorkArea | None, control: MotionControl, *, height=None, manual=True):
+    def set_pen(self, down: bool, area: WorkArea | None, control: MotionControl, *, height=None, manual=True, previous_drive=None):
         height = self.drive.default if height is None else height
         if not self.drive.accepts(height):
             raise ValueError('笔尖高度超出设备支持的范围。')
-        state = self.require_idle(control, for_motion=True, check_reference=not manual)
+        state = self.require_idle(control, for_motion=not manual, check_reference=not manual)
         if manual:
             self.manual_xy(state, state, control)
         if not manual and down and area is not None:
             area.require(state.position[:2], "落笔位置")
         self.motion_active = True
         self.phase("running")
-        height = height if down else PEN_UP
+        height = height if down else self.drive.up
         self.command("G21 G90 G94", control)
-        return self.change_height(state, height, control, manual=manual)
+        result = self.change_height(state, height, control, manual=manual, previous_drive=previous_drive)
+        self.last_test_z = height if previous_drive is not None else None
+        return result
 
     def touch(self, area: WorkArea | None, control: MotionControl):
         state = self.require_idle(control, for_motion=True)
@@ -962,8 +983,8 @@ class GrblLink:
         self.enter_motion(control)
         self.pen(self.drive.default, control)
         self.command("G4 P0.3", control)
-        self.pen(PEN_UP, control)
-        return self.wait_idle(control, z=PEN_UP)
+        self.pen(self.drive.up, control)
+        return self.wait_idle(control, z=self.drive.up)
 
     def abort(self):
         # Try a controlled halt before clearing queued moves. Position is

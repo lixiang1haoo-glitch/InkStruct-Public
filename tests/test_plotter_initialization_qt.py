@@ -71,7 +71,11 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
     def commission(w):
         assert not w.nudge.isVisible() and not w.trial_button.isVisible()
         before = len(controller.commands)
-        for prompt in ("测试原地落笔", "已看到落笔，测试抬笔", "已看到抬笔，试动 1 mm", "已看到移动，继续初始化"):
+        for prompt in ("试落笔", "试抬笔"):
+            assert w.try_pen.text() == prompt
+            w.try_pen.click()
+            wait()
+        for prompt in ("笔尖已离纸，试动 1 mm", "已看到移动，继续初始化"):
             assert w.advance.text() == prompt
             w.advance.click()
             wait()

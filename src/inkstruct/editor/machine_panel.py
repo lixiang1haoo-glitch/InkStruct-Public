@@ -16,7 +16,7 @@ from ..document.flow_template import FlowTemplate, same_layout_revision
 from ..plotter.adapters import adapt_page, can_export_with_image_omission
 from ..plotter.export import ROUTING_VERSION
 from ..plotter.communication import CommunicationLog
-from ..plotter.grbl import DEFAULT_WRITE_FEED, PEN_UP, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM
+from ..plotter.grbl import DEFAULT_WRITE_FEED, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM
 from ..plotter.physical import PaperRegistration, WorkArea, machine_point, position_page
 from ..plotter.profiles import DeviceDatum, PageAlignment, PlotterProfiles
 from ..plotter.qt_connection import N1Worker, serial_ports
@@ -492,7 +492,7 @@ class MachinePanel(QtWidgets.QWidget):
         if not trial or self.profile.id != trial.device_id:
             raise ValueError("请重新开始初始化。")
         try:
-            trial.record_restart(self.connection_id, status)
+            trial.record_restart(self.connection_id, status, self.profile.pen_drive.up)
         except ValueError:
             if len(trial.readings) >= 3:
                 self.cancel_dock_trial()
@@ -606,9 +606,9 @@ class MachinePanel(QtWidgets.QWidget):
     def needs_control_probe(self):
         return self.device is not None and getattr(self.worker, "needs_probe", False)
 
-    def accept_control_probe(self):
+    def accept_control_probe(self, *, heights_only=False):
         evidence = self.worker.measured_control
-        if not self.needs_control_probe or self.busy or evidence is None:
+        if self.device is None or self.needs_control_probe == heights_only or self.busy or evidence is None:
             raise ValueError("请先完成本次连接的检测。")
         profile = self.profile
         previous = profile.control_evidence
@@ -616,18 +616,23 @@ class MachinePanel(QtWidgets.QWidget):
         if (old_scale != evidence.measured_scale or
                 previous and previous.firmware != evidence.firmware):
             profile = replace(profile, datum=None, offset=None, area=None)
-        self._persist_profile(replace(profile, pen_drive=evidence.drive, control_evidence=evidence))
+        heights = dict(profile.pen_heights)
+        if profile.active_pen:
+            heights[profile.active_pen] = evidence.drive.default
+        self._persist_profile(replace(profile, pen_heights=tuple(heights.items()),
+                                      pen_drive=evidence.drive, control_evidence=evidence))
         self.worker.accept_control(evidence)
-        self.worker.trace.record("用户确认", "笔尖动作和短距离试动均已核对")
-        self.invalidate_datum()
+        self.worker.trace.record("用户确认", "已确认升降笔坐标" if heights_only else "笔尖动作和短距离试动均已核对")
+        if not heights_only:
+            self.invalidate_datum()
         self.refresh_buttons()
 
-    def open_initialization(self, parent=None, *, detect=False):
+    def open_initialization(self, parent=None, *, detect=False, heights_only=False):
         from .machine_initialization import InitializationDialog
 
         if self.busy is not None or self.device is None or self.dock_trial is not None:
             return
-        dialog = InitializationDialog(self, parent or self, detect=detect)
+        dialog = InitializationDialog(self, parent or self, detect=detect, heights_only=heights_only)
         try:
             dialog.exec()
         finally:
@@ -787,12 +792,12 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def is_moving(self):
-        return self.busy in {"probe-down", "probe-up", "probe-units", "dry", "write", "axis-trial", "jog", "device-jog", "return", "page-return", "pen", "calibrate-line", "calibrate-height"}
+        return self.busy in {"height-down", "height-up", "probe-down", "probe-up", "probe-units", "dry", "write", "axis-trial", "jog", "device-jog", "return", "page-return", "pen", "calibrate-line", "calibrate-height"}
 
     @property
     def pen_raised(self):
         return (not self.pen_height_uncertain and self.device is not None
-                and abs(self.device.position[2] - PEN_UP) <= Z_TOLERANCE_MM)
+                and abs(self.device.position[2] - self.profile.pen_drive.up) <= Z_TOLERANCE_MM)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1336,7 +1341,7 @@ class MachinePanel(QtWidgets.QWidget):
         if self.needs_control_probe and motion and not (probe_action or kind == "pen"):
             self.message("请先在设备管理的初始化向导中核对笔尖和点动。", error=True)
             return False
-        recovery_action = probe_action or kind in {"jog", "device-jog", "pen"}
+        recovery_action = probe_action or kind in {"height-up", "height-down", "jog", "device-jog", "pen"}
         if motion and not self.datum_located and not recovery_action and not (commissioning and kind == "axis-trial"):
             self.message("请先恢复停靠点。", error=True)
             return False
@@ -1347,7 +1352,7 @@ class MachinePanel(QtWidgets.QWidget):
             try:
                 if args[0] != self.frame:
                     raise ValueError("停靠点已变化，请重新核对。")
-                idle_xy(self.device)
+                idle_xy(self.device, self.profile.pen_drive.up)
             except ValueError as error:
                 self.message(str(error), error=True)
                 return False
@@ -1455,7 +1460,7 @@ class MachinePanel(QtWidgets.QWidget):
             return
         if self.confirm("恢复停靠点", "笔尖现在确实停在初始化时的停靠点吗？"):
             def confirmed(fresh):
-                if token == self.connection_id and at_zero(idle_xy(fresh)):
+                if token == self.connection_id and at_zero(idle_xy(fresh, self.profile.pen_drive.up)):
                     self._set_frame(fresh.position[:2])
             if token == self.connection_id:
                 self.capture_position(confirmed, datum=True)
@@ -1507,7 +1512,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def can_pause_for_pen(self):
-        return self.is_moving and self.busy not in {"pen", "calibrate-height", "probe-down", "probe-up", "probe-units"}
+        return self.is_moving and self.busy not in {"pen", "calibrate-height", "height-down", "height-up", "probe-down", "probe-up", "probe-units"}
 
     def eventFilter(self, watched, event):
         if (watched is getattr(self, "pen_button", None) and not watched.isEnabled()
@@ -1536,7 +1541,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     def request_moving_pen(self, down):
         if self.can_pause_for_pen and not self.closing:
-            target = self.profile.writing_height if down else PEN_UP
+            target = self.profile.writing_height if down else self.profile.pen_drive.up
             self.communication.record("用户操作", f"请求停稳后原地升降笔，目标 Z={target:g}")
             if self.worker.control.request_idle_pause(target):
                 self.elapsed_start = None
@@ -1717,7 +1722,7 @@ class MachinePanel(QtWidgets.QWidget):
         if control.pause_at_idle.is_set():
             control.resume_idle()
         else:
-            control.request_idle_pause()
+            control.request_idle_pause(self.profile.pen_drive.up)
             self.elapsed_start = None
         self.refresh_buttons()
 
@@ -1865,7 +1870,7 @@ class MachinePanel(QtWidgets.QWidget):
             if kind == "page-return" and self.interrupted_return:
                 message = "已保留续写进度，笔尖已回停靠点。"
             try:
-                if dist(idle_xy(status), self.frame) > XY_TOLERANCE_MM:
+                if dist(idle_xy(status, self.profile.pen_drive.up), self.frame) > XY_TOLERANCE_MM:
                     raise ValueError("尚未确认到达停靠点。")
             except (TypeError, ValueError):
                 self.invalidate_datum()

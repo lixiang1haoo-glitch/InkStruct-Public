@@ -164,7 +164,9 @@ class DeviceDialog(QtWidgets.QDialog):
         self.pen_choice = QtWidgets.QComboBox()
         self.pen_choice.setAccessibleName("当前笔具")
         self.pen_choice.activated.connect(self.select_pen)
-        self.calibrate = panel.button("校准笔高…", self.calibrate_pen)
+        self.adjust_heights = panel.button("调整升降笔…", lambda: panel.open_initialization(self, heights_only=True))
+        options.addWidget(self.adjust_heights)
+        self.calibrate = panel.button("笔具试写…", self.calibrate_pen)
         options.addWidget(pair_widget((self.pen_choice, self.calibrate)))
 
         protocol = QtWidgets.QGroupBox("设备笔控")
@@ -292,6 +294,7 @@ class DeviceDialog(QtWidgets.QDialog):
         self.pen_choice.setEnabled(bool(profile and idle))
         self.calibrate.setEnabled(bool(profile and connected and idle and self.panel.datum_located and self.panel.range_ready))
         trial = self.panel.dock_trial
+        self.adjust_heights.setEnabled(bool(profile and connected and idle and not trial and not self.panel.needs_control_probe))
         datum = profile.datum if profile and profile.datum and profile.datum.boot_mode else None
         located = self.panel.datum_located
         waiting = datum is not None and not located and not (trial and trial.mode)
@@ -418,7 +421,9 @@ class DeviceDialog(QtWidgets.QDialog):
         try:
             old = self.panel.profile
             enabled = self.use_range.isChecked()
-            drive = PenDrive(bool(self.direction.currentIndex()), bool(self.z_axis.currentIndex()))
+            positive = bool(self.direction.currentIndex())
+            drive = old.pen_drive if old.pen_drive.positive == positive else PenDrive(positive)
+            drive = replace(drive, last_axis=bool(self.z_axis.currentIndex()))
             profile = replace(old, limit_area_enabled=enabled, pen_drive=drive)
             connected_frame = self.panel.connection_id is not None and (not old.datum or self.panel.datum_located)
             edited = tuple(spin.value() for spin in self.bounds) != self.original_bounds

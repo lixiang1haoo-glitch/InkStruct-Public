@@ -60,9 +60,9 @@ class CommunicationLog:
             self.operation = "待机"
 
     @contextmanager
-    def paused_pen(self, target):
+    def paused_pen(self, target, up=0.):
         operation, slot = self.operation, self.active
-        self.begin("暂停原地升降笔", "落笔" if target else "抬笔", f"目标 Z={target:g} mm")
+        self.begin("暂停原地升降笔", "抬笔" if target == up else "落笔", f"目标 Z={target:g} mm")
         try:
             yield
             self.record("结果", "到位")
