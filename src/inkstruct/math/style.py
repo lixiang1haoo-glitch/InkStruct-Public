@@ -39,12 +39,12 @@ class MathStyle:
     min_em_stroke_ratio: float = 6.0
     display_align: str = "center"
     metrics_profile: str = "capture-guides-v1-unreviewed"
-    schema_version: str = "inkstruct_math_style_v1"
-    spacing_policy: str = "capture"
+    schema_version: str = "inkstruct_math_style_v2"
+    spacing_policy: str = "handwriting"
 
     @classmethod
     def handwriting(cls, **overrides):
-        """Application defaults; legacy construction and saved v1 styles stay exact."""
+        """Recommended handwriting dimensions for new documents."""
         values = {
             "spacing_policy": "handwriting", "schema_version": "inkstruct_math_style_v2",
             "binary_gap_em": .08, "relation_gap_em": .12, "operator_gap_em": .06,
@@ -60,8 +60,9 @@ class MathStyle:
             raise ValueError("Unsupported math style version")
         if self.spacing_policy not in {"capture", "handwriting"}:
             raise ValueError("Unknown math spacing policy")
-        if self.spacing_policy == "handwriting":
-            object.__setattr__(self, "schema_version", "inkstruct_math_style_v2")
+        # Accept old records, retaining their dimensions and selected construction sources.
+        object.__setattr__(self, "spacing_policy", "handwriting")
+        object.__setattr__(self, "schema_version", "inkstruct_math_style_v2")
         if any(
             value not in {"geometric", "sample"}
             for value in (
@@ -123,7 +124,4 @@ class MathStyle:
 
 
 def math_style_record(style):
-    record = asdict(style)
-    if style.schema_version == "inkstruct_math_style_v1":
-        record.pop("spacing_policy")
-    return record
+    return asdict(style)

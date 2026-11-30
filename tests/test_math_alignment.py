@@ -131,7 +131,7 @@ def test_aligned_cells_page_atom_and_machine_paths_survive_save_edit_and_reopen(
         "1\n\n$$\n" + raw + "\n$$\n\n|5|\n|---|\n|$" + raw + "$|\n\n6[^a]\n\n[^a]: $" + raw + "$"
     )
     session = SourceSession(source)
-    r = resolver()
+    r = resolver("0123456789=+[]^a:")  # Footnote markers are ordinary handwritten text.
     flow = FlowStyle(math=MathStyle(alignment_row_gap_em=0.8, alignment_pair_gap_em=1.8))
     doc = parse_markdown(session)
     snapshot = layout_markdown(doc, r, flow=flow)

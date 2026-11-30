@@ -14,14 +14,15 @@ from .line_svg import LineSvgResource
 from .table_style import TableStyle
 from .template import PageTemplate, TemplateBinding, template_from_record
 
-FLOW_STYLE_VERSIONS = tuple(f"inkstruct_flow_style_v{version}" for version in range(1, 8))
+FLOW_STYLE_VERSIONS = tuple(f"inkstruct_flow_style_v{version}" for version in range(1, 9))
 
 
 def omit_versioned_fields(record):
     version = FLOW_STYLE_VERSIONS.index(record["schema_version"]) + 1
     for introduced, keys in ((3, ("latin_spacing",)), (4, ("punctuation_spacing",)),
                              (5, ("paragraph_align", "han_variation")), (6, ("han_spacing",)),
-                             (7, ("digits_follow_latin",))):
+                             (7, ("digits_follow_latin",)),
+                             (8, ("grid_first_indent", "grid_list_indent", "grid_quote_indent", "grid_align"))):
         if version < introduced:
             for key in keys:
                 record.pop(key)
@@ -53,6 +54,10 @@ class FlowStyle:
     han_variation: HanVariation = field(default_factory=HanVariation)
     han_spacing: str = "handwriting"
     digits_follow_latin: bool = True
+    grid_first_indent: int = 0
+    grid_list_indent: int = 1
+    grid_quote_indent: int = 1
+    grid_align: str = "left"
     content_mode: str = "markdown"
 
     @property
@@ -97,7 +102,7 @@ class FlowStyle:
             raise ValueError("Invalid body digit spacing policy")
         version = FLOW_STYLE_VERSIONS.index(self.schema_version)
         if self.digits_follow_latin:
-            version = 6
+            version = max(version, 6)
         elif self.han_spacing == "handwriting":
             version = max(version, 5)
         elif self.paragraph_align != "left" or self.han_variation != HanVariation():
@@ -106,6 +111,11 @@ class FlowStyle:
             version = max(version, 3)
         elif self.latin_spacing != "capture":
             version = max(version, 2)
+        cells = (self.grid_first_indent, self.grid_list_indent, self.grid_quote_indent)
+        if any(type(n) is not int or not 0 <= n <= 100 for n in cells) or self.grid_align not in {"left", "center", "right"}:
+            raise ValueError("Invalid cell paragraph settings")
+        if cells != (0, 1, 1) or self.grid_align != "left":
+            version = max(version, 7)
         object.__setattr__(self, "schema_version", FLOW_STYLE_VERSIONS[version])
         corrections = tuple(GlyphCorrection(**v) if isinstance(v, dict) else v
                             for v in self.glyph_corrections)

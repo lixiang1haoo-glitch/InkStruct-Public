@@ -6,9 +6,10 @@ from math import ceil
 from ..document.cancellation import check_cancel
 
 
-def cell_lines(boxes, grid, width, stroke_width, cancelled):
-    lines, row, used = [], [], 0
+def cell_lines(boxes, grid, width, stroke_width, cancelled, *, first_indent=0):
+    lines, row = [], []
     columns = max(1, int((width + 1e-8) / grid.cell_width))
+    used = first_indent
     for box in boxes:
         check_cancel(cancelled)
         if box.status == "line-break":
@@ -23,7 +24,7 @@ def cell_lines(boxes, grid, width, stroke_width, cancelled):
         tab = box.run.occurrence.text == "\t"
         if tab:
             cells = min(columns, 4 - used % 4)
-        if used and used + cells > columns:
+        if row and used + cells > columns:
             lines.append(row)
             row, used = [], 0
             if tab:

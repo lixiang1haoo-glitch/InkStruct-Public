@@ -634,13 +634,6 @@ class MathSettingsDialog(QtWidgets.QDialog):
                 self.alignment.addItem("左对齐", "left")
                 self.alignment.setCurrentIndex(self.alignment.findData(style.display_align))
                 options.addRow("独立公式对齐", self.alignment)
-                self.spacing_policy = QtWidgets.QComboBox(page)
-                self.spacing_policy.setAccessibleName("公式字距")
-                self.spacing_policy.addItem("按笔迹紧凑排列（推荐）", "handwriting")
-                self.spacing_policy.addItem("保留采集留白与原结构尺寸（旧版）", "capture")
-                self.spacing_policy.setCurrentIndex(self.spacing_policy.findData(style.spacing_policy))
-                self.spacing_policy.setToolTip("消除公式采集格留白，按实际笔迹布置结构；保留字号、数学轴、显式空格及冻结选样。旧文档仅在明确应用后改变。")
-                options.addRow("公式字距", self.spacing_policy)
             self.panels.addWidget(page)
         preview_heading = QtWidgets.QHBoxLayout()
         preview_heading.addWidget(QtWidgets.QLabel("对照预览", content))
@@ -753,7 +746,6 @@ class MathSettingsDialog(QtWidgets.QDialog):
         self.points.editingFinished.connect(self.schedule_preview)
         for c in self.sources.values():
             c.currentIndexChanged.connect(self.schedule_preview)
-        self.spacing_policy.currentIndexChanged.connect(self.schedule_preview)
         self.alignment.currentIndexChanged.connect(self.schedule_preview)
         self.display.toggled.connect(self.schedule_preview)
         self.categories.currentRowChanged.connect(self.category_changed)
@@ -936,7 +928,6 @@ class MathSettingsDialog(QtWidgets.QDialog):
         defaults = MathStyle.handwriting()
         if self.categories.currentRow() == 0:
             self.alignment.setCurrentIndex(self.alignment.findData(defaults.display_align))
-            self.spacing_policy.setCurrentIndex(self.spacing_policy.findData(defaults.spacing_policy))
         for key, _label in GROUPS[self.categories.currentRow()][2]:
             self.reset_parameter(key)
         key = {3: "fraction_source", 4: "radical_source", 7: "delimiter_source"}.get(
@@ -961,8 +952,7 @@ class MathSettingsDialog(QtWidgets.QDialog):
             if c.value() != self.initial[key]
         }
         changes.update({key: widget.currentData() for key, widget in self.sources.items()})
-        return replace(self.original, **changes, display_align=self.alignment.currentData(),
-                       spacing_policy=self.spacing_policy.currentData())
+        return replace(self.original, **changes, display_align=self.alignment.currentData())
 
     def set_preview_resources(self, resolver, font_path=None):
         self.embedded = tuple(g for pool in resolver.pools.values() for g in pool)

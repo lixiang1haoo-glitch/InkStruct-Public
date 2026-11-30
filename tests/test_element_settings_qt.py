@@ -17,6 +17,8 @@ from inkstruct.document.styles import FlowStyle
 from inkstruct.document.package import save_package, load_package
 app = QtWidgets.QApplication([])
 root = Path(sys.argv[1])
+QtCore.QSettings.setDefaultFormat(QtCore.QSettings.Format.IniFormat)
+QtCore.QSettings.setPath(QtCore.QSettings.Format.IniFormat, QtCore.QSettings.Scope.UserScope, str(root / "settings"))
 w = MixedWindow(source='|1|2|\n|---|---|\n|3|4|\n\n1\n\n|5|6|7|\n|---|---|---|\n|8|9|0|\n\n![1](a.png)\n\n![2](b.png)')
 w.show()
 def ready():

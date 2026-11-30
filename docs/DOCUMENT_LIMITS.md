@@ -47,4 +47,4 @@
 
 ## 紧凑数学（应用 0.1.30）
 
-`inkstruct_math_style_v2` 显式保存 `spacing_policy`，取值 `capture` / `handwriting`。旧 v1 不写入此字段，读取默认 capture，保留旧公式输出。新应用默认使用 v2 handwriting，旧文档和字体不自动升级；样式版本、模板版本、字体版本及应用版本独立。新策略保留公式显式空格、字号、轴线与校正参考框，不放宽缺字、笔宽、来源、几何与导出校验。
+公式样式统一保存为 `inkstruct_math_style_v2` 和 `handwriting`。旧版采集字距在读取时转为按笔迹紧凑排列；显式空格、字号与原有构件来源均保留。

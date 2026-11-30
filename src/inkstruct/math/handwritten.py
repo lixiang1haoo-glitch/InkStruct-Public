@@ -20,7 +20,7 @@ from .sample_constructions import (
 )
 from .style import MathStyle
 
-MATH_LAYOUT_VERSION = "handwritten-math-m5-constructions-v1/sample-constructions-v2/auto-scripts-v1/compact-digit-floor-v1/latex-arguments-v2/sampled-accents-v1/axis-delimiters-v3/break-commands-v1"
+MATH_LAYOUT_VERSION = "handwritten-math-m5-constructions-v1/sample-constructions-v2/auto-scripts-v1/compact-digit-floor-v1/latex-arguments-v2/sampled-accents-v1/axis-delimiters-v3/break-commands-v1/compact-only-v1"
 
 
 @dataclass(frozen=True)
@@ -157,7 +157,6 @@ def measure_math(
     if reference:
         style = replace(style, fraction_source="geometric", radical_source="geometric",
                         delimiter_source="geometric")
-    compact = style.spacing_policy == "handwriting"
     em = style.em_mm * scale
     if not math.isfinite(em) or em <= 0 or not math.isfinite(stroke_width) or stroke_width <= 0:
         raise ValueError("Math em and stroke width must be finite and positive")
@@ -248,24 +247,21 @@ def measure_math(
                         baseline = (axis - style.axis_em) * em
                 offset = radius + max(0, -bounds[0] * em)
                 advance = max(metrics.advance, bounds[2]) * em + offset + radius
-                ascent = max(metrics.ascent, metrics.baseline - bounds[1]) * em + radius
-                descent = max(metrics.descent, bounds[3] - metrics.baseline) * em + radius
-                if compact:
-                    # Keep the frozen correction frame, em, baseline and math axis.
-                    # Capture position is not an optical side bearing.
-                    if not is_han(node.value):
-                        offset = radius + (.04 - bounds[0]) * em
-                        advance = (bounds[2] - bounds[0] + .08) * em + 2 * radius
-                        if node.value in "0123456789":
-                            # A near-vertical 1 still needs a readable numeric cell.
-                            # Match the table profile's minimum (0.45 x 0.7 em),
-                            # retaining wider optical advances and centering only
-                            # the extra space. Never resize the recorded strokes.
-                            extra = max(0, .45 * .7 * em - advance)
-                            offset += extra / 2
-                            advance += extra
-                    ascent = max(0, metrics.baseline - bounds[1]) * em + radius
-                    descent = max(0, bounds[3] - metrics.baseline) * em + radius
+                # Keep the frozen correction frame, em, baseline and math axis.
+                # Capture position is not an optical side bearing.
+                if not is_han(node.value):
+                    offset = radius + (.04 - bounds[0]) * em
+                    advance = (bounds[2] - bounds[0] + .08) * em + 2 * radius
+                    if node.value in "0123456789":
+                        # A near-vertical 1 still needs a readable numeric cell.
+                        # Match the table profile's minimum (0.45 x 0.7 em),
+                        # retaining wider optical advances and centering only
+                        # the extra space. Never resize the recorded strokes.
+                        extra = max(0, .45 * .7 * em - advance)
+                        offset += extra / 2
+                        advance += extra
+                ascent = max(0, metrics.baseline - bounds[1]) * em + radius
+                descent = max(0, bounds[3] - metrics.baseline) * em + radius
                 if glyph.machine_capability != "centerline":
                     issues.append(
                         Diagnostic(
@@ -368,8 +364,6 @@ def measure_math(
             )
 
     def tight_vertical(box):
-        if not compact:
-            return box
         _, top, _, bottom = ink_bounds(box, stroke_width)
         return replace(box, ascent=max(0, -top), descent=max(0, bottom))
 
@@ -385,7 +379,7 @@ def measure_math(
         def side_width(side, character):
             if character == ".":
                 return 0
-            if not compact or style.delimiter_source != "sample":
+            if style.delimiter_source != "sample":
                 return width
             factor = 1.2 if character in "{}" else .85 if character in "[]" else 1
             cap = max(style.delimiter_width_em * em * factor, 3 * stroke_width)
@@ -615,7 +609,7 @@ def measure_math(
             content = tight_vertical(visit(node.children[-1], em, display_style))
             clearance = max(style.radical_clearance_em * em, stroke_width * 1.5)
             start = degree.width + clearance if degree else 0
-            hook_width = (0.46 if compact else 0.62) * em
+            hook_width = 0.46 * em
             content_x = start + hook_width + clearance
             top = -content.ascent - clearance - radius
             width = content_x + content.width + 2 * radius
@@ -636,7 +630,7 @@ def measure_math(
                     node,
                     "radical",
                     "√",
-                    "sample-radical-compact-v2" if compact else "sample-radical-piecewise-v1",
+                    "sample-radical-compact-v2",
                     lambda glyph: radical_sample_paths(
                         glyph,
                         start=start,
@@ -893,6 +887,11 @@ def measure_math(
                     content = measured(content, dimension("matrix_row_gap_em",
                         (content.width, row_bottom), (content.width, row_bottom + row_gap), em, "行框净间距"))
             left, right = node_delimiters(node)
+            if left == right == ".":
+                # Center the actual undelimited matrix ink on its math axis.
+                content = tight_vertical(content)
+                shift = (content.ascent - content.descent) / 2 - style.axis_em * em
+                return combine(em, [(content, 0, shift)])
             return delimit(node, content, em, left, right)
         if node.kind in {"Row", "Group", "Operator", "Text"}:
             x, ascent, descent, previous = 0, 0, 0, None

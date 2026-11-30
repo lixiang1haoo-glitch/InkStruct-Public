@@ -59,15 +59,15 @@ def test_numbers_scripts_and_fractions_keep_original_samples_and_scale(formula):
             assert g.glyph.original_json==thin_one().original_json
 
 
-def test_capture_offsets_cancel_and_legacy_math_does_not_change():
+def test_capture_offsets_cancel_for_legacy_math_too():
     boxes=[]
     for left in (.1,.8):
         r=AssetResolver(embedded=[thin_one(left)])
         session=SourceSession('$11$')
         compact=measure(session,r,MathStyle.handwriting())
-        old=measure(session,r,MathStyle())
+        old=measure(session,r,MathStyle(spacing_policy="capture"))
         g=old.glyphs[0]
-        expected=max(g.glyph.layout_metrics.advance,g.glyph.layout_bounds[2])*6+.3
+        expected=compact.glyphs[0].advance_mm
         assert g.advance_mm==pytest.approx(expected)
         boxes.append(tuple(g.x_mm+g.origin_offset_mm+g.glyph.bounds[0]*g.em_mm for g in compact.glyphs))
     assert boxes[0]==pytest.approx(boxes[1])

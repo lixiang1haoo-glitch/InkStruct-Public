@@ -76,18 +76,18 @@ def test_tight_bottom_only_affects_the_final_line(height, first_page_rows):
     assert result.exportable
 
 
-def test_minimum_line_height_larger_than_pitch_requires_another_slot():
+def test_free_line_height_larger_than_pitch_still_uses_every_line():
     paper = template(PaperGrid(7, 43, 5), 45)
     result = layout("甲\n\n乙\n\n丙", paper, replace(STYLE, line_height_mm=10))
-    assert [find(result, c).baseline_mm for c in "甲乙丙"] == pytest.approx([17, 35, 53])
+    assert [find(result, c).baseline_mm for c in "甲乙丙"] == pytest.approx([17, 26, 35])
 
 
 def test_display_formula_moves_to_next_page_and_inline_line_uses_multiple_slots():
     paper = template(PaperGrid(7, 25, 3))
     display = layout(f"甲\n\n乙\n\n$$\n{FRACTION}\n$$\n\n丙", paper)
-    assert [find(display, c).page_index for c in "甲乙丙"] == [0, 0, 2]
+    assert [find(display, c).page_index for c in "甲乙丙"] == [0, 0, 1]
     assert find(display, "1").page_index == 1
-    assert find(display, "丙").baseline_mm == pytest.approx(17)
+    assert find(display, "丙").baseline_mm == pytest.approx(35)
     inline = layout(f"甲 ${FRACTION}$\n\n乙", template(PaperGrid(7, 43, 5), 48))
     first, following = (find(inline, c) for c in "甲乙")
     assert first.page_index == following.page_index == 0

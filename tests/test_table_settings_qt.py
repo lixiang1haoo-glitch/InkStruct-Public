@@ -17,7 +17,7 @@ def test_table_settings_and_legacy_import(tmp_path):
 import sys, time
 from dataclasses import replace
 from pathlib import Path
-from PySide6 import QtWidgets, QtTest
+from PySide6 import QtCore, QtWidgets, QtTest
 from inkstruct.editor.mixed import MixedWindow
 from inkstruct.editor.table_settings import TableSettingsDialog
 from inkstruct.document.styles import FlowStyle
@@ -26,6 +26,8 @@ from inkstruct.document.package import load_package
 
 app = QtWidgets.QApplication([])
 root = Path(sys.argv[1])
+QtCore.QSettings.setDefaultFormat(QtCore.QSettings.Format.IniFormat)
+QtCore.QSettings.setPath(QtCore.QSettings.Format.IniFormat, QtCore.QSettings.Scope.UserScope, str(root / "settings"))
 flow = FlowStyle(table=TableStyle(digit_height_mm=3.81234567))
 d = TableSettingsDialog(flow, "table1", 2)
 assert d.configuration() == ("table1", flow.table)  # Display precision does not round saved values.

@@ -50,8 +50,7 @@ class GridBands:
             return center, end
         required = start + ascent
         if previous is not None:
-            previous_baseline, minimum_height = previous
-            required = max(required, previous_baseline + max(self.pitch, minimum_height))
+            required = max(required, previous + self.pitch)
         baseline = self.next_baseline(required) if self.pitch else self.first
         end = baseline + descent
         if baseline < required - 1e-9 or baseline > self.last + 1e-9:
@@ -130,7 +129,7 @@ class RegionCursor:
             self.stop("后续页面没有正文框，未排完内容无法继续；请修正循环页组。")
         self.page_index, self.frame_index = found[0]
 
-    def fits_later(self, width, height, *, line=None, padding=0, fits_frame=None):
+    def fits_later(self, width, height, *, line=None, grid_height=None, fits_frame=None):
         for page, index in self.candidates(include_current=False):
             frame = self.template.layout(page).body_frames[index]
             if width > frame.region.width_mm + 1e-8:
@@ -140,13 +139,13 @@ class RegionCursor:
                 fits = fits_frame(frame, grid)
             elif grid:
                 end = (grid.line(grid.top, *line[:2])[1] if line else
-                       grid.block_end(grid.top + height + 2 * padding))
+                       grid.block_end(grid.top + (height if grid_height is None else grid_height)))
                 fits = end <= (grid.line_bottom if line else grid.bottom) + 1e-8
             else:
                 fits = height <= frame.region.height_mm + 1e-8
             if fits:
                 return page, index
-        required = height + 2 * padding
+        required = (height if grid_height is None else grid_height)
         self.stop(
             f"对象需要 {width:.2f} × {required:.2f} mm；完整循环页组仍无法容纳，排版已停止。"
             "请增大正文框、调整对象尺寸或在源码中拆分公式。"

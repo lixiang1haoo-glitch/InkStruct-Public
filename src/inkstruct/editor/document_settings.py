@@ -22,6 +22,8 @@ NAMES = {
     "em_mm": "字高", "line_height_mm": "行高", "stroke_width_mm": "笔宽",
     "paragraph_gap_mm": "段距", "paragraph_align": "正文对齐", "first_line_indent_mm": "首行缩进",
     "heading_gap_mm": "标题段距", "list_indent_mm": "列表缩进", "quote_indent_mm": "引用缩进",
+    "grid_align": "格子正文对齐", "grid_first_indent": "格子首行缩进",
+    "grid_list_indent": "格子列表缩进", "grid_quote_indent": "格子引用缩进",
     "heading_scales": "标题字号倍率", "markdown_dialect": "Markdown 格式",
     "enabled": "启用自然书写",
     "strength": "笔画与倾斜变化", "size_strength": "字形大小变化",
@@ -171,6 +173,8 @@ def display_value(key, value):
         return "自动"
     if isinstance(value, bool):
         return "开启" if value else "关闭"
+    if key.startswith("grid_") and key.endswith("_indent"):
+        return f"{value} 格"
     if isinstance(value, float) and key.endswith("_mm"):
         return f"{value:g} mm"
     if isinstance(value, (list, tuple)):
@@ -333,6 +337,10 @@ class LayoutSettings(QtWidgets.QStackedWidget):
     def edit_template(self):
         self.editor.template_settings()
         self.reload(("page",))
+        if "body" in self.drafts:
+            body = self.drafts["body"][1]
+            body.owner = self.draft_owner()
+            body.update_paper(body.owner.flow.template)
 
     @staticmethod
     def updated_layout(style, flow, mode, values):
