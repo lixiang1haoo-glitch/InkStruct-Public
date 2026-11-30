@@ -1,13 +1,27 @@
 """Device management and commissioning for the shared plotter connection."""
 
 from dataclasses import replace
-
+from datetime import datetime
 
 from PySide6 import QtCore, QtWidgets
 
+from ..plotter.grbl import PenDrive
 from ..plotter.physical import WorkArea
 from ..plotter.profiles import DeviceProfile
 from ..settings_pages import label, scroll_page
+
+class LogExport(QtCore.QObject):
+    finished = QtCore.Signal(str)
+
+    def save(self, path, text):
+        output = QtCore.QSaveFile(path)
+        raw = text.encode("utf-8-sig")
+        if (output.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+                and output.write(raw) == len(raw) and output.commit()):
+            self.finished.emit(f"通信日志已保存到 {path}")
+        else:
+            self.finished.emit(f"通信日志未保存：{output.errorString()}")
+
 
 class AddDeviceDialog(QtWidgets.QDialog):
     def __init__(self, panel, parent):
@@ -119,6 +133,8 @@ class DeviceDialog(QtWidgets.QDialog):
         rail.addWidget(pair_widget((self.rename_button, self.remove_button)))
         self.link = panel.button("连接", self.toggle_connection)
         rail.addWidget(self.link)
+        self.export_log = panel.button("导出通信日志…", self.choose_log)
+        rail.addWidget(self.export_log)
 
         body = QtWidgets.QWidget()
         form = QtWidgets.QVBoxLayout(body)
@@ -150,6 +166,17 @@ class DeviceDialog(QtWidgets.QDialog):
         self.pen_choice.activated.connect(self.select_pen)
         self.calibrate = panel.button("校准笔高…", self.calibrate_pen)
         options.addWidget(pair_widget((self.pen_choice, self.calibrate)))
+
+        protocol = QtWidgets.QGroupBox("设备笔控")
+        fields = QtWidgets.QFormLayout(protocol)
+        self.direction = QtWidgets.QComboBox()
+        self.direction.addItems(["Z 负向落笔（N1）", "Z 正向落笔"])
+        fields.addRow("落笔方向", self.direction)
+        self.z_axis = QtWidgets.QComboBox()
+        self.z_axis.addItems(["第三轴（X/Y/Z 或 X/Y/Z/A）", "末轴（X/Y/Y2/Z）"])
+        fields.addRow("状态回包中的笔高", self.z_axis)
+        fields.addRow(label("按设备说明选择。断开串口后可修改，下次连接生效。"))
+        options.addWidget(protocol)
 
         limits = QtWidgets.QGroupBox("安全工作范围")
         ranges = QtWidgets.QFormLayout(limits)
@@ -258,9 +285,11 @@ class DeviceDialog(QtWidgets.QDialog):
         area = self.panel.confirmed_area
         context = (self.panel.connection_id, profile.id if profile else None,
                    profile.limit_area_enabled if profile else False, datum.id if datum else None,
-                   self.panel.frame, area)
+                   self.panel.frame, area, profile.pen_drive if profile else None)
         if self.range_context != context:
             self.range_context = context
+            self.direction.setCurrentIndex(int(bool(profile and profile.pen_drive.positive)))
+            self.z_axis.setCurrentIndex(int(bool(profile and profile.pen_drive.last_axis)))
             shown = area or (profile.area if profile and not datum else None)
             if shown is None and datum and datum.area and located:
                 shown = datum.to_work_area(datum.area, self.panel.frame)
@@ -307,6 +336,8 @@ class DeviceDialog(QtWidgets.QDialog):
         self.rename_button.setEnabled(bool(profile and idle and not trial))
         self.remove_button.setEnabled(bool(profile and self.add_button.isEnabled()))
         self.editor.setEnabled(idle and bool(profile) and not retained)
+        self.direction.setEnabled(not connected and not trial)
+        self.z_axis.setEnabled(not connected and not trial)
         self.link.setEnabled(idle and bool(profile) and (not connected or self.panel.pen_raised))
         self.link.setText(self.panel.link_button.text())
         self.position.setText(self.panel.position_label.text())
@@ -317,6 +348,27 @@ class DeviceDialog(QtWidgets.QDialog):
         for button in self.record_buttons:
             button.setEnabled(ready and not waiting)
         self.save_button.setEnabled(idle and not retained and not trial)
+
+    def choose_log(self):
+        chooser = QtWidgets.QFileDialog(self, "导出写字机通信日志")
+        chooser.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        chooser.setAcceptMode(QtWidgets.QFileDialog.AcceptMode.AcceptSave)
+        chooser.setNameFilter("通信日志 (*.txt)")
+        chooser.setDefaultSuffix("txt")
+        chooser.selectFile(datetime.now().strftime("InkStruct-写字机-%Y%m%d-%H%M%S.txt"))
+        chooser.fileSelected.connect(self.save_log)
+        self.error.setText("日志包含串口收发和运动坐标，可在分享前查看。")
+        chooser.show()
+
+    def save_log(self, path):
+        panel = self.panel
+        log = panel.communication
+        log.record("导出时界面", f"操作={panel.busy} · 笔控按钮={panel.pen_button.text()} · "
+                   f"可用={panel.pen_button.isEnabled()} · {panel.position_label.text()} · {panel.report.text()}")
+        text = log.render()
+        writer = LogExport()
+        writer.finished.connect(self.error.setText)
+        QtCore.QThreadPool.globalInstance().start(lambda: writer.save(path, text))
 
     def select_pen(self, index):
         try:
@@ -351,7 +403,8 @@ class DeviceDialog(QtWidgets.QDialog):
         try:
             old = self.panel.profile
             enabled = self.use_range.isChecked()
-            profile = replace(old, limit_area_enabled=enabled)
+            drive = PenDrive(bool(self.direction.currentIndex()), bool(self.z_axis.currentIndex()))
+            profile = replace(old, limit_area_enabled=enabled, pen_drive=drive)
             connected_frame = self.panel.connection_id is not None and (not old.datum or self.panel.datum_located)
             edited = tuple(spin.value() for spin in self.bounds) != self.original_bounds
             entering = enabled and not old.limit_area_enabled

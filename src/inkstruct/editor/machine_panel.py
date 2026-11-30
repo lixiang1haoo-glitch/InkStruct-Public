@@ -15,7 +15,8 @@ from ..document.schema import digest
 from ..document.flow_template import FlowTemplate, same_layout_revision
 from ..plotter.adapters import adapt_page, can_export_with_image_omission
 from ..plotter.export import ROUTING_VERSION
-from ..plotter.grbl import DEFAULT_WRITE_FEED, PEN_UP, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM
+from ..plotter.communication import CommunicationLog
+from ..plotter.grbl import PenDrive, DEFAULT_WRITE_FEED, PEN_UP, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM
 from ..plotter.physical import PaperRegistration, WorkArea, machine_point, position_page
 from ..plotter.profiles import DeviceDatum, PageAlignment, PlotterProfiles
 from ..plotter.qt_connection import N1Worker, serial_ports
@@ -181,6 +182,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.progress_error = ""
         self.plan_error = self.placement_error = ""
         self.device = self.busy = None
+        self.pen_height_uncertain = False
         self.connection_id = None
         self.frame = None  # WPos of the physical datum in this connection only.
         self.fixture_placement = self.inherited_placement = None
@@ -282,6 +284,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.manual_toggle = section(controls, "手动控制 · 抬笔点动", self.nudge, expanded=True)
         self.return_button = self.button("回停靠点", self.park_at_datum)
         self.pen_button = self.button("落笔", self.toggle_pen)
+        self.pen_button.installEventFilter(self)
         self.moving_down = self.button("暂停并落笔", lambda: self.request_moving_pen(True))
         self.pen_row = pair_widget((self.return_button, self.pen_button, self.moving_down))
         controls.addWidget(self.pen_row)
@@ -307,6 +310,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.stop_button.setProperty("inkRole", "danger")
         root.addWidget(pair_widget((self.write_button, self.stop_button)))
         self.worker = worker_factory(self)
+        self.communication = getattr(self.worker, "trace", None) or CommunicationLog()
         self.worker.succeeded.connect(self.succeeded)
         self.worker.failed.connect(self.failed)
         self.worker.phase.connect(self.on_phase)
@@ -365,6 +369,10 @@ class MachinePanel(QtWidgets.QWidget):
                  (not old.serial and old.port != profile.port))):
             profile = replace(profile, datum=None, area=None, offset=None)
             confirm_range = False
+        if old and old.id == profile.id and old.pen_drive != profile.pen_drive:
+            if self.device or getattr(self.worker, "retained_port", None):
+                raise ValueError("请先断开串口再修改笔控设置。")
+            self.store.exchange_checkpoint(old)
         same_axes = bool(old and (old.id, old.axes, old.serial, old.port) ==
                                  (profile.id, profile.axes, profile.serial, profile.port))
         same_datum = bool(same_axes and profile.datum and old.datum and old.datum.id == profile.datum.id)
@@ -726,6 +734,8 @@ class MachinePanel(QtWidgets.QWidget):
         self.refresh_buttons()
 
     def message(self, text, error=False, *, page_specific=False):
+        if error and hasattr(self, "communication"):
+            self.communication.record("界面提示", text)
         if error:
             self.machine_error.emit(text)
         self.page_report = page_specific
@@ -742,7 +752,8 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def pen_raised(self):
-        return self.device is not None and abs(self.device.position[2] - PEN_UP) <= Z_TOLERANCE_MM
+        return (not self.pen_height_uncertain and self.device is not None
+                and abs(self.device.position[2] - PEN_UP) <= Z_TOLERANCE_MM)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1184,7 +1195,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.refresh_control_sections(retained)
         self.page_list.setEnabled(document_ready and not busy)
         self.device_picker.setEnabled(not connected and not retained and not busy)
-        self.manage_devices.setEnabled(not busy and not retained)
+        self.manage_devices.setEnabled(not busy)
         self.release_port_button.setVisible(retained)
         self.release_port_button.setEnabled(not busy)
         self.link_button.setText("重新读取状态" if retained else "断开" if connected else "连接")
@@ -1257,10 +1268,19 @@ class MachinePanel(QtWidgets.QWidget):
         self.machine_state.emit()
 
     def submit(self, kind, *args):
+        if kind in {"connect", "disconnect", "pen", "calibrate-height"}:
+            detail = kind
+            if kind == "pen":
+                detail += " 落笔" if args[0] else " 抬笔"
+            elif kind == "connect":
+                detail += f" {args[0]}"
+            self.communication.record("用户操作", detail)
         if self.busy is not None or self.closing:
+            self.communication.record("操作被拦截", f"{kind} · 当前操作 {self.busy} · 窗口关闭中 {self.closing}")
             return False
         retained = getattr(self.worker, "retained_port", None)
         if retained and kind not in {"connect", "disconnect"}:
+            self.communication.record("操作被拦截", f"{kind} · 请先重新读取 {retained} 状态")
             return False
         motion = kind not in {"connect", "disconnect", "position-datum", "position-read"}
         trial = self.dock_trial
@@ -1346,6 +1366,8 @@ class MachinePanel(QtWidgets.QWidget):
                 return False
         self.motion_phase = ""
         self.busy = kind
+        if kind == "connect" and self.profile.pen_drive != PenDrive():
+            args = (*args, self.profile.pen_drive)
         if not self.worker.submit(kind, *args):
             if kind == "connect" and not retained:
                 self.release_session_lock()
@@ -1442,6 +1464,12 @@ class MachinePanel(QtWidgets.QWidget):
     def can_pause_for_pen(self):
         return self.is_moving and self.busy not in {"pen", "calibrate-height"}
 
+    def eventFilter(self, watched, event):
+        if (watched is getattr(self, "pen_button", None) and not watched.isEnabled()
+                and event.type() == QtCore.QEvent.Type.MouseButtonPress):
+            self.communication.pen_click("落笔" in watched.text(), f"{watched.text()} · {watched.toolTip()}", blocked=True)
+        return super().eventFilter(watched, event)
+
     def refresh_pen_button(self, button):
         moving = self.can_pause_for_pen
         down = self.device is not None and not self.pen_raised
@@ -1449,12 +1477,22 @@ class MachinePanel(QtWidgets.QWidget):
             button.setText("原地抬笔" if self.worker.control.pause_at_idle.is_set() else "暂停并抬笔")
         else:
             button.setText("抬笔" if down else "落笔")
-        button.setEnabled(bool(self.device and self.device.state == "Idle" and not self.closing
-                               and (self.busy is None or moving and not self.worker.control.stop_requested.is_set())))
+        reason = ""
+        if self.closing:
+            reason = "设备窗口正在关闭"
+        elif not self.device:
+            reason = "请先重新读取设备状态" if getattr(self.worker, "retained_port", None) else "请先连接写字机"
+        elif self.device.state != "Idle":
+            reason = f"当前设备状态为 {self.device.state}"
+        elif self.busy and (not moving or self.worker.control.stop_requested.is_set()):
+            reason = f"正在处理设备操作 {self.busy}"
+        button.setToolTip(reason)
+        button.setEnabled(not reason)
 
     def request_moving_pen(self, down):
         if self.can_pause_for_pen and not self.closing:
             target = self.profile.writing_height if down else PEN_UP
+            self.communication.record("用户操作", f"请求停稳后原地升降笔，目标 Z={target:g}")
             if self.worker.control.request_idle_pause(target):
                 self.elapsed_start = None
                 self.message("正在等待已发送的行程停稳，随后原地升降笔。")
@@ -1469,6 +1507,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.refresh_buttons()
 
     def toggle_pen(self):
+        self.communication.pen_click("落笔" in self.pen_button.text(), self.pen_button.text())
         if self.can_pause_for_pen:
             self.request_moving_pen(False)
         elif self.device and not self.busy and not self.closing and self.device.state == "Idle":
@@ -1645,6 +1684,7 @@ class MachinePanel(QtWidgets.QWidget):
             self.message("正在写完当前笔，抬笔后将保留本页进度。")
 
     def stop(self):
+        self.communication.record("用户操作", "停止")
         if self.busy is not None:
             self.worker.control.stop_requested.set()
             self.refresh_buttons()
@@ -1661,7 +1701,8 @@ class MachinePanel(QtWidgets.QWidget):
             if self.datum_located:
                 bx, by = self.profile.datum.to_body((x, y), self.frame)
                 prefix = f"距停靠点 X {bx:.3f} · Y {by:.3f} mm"
-            self.position_label.setText(prefix + (" · 已抬笔" if self.pen_raised else " · 已落笔"))
+            pen = "已抬笔" if self.pen_raised else "已落笔"
+            self.position_label.setText(prefix + (" · 笔高未确认" if self.pen_height_uncertain else f" · {pen}"))
             self.preview.point = (x, y) if self.datum_located else None
         self.preview.update()
 
@@ -1674,13 +1715,15 @@ class MachinePanel(QtWidgets.QWidget):
             return
         self.busy = None
         self.device = status
+        if kind in {"connect", "disconnect", "pen"}:
+            self.pen_height_uncertain = False
         message = {"disconnect": "已断开。", "dry": "抬笔试走完成，可以开始书写。",
                    "write": "书写完成。设备已抬笔并处于 Idle。",
                    "jog": "点动完成。",
                    "device-jog": "点动完成。",
                    "return": "笔尖已抬起并到达目标位置。",
                    "page-return": "本页已写完，笔尖已抬起并回停靠点，可以取纸。",
-                   "pen": "笔尖已抬起。" if self.pen_raised else "笔尖已落下。",
+                   "pen": "设备回报已到达抬笔高度。" if self.pen_raised else "设备回报已到达落笔高度。",
                    "axis-trial": "X/Y 试画完成。设备已抬笔。"}.get(kind, "已记录位置。")
         if kind in {"connect", "disconnect"}:
             checkpoint_error = ""
@@ -1757,6 +1800,10 @@ class MachinePanel(QtWidgets.QWidget):
                     self.message("正在抬笔回停靠点…")
                     return
                 message += " 回停靠点的操作未能开始。"
+        if kind == "pen" and getattr(self.worker.control, "manual_reference_lost", False):
+            self.dock_trial = None
+            self.invalidate_datum()
+            message += " XY 参考位置已变化，自动移动前请恢复位置。"
         if kind == "axis-trial" and self.dock_trial:
             self.dock_trial.trial_axes = self.trial_axes_sent
         if kind in {"return", "page-return"}:
@@ -1796,6 +1843,14 @@ class MachinePanel(QtWidgets.QWidget):
             detail += f" 第 {self.job.index + 1} 页已确认完成 {done}/{len(self.job.strokes)} 笔。"
             if self.uncertain and done < len(self.job.strokes):
                 detail += f"请检查第 {done + 1} 笔的纸面笔迹。"
+        if kind == "pen" and not disconnected:
+            observed = getattr(self.worker, "pen_observed", None)
+            if observed is not None:
+                self.device = observed
+                self.pen_height_uncertain = True
+            if getattr(self.worker.control, "manual_reference_lost", False):
+                self.dock_trial = None
+                self.invalidate_datum()
         if disconnected:
             self.previous_checkpoint = None
             if not getattr(self.worker, "retained_port", None):

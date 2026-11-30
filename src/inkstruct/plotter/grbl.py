@@ -4,6 +4,7 @@ import errno
 import math
 import re
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from threading import Event, Lock
 from time import monotonic, sleep
@@ -61,6 +62,34 @@ def save_stroke_progress(journal, number, before_pen, state, control):
                 raise PageInterrupted(f"书写进度保存失败，请核对第 {number} 笔。{error}", state) from error
 
 
+@dataclass(frozen=True)
+class PenDrive:
+    """The selected device's physical Z convention. Never infer direction from a position."""
+    positive: bool = False
+    last_axis: bool = False
+
+    def __post_init__(self):
+        if type(self.positive) is not bool or type(self.last_axis) is not bool:
+            raise ValueError("笔控设置无效")
+
+    @property
+    def default(self):
+        return 4.0 if self.positive else PEN_DOWN
+
+    def accepts(self, height, margin=0.):
+        low, high = (0., 10.) if self.positive else (PEN_DOWN, 0.)
+        return low - margin <= height <= high + margin
+
+
+class PenHeightUnconfirmed(ValueError):
+    """The controller is idle, but its reported Z did not follow the manual command."""
+
+    def __init__(self, actual, target):
+        self.actual = actual
+        super().__init__(f"设备已应答并停稳，但上报 Z={actual.position[2]:g} mm，目标为 {target:g} mm。"
+                         "请核对笔控方式，可在设备管理导出通信日志。")
+
+
 class ExternalHold(MachineError):
     pass
 
@@ -82,7 +111,7 @@ class Status:
     limits: str
 
 
-def position_vector(value: str):
+def position_vector(value: str, last_axis=False):
     entries = value.split(",")
     if len(entries) == 2:
         raise MachineError("此设备只报告 X/Y。写字机笔控需要支持 Z 轴升降并报告笔高。")
@@ -94,19 +123,19 @@ def position_vector(value: str):
         raise MachineError("设备返回了无效的坐标。") from error
     if not all(math.isfinite(value) for value in values):
         raise MachineError("设备坐标不是有限数值。")
-    return values[:3]
+    return values[0], values[1], values[-1] if last_axis else values[2]
 
 
-def decode_status(line: str, previous_offset=None):
+def decode_status(line: str, previous_offset=None, *, last_axis=False):
     if not line.startswith("<") or not line.endswith(">"):
         raise MachineError("设备状态响应不完整。")
     state, *fields = line[1:-1].split("|")
     data = dict(item.split(":", 1) for item in fields if ":" in item)
-    offset = position_vector(data["WCO"]) if "WCO" in data else previous_offset
+    offset = position_vector(data["WCO"], last_axis) if "WCO" in data else previous_offset
     if "WPos" in data:
-        position = position_vector(data["WPos"])
+        position = position_vector(data["WPos"], last_axis)
     elif "MPos" in data:
-        machine = position_vector(data["MPos"])
+        machine = position_vector(data["MPos"], last_axis)
         if offset is None:
             return Status(state, None, None, data.get("Pn", ""))
         position = tuple(a - b for a, b in zip(machine, offset, strict=True))
@@ -127,13 +156,15 @@ class MotionControl:
     manual_lock: Lock = field(default_factory=Lock)
     requested_height: float | None = None
     accepting_manual: bool = True
+    drive: PenDrive = PenDrive()
+    manual_reference_lost: bool = False
 
     def request_idle_pause(self, height=None):
         with self.manual_lock:
             if not self.accepting_manual or self.stop_requested.is_set():
                 return False
             if height is not None:
-                if not PEN_DOWN <= height <= PEN_UP or self.requested_height is not None:
+                if not self.drive.accepts(height) or self.requested_height is not None:
                     return False
                 self.requested_height = height
             self.pause_at_idle.set()
@@ -204,9 +235,11 @@ class XYWindow:
 
 
 class GrblLink:
-    def __init__(self, serial, *, phase=lambda _phase: None, progress=lambda _done, _total: None, pen_state=lambda _state: None):
+    def __init__(self, serial, *, drive=PenDrive(), trace=None, phase=lambda _phase: None, progress=lambda _done, _total: None, pen_state=lambda _state: None):
         self.paused_seconds = 0.0
         self.serial = serial
+        self.drive = drive
+        self.trace = trace
         self.phase = phase
         self.progress = progress
         self.pen_state = pen_state
@@ -225,7 +258,12 @@ class GrblLink:
         self.packet_bytes = 120
 
     def send(self, text: str):
-        self.serial.write(text.encode("ascii"))
+        data = text.encode("ascii")
+        if self.trace:
+            self.trace.record("TX", data)
+        self.serial.write(data)
+        if self.trace:
+            self.trace.record("TX完成", f"{len(data)} 字节")
 
     def motion_time(self):
         return monotonic() - self.paused_seconds
@@ -234,12 +272,14 @@ class GrblLink:
         line = self.serial.readline(timeout)
         if not line:
             return
+        if self.trace and not getattr(self.serial, "trace_raw", False):
+            self.trace.record("RX", line)
         line = line.strip()
         if line.startswith("<") or line.lower().startswith(("alarm:", "error:")):
             self.recent_reports.append(line[:512])
         if line.startswith("<"):
             previous = self.last_status.offset if self.last_status else None
-            self.last_status = decode_status(line, previous)
+            self.last_status = decode_status(line, previous, last_axis=self.drive.last_axis)
             self.status_count += 1
             self.status_at = monotonic()
             if self.metric and previous is not None and self.last_status.offset != previous:
@@ -396,14 +436,14 @@ class GrblLink:
                     break
         return status
 
-    def require_idle(self, control=None, *, for_motion=False, timeout=2.5):
+    def require_idle(self, control=None, *, for_motion=False, timeout=2.5, check_reference=True):
         status = self.status(control, timeout=timeout)
         if not self.metric or status.state != "Idle" or status.position is None:
             raise MachineError(f"需要设备处于 Idle 并返回有效的毫米工作坐标，当前状态为 {status.state}。")
-        if (self.referenced_idle_xy is not None
+        if (check_reference and self.referenced_idle_xy is not None
                 and math.dist(status.position[:2], self.referenced_idle_xy) > XY_TOLERANCE_MM):
             raise MachineError("设备待机期间的笔位读数已变化，请重新连接并对准机身基准。")
-        if for_motion and not PEN_DOWN - Z_TOLERANCE_MM <= status.position[2] <= PEN_UP + Z_TOLERANCE_MM:
+        if for_motion and not self.drive.accepts(status.position[2], Z_TOLERANCE_MM):
             raise MachineError("Z 工作坐标超出升降笔范围，请在设备侧核对笔尖位置。")
         return status
 
@@ -420,7 +460,8 @@ class GrblLink:
         self.referenced_idle_xy = second.position[:2]
         return second
 
-    def wait_idle(self, control, *, z: float, poll=.08, anchor=None):
+    def wait_idle(self, control, *, z: float, poll=.08, anchor=None, manual=False):
+        first_mismatch = None
         end = self.motion_time() + 120
         while self.motion_time() < end:
             self.checkpoint(control)
@@ -429,6 +470,15 @@ class GrblLink:
                 if status.position is None:
                     raise MachineError("设备已空闲，但没有返回笔位。")
                 if abs(status.position[2] - z) > Z_TOLERANCE_MM:
+                    if manual:
+                        # Some firmware acknowledges before publishing the new Z.
+                        if first_mismatch is None:
+                            first_mismatch = monotonic()
+                        if monotonic() - first_mismatch < .5:
+                            sleep(poll)
+                            continue
+                        self.motion_active = False
+                        raise PenHeightUnconfirmed(status, z)
                     if anchor is not None and math.dist(anchor.position[:2], status.position[:2]) <= XY_TOLERANCE_MM:
                         raise PageInterrupted("设备已停稳，但笔尖未到达指定高度。", anchor)
                     raise MachineError("设备已空闲，但 Z 工作坐标未到达预期位置。")
@@ -438,7 +488,7 @@ class GrblLink:
 
     def pen(self, height, control):
         try:
-            self.command(f"G1 Z{height:g} F5000", control)
+            self.command(f"G1 Z{height:g} F{300 if self.drive.positive else 5000}", control)
         except CommandRejected as error:
             raise MachineError(f"设备拒绝 Z 轴升降笔指令，请核对笔控方式。{error}") from error
 
@@ -605,22 +655,42 @@ class GrblLink:
             raise MachineError("笔尖未确认停稳，或设备坐标已变化。")
         return fresh
 
-    def change_height(self, state, target, control):
-        if not PEN_DOWN <= target <= PEN_UP:
+    def change_height(self, state, target, control, *, manual=False):
+        if not self.drive.accepts(target):
             raise ValueError("笔尖高度超出设备支持的范围。")
-        if not PEN_DOWN - Z_TOLERANCE_MM <= state.position[2] <= PEN_UP + Z_TOLERANCE_MM:
+        if not self.drive.accepts(state.position[2], Z_TOLERANCE_MM):
             raise MachineError("当前 Z 坐标超出升降笔范围。")
         self.pen(target, control)
+        if manual:
+            try:
+                result = self.wait_idle(control, z=target, manual=True)
+            except PenHeightUnconfirmed:
+                self.referenced_idle_xy = None
+                control.manual_reference_lost = True
+                raise
+            self.manual_xy(state, result, control)
+            return result
         result = self.wait_idle(control, z=target)
         if math.dist(state.position[:2], result.position[:2]) > STATIONARY_TOLERANCE_MM:
             raise MachineError("升降笔过程中 XY 已变化，请重新核对位置。")
         return result
 
+    def manual_xy(self, start, end, control):
+        reference = self.referenced_idle_xy
+        if (math.dist(start.position[:2], end.position[:2]) > XY_TOLERANCE_MM or
+                reference is not None and math.dist(reference, end.position[:2]) > XY_TOLERANCE_MM):
+            self.referenced_idle_xy = None
+            if control is not None:
+                control.manual_reference_lost = True
+            if self.trace:
+                self.trace.record("位置", f"XY 静止参考失效：原参考 {reference}，开始 {start.position}，结束 {end.position}")
+
     def manual_at_rest(self, state, control):
         if not control.pause_at_idle.is_set():
             return state
         anchor = state.position[:2]
-        original_z = min(PEN_UP, max(PEN_DOWN, state.position[2]))
+        original_z = (max(0., min(10., state.position[2])) if self.drive.positive else
+                      min(PEN_UP, max(PEN_DOWN, state.position[2])))
         state = self.verify_rest(control, state)
         self.phase("paused")
         self.pen_state(state)
@@ -628,7 +698,8 @@ class GrblLink:
             self.checkpoint(control)
             target = control.take_height()
             if target is not None:
-                state = self.change_height(state, target, control)
+                with self.trace.paused_pen(target) if self.trace else nullcontext():
+                    state = self.change_height(state, target, control)
                 self.pen_state(state)
             if control.stop_requested.wait(.05):
                 raise Stopped("已停止作业。")
@@ -645,7 +716,7 @@ class GrblLink:
 
     def park_interrupted_page(self, anchor, control, area, dock, feed):
         self.referenced_idle_xy = anchor.position[:2]
-        state = self.set_pen(False, area, control)
+        state = self.set_pen(False, area, control, manual=False)
         if dock is None or state.offset is None or (area is not None and not (
                 area.contains(state.position[:2]) and area.contains(dock))):
             return state, False
@@ -664,9 +735,10 @@ class GrblLink:
 
     def run_page(self, page: MachinePage, area: WorkArea | None, control: MotionControl, *,
                  dry_run=False, feed=DEFAULT_WRITE_FEED, state=None,
-                 segment_travel=True, commissioning=False, height=PEN_DOWN, start=0, journal=None):
+                 segment_travel=True, commissioning=False, height=None, start=0, journal=None):
         validate_feed(feed)
-        if not PEN_DOWN <= height <= -.1 or not 0 <= start <= len(page.strokes):
+        height = self.drive.default if height is None else height
+        if not self.drive.accepts(height) or abs(height) < .1 or not 0 <= start <= len(page.strokes):
             raise ValueError('笔高或续写笔序无效。')
         segment_travel = segment_travel and not commissioning
         if state is None:
@@ -729,24 +801,27 @@ class GrblLink:
             raise MachineError("抬笔后起点坐标变化，运动已停止。")
         return self.move_path(state, (end,), area, feed, PEN_UP, control, segment_travel=segment_travel)
 
-    def set_pen(self, down: bool, area: WorkArea | None, control: MotionControl, *, height=PEN_DOWN):
-        if not PEN_DOWN <= height <= 0:
+    def set_pen(self, down: bool, area: WorkArea | None, control: MotionControl, *, height=None, manual=True):
+        height = self.drive.default if height is None else height
+        if not self.drive.accepts(height):
             raise ValueError('笔尖高度超出设备支持的范围。')
-        state = self.require_idle(control, for_motion=True)
-        if down and area is not None:
+        state = self.require_idle(control, for_motion=True, check_reference=not manual)
+        if manual:
+            self.manual_xy(state, state, control)
+        if not manual and down and area is not None:
             area.require(state.position[:2], "落笔位置")
         self.motion_active = True
         self.phase("running")
         height = height if down else PEN_UP
         self.command("G21 G90 G94", control)
-        return self.change_height(state, height, control)
+        return self.change_height(state, height, control, manual=manual)
 
     def touch(self, area: WorkArea | None, control: MotionControl):
         state = self.require_idle(control, for_motion=True)
         if area is not None:
             area.require(state.position[:2], "试触纸位置")
         self.enter_motion(control)
-        self.pen(PEN_DOWN, control)
+        self.pen(self.drive.default, control)
         self.command("G4 P0.3", control)
         self.pen(PEN_UP, control)
         return self.wait_idle(control, z=PEN_UP)

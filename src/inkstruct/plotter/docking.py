@@ -47,7 +47,10 @@ class DockTrial:
 
 
 def reconnect_key(profile):
-    return digest([profile.id, profile.serial, asdict(profile.axes), profile.datum.id])
+    parts = [profile.id, profile.serial, asdict(profile.axes), profile.datum.id]
+    if profile.pen_drive.positive or profile.pen_drive.last_axis:
+        parts.append(asdict(profile.pen_drive))
+    return digest(parts)
 
 
 def idle_checkpoint(profile, frame, status):

@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..resource_catalog import atomic_json, catalog_write
-from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, PEN_DOWN
+from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, PEN_DOWN, PenDrive
 from .physical import PaperRegistration, WorkArea, machine_point
 
 
@@ -152,6 +152,7 @@ class DeviceProfile:
     active_pen: str = ""
     pen_heights: tuple = ()
     stop_generation: str = ""
+    pen_drive: PenDrive = PenDrive()
 
     def accepts_sheet(self, record):
         return bool(self.datum and self.datum.boot_mode and record and record.get("generation") == self.datum.id
@@ -159,7 +160,8 @@ class DeviceProfile:
 
     @property
     def writing_height(self):
-        return dict(self.pen_heights).get(self.active_pen, PEN_DOWN)
+        height = dict(self.pen_heights).get(self.active_pen, self.pen_drive.default)
+        return height if self.pen_drive.accepts(height) else self.pen_drive.default
 
     @classmethod
     def create(cls, name, port, serial=""):
@@ -188,8 +190,12 @@ class DeviceProfile:
             object.__setattr__(self, "offset", machine_point(self.offset))
         if type(self.feed) is not int or not 60 <= self.feed <= MAX_WRITE_FEED:
             raise ValueError(f"XY 运动速度应在 60–{MAX_WRITE_FEED} mm/min 内。")
+        if isinstance(self.pen_drive, dict):
+            object.__setattr__(self, "pen_drive", PenDrive(**self.pen_drive))
+        if not isinstance(self.pen_drive, PenDrive):
+            raise ValueError("笔控设置无效")
         heights = tuple((name, float(value)) for name, value in self.pen_heights)
-        if (any(not isinstance(name, str) or not name.strip() or not PEN_DOWN <= value <= -.1
+        if (any(not isinstance(name, str) or not name.strip() or not (PEN_DOWN <= value <= -.1 or .1 <= value <= 10.)
                 for name, value in heights) or len(dict(heights)) != len(heights)
                 or (self.active_pen and self.active_pen not in dict(heights))):
             raise ValueError("笔具名称或标定高度无效。")

@@ -7,7 +7,8 @@ from time import monotonic
 
 from PySide6 import QtCore, QtSerialPort
 
-from .grbl import DEFAULT_WRITE_FEED, PEN_DOWN, STATIONARY_TOLERANCE_MM, ExternalHold, GrblLink, MachineError, MotionControl, PageInterrupted, Stopped
+from .communication import CommunicationLog
+from .grbl import PenDrive, PenHeightUnconfirmed, DEFAULT_WRITE_FEED, STATIONARY_TOLERANCE_MM, ExternalHold, GrblLink, MachineError, MotionControl, PageInterrupted, Stopped
 
 
 def serial_ports():
@@ -28,11 +29,18 @@ def port_category(info):
 
 
 class N1Serial:
+    trace_raw = True
+    trace = None
+
     def __init__(self, name):
         info = next((port for port in serial_ports() if port.portName() == name), None)
         if info is None:
             raise OSError(f"找不到所选串口 {name}。请刷新串口列表。")
         self.usb_serial = info.serialNumber()
+        description = getattr(info, "description", lambda: "")()
+        vendor = getattr(info, "vendorIdentifier", lambda: 0)()
+        product = getattr(info, "productIdentifier", lambda: 0)()
+        self.description = f"{description} · VID/PID {vendor:04X}/{product:04X}"
         self.port = QtSerialPort.QSerialPort(info)
         self.buffer = bytearray()
         port = self.port
@@ -67,7 +75,10 @@ class N1Serial:
                                                 self.port.SerialPortError.TimeoutError):
                         raise OSError(self.port.errorString())
                     return None
-            self.buffer.extend(bytes(self.port.readAll()))
+            raw = bytes(self.port.readAll())
+            if self.trace:
+                self.trace.record("RX", raw)
+            self.buffer.extend(raw)
             if len(self.buffer) > 65536:
                 raise OSError("设备响应超过串口缓冲上限。")
         line, _, rest = self.buffer.partition(b"\n")
@@ -93,6 +104,9 @@ class N1Worker(QtCore.QThread):
     def __init__(self, parent=None, *, serial_factory=N1Serial):
         super().__init__(parent)
         self.serial_factory = serial_factory
+        self.trace = CommunicationLog()
+        self.drive = PenDrive()
+        self.pen_observed = None
         self.requests = Queue()
         self.jog_fault_path = None
         self.stopped_at = self.closed_idle = None
@@ -103,7 +117,7 @@ class N1Worker(QtCore.QThread):
     def submit(self, kind, *arguments):
         if self.closing:
             return False
-        self.control = MotionControl()
+        self.control = MotionControl(drive=self.drive)
         self.requests.put((kind, arguments, self.control))
         return True
 
@@ -129,6 +143,22 @@ class N1Worker(QtCore.QThread):
                     continue
                 self.page_failure = None
                 self.stopped_at = None
+                self.pen_observed = None
+                slot = ""
+                detail = ""
+                if kind == "connect":
+                    slot = "连接"
+                    drive = args[2] if len(args) > 2 else PenDrive()
+                    detail = (f"{args[0]} · 115200 8N1 无流控 · Z落笔{'正向' if drive.positive else '负向'}"
+                              f" · 四轴回报取第{4 if drive.last_axis else 3}轴为Z")
+                elif kind in {"pen", "calibrate-height"}:
+                    down = kind == "calibrate-height" or args[0]
+                    slot = "落笔" if down else "抬笔"
+                    height = args[0] if kind == "calibrate-height" else self.drive.default
+                    if kind == "pen" and len(args) > 2:
+                        height = args[2]
+                    detail = f"{slot} · 目标 Z={height if down else 0:g} mm"
+                self.trace.begin(kind, slot, detail)
                 try:
                     if kind == "connect":
                         if link is not None and self.retained_port != args[0]:
@@ -136,16 +166,24 @@ class N1Worker(QtCore.QThread):
                         recovering = link is not None
                         port_name = args[0]
                         serial = link.serial if recovering else self.serial_factory(port_name)
+                        if isinstance(serial, N1Serial):
+                            serial.trace = self.trace
+                            self.trace.record("串口", serial.description)
+                        self.drive = drive
+                        control.drive = drive
                         expected_serial = args[1] if len(args) > 1 else ""
-                        link = GrblLink(serial, phase=self.phase.emit,
+                        link = GrblLink(serial, drive=drive, trace=self.trace, phase=self.phase.emit,
                                         progress=self.progress.emit,
                                         pen_state=lambda state: self.pen_state.emit(control, state))
                         if len(args) > 1 and getattr(serial, "usb_serial", expected_serial) != expected_serial:
                             raise MachineError("USB 设备与档案不符，请断开串口后重新选择写字机。")
+                        self.trace.record("连接", "复用已打开的串口" if recovering else "已打开所选串口")
                         result = link.connect()
                         fresh = link.require_idle()
                         self.stable_on_connect = (result.offset is not None and fresh.offset == result.offset
                                                   and dist(result.position, fresh.position) <= STATIONARY_TOLERANCE_MM)
+                        self.trace.record("握手", f"固件={link.firmware_report or '未报告'} · "
+                                          f"静止读数一致={self.stable_on_connect} · 偏置={fresh.offset}")
                         result = fresh
                         self.reset_on_connect = recovering or link.saw_reset
                         self.retained_port = None
@@ -179,13 +217,13 @@ class N1Worker(QtCore.QThread):
                         result = link.move_to(target, area, control, feed=feed)
                     elif kind == "calibrate-height":
                         height, area = args
-                        result = link.set_pen(True, area, control, height=height)
+                        result = link.set_pen(True, area, control, height=height, manual=False)
                     elif kind == "calibrate-line":
                         page, area, feed, height = args
                         result = link.run_page(page, area, control, feed=feed, height=height)
                     elif kind == "pen":
                         down, area = args[:2]
-                        height = args[2] if len(args) == 3 else PEN_DOWN
+                        height = args[2] if len(args) == 3 else self.drive.default
                         result = link.set_pen(down, area, control, height=height)
                     elif kind == "touch":
                         result = link.touch(*args, control)
@@ -196,6 +234,8 @@ class N1Worker(QtCore.QThread):
                         page, area, feed, *settings = args
                         options = dict(settings[0]) if settings else {}
                         dock = options.pop("failure_dock", None)
+                        self.trace.record("作业", f"页={page.index + 1} · 笔数={len(page.strokes)} · 速度={feed} · "
+                                          f"工作范围={area} · 从已完成 {options.get('start', 0)} 笔开始")
                         try:
                             result = link.run_page(page, area, control, dry_run=kind == "dry", feed=feed, **options)
                         except PageInterrupted as error:
@@ -211,9 +251,13 @@ class N1Worker(QtCore.QThread):
                         link.motion_active = False
                         if link.referenced_idle_xy is not None and result.state == "Idle":
                             link.referenced_idle_xy = result.position[:2]
+                    self.trace.record("结果", f"{result}" if result is not None else "已断开")
                     self.succeeded.emit(kind, result)
                 # A failed request must not unwind the serial owner's event loop.
                 except Exception as error:
+                    if isinstance(error, PenHeightUnconfirmed):
+                        self.pen_observed = error.actual
+                    self.trace.record("失败", f"{type(error).__name__}: {error}")
                     motion = bool(link and link.motion_active)
                     session_lost = motion or not isinstance(error, ValueError)
                     fault = None
@@ -236,6 +280,7 @@ class N1Worker(QtCore.QThread):
                                 if fault is not None:
                                     fault["reports_at_stop"] = list(link.recent_reports)
                             except Exception as stop_error:
+                                self.trace.record("停止失败", str(stop_error))
                                 if fault is not None:
                                     fault["stop_error"] = str(stop_error)
                         self.retained_port = port_name
@@ -253,7 +298,10 @@ class N1Worker(QtCore.QThread):
                             detail += f" 本次回包已保存至 {fault_path.name}。"
                         except Exception as log_error:
                             detail += f" 本次故障记录未保存：{log_error}"
+                    self.trace.record("处理结果", detail)
                     self.failed.emit(kind, detail, session_lost)
+                finally:
+                    self.trace.end()
         finally:
             if link is not None:
                 try:
@@ -263,3 +311,4 @@ class N1Worker(QtCore.QThread):
                     self.closed_idle = None
                 finally:
                     link.serial.close()
+                    self.trace.record("串口", "应用退出，串口已关闭")
