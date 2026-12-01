@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.parametrize("mode,unstable", [("zero", False), ("retained", False), ("", False), ("", True)])
+@pytest.mark.parametrize("mode,unstable", [("moving", False), ("zero", False), ("retained", False), ("", False), ("", True)])
 def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6 import QtCore, QtWidgets
@@ -81,6 +81,12 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
             button.click()
             wait()
             assert not w.fault, w.fault
+        if mode == "moving":
+            w.moving_boot.click()
+            assert not w.nudge.buttons[(1, 0)].isEnabled()
+            assert not w.z_up.isEnabled()
+            act(w.advance)
+            assert set(controller.commands[before:]) <= {b"?"}
         act(w.nudge.buttons[(1, 0)])
         assert controller.commands[before:].count(b"$J=G91 G21 X1 F60\n") == 1
         assert panel.profile.control_evidence is None
@@ -110,7 +116,8 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
         for _ in range(4):
             act(w.nudge.buttons[(-1, 0)])
         assert controller.position[:2] == list(origin)
-        w.modes[mode].click()
+        if mode != "moving":
+            w.modes[mode].click()
         operations.clear()
         w.advance.click()
         assert "正在读取" in w.heading.text()
@@ -225,6 +232,8 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
             w.cancel.click()
         visit(check_directions, button=manager.check_directions)
         assert panel.profile.axes == datum.axes and panel.profile.control_evidence.drive == panel.profile.pen_drive
+        if mode == "moving":
+            return  # Reconnection and drift are covered by the startup-motion tests.
         def cancel_restart(w):
             assert w.modes[""].isChecked()
             w.advance.click()

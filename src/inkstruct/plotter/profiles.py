@@ -91,7 +91,7 @@ class DeviceDatum:
         return cls(uuid4().hex, profile.id, profile.axes, label.strip())
 
     def __post_init__(self):
-        if self.boot_mode not in ("", "zero", "retained") or len(self.restart_positions) not in (0, 4):
+        if self.boot_mode not in ("", "zero", "retained", "moving") or len(self.restart_positions) not in (0, 4):
             raise ValueError("停靠点初始化记录无效。")
         object.__setattr__(self, "restart_positions", tuple(machine_point(p) for p in self.restart_positions))
         if not self.id or not self.device_id or not self.label.strip():

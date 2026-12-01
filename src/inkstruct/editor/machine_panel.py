@@ -312,7 +312,13 @@ class MachinePanel(QtWidgets.QWidget):
         self.stop_button = self.button("停止", self.stop)
         self.stop_button.setProperty("inkRole", "danger")
         root.addWidget(pair_widget((self.write_button, self.stop_button)))
+        self.confirm_dock_on_rest = False
+        self.startup_pending = False
+        self.moving_boot_session = False
         self.worker = worker_factory(self)
+        if hasattr(self.worker, "startup_changed"):
+            self.worker.startup_changed.connect(self.startup_changed)
+            self.worker.idle_fault.connect(self.idle_fault)
         self.communication = getattr(self.worker, "trace", None) or CommunicationLog()
         self.worker.succeeded.connect(self.succeeded)
         self.worker.failed.connect(self.failed)
@@ -479,8 +485,48 @@ class MachinePanel(QtWidgets.QWidget):
             raise ValueError("请确认已连接对应的设备，抬笔停稳并重新读取基准点。")
         return status.position[:2]
 
+    def idle_fault(self, reason):
+        if self.device is not None and not self.closing:
+            if self.busy is None:
+                self.failed(None, reason + " 串口已保留，请重新读取状态。", True)
+            else:
+                self.invalidate_datum()  # The queued request will deliver its own result.
+
+    def startup_changed(self, status, reason):
+        if self.closing or self.device is None:
+            return
+        self.device = status
+        self.moving_boot_session = self.startup_pending = True
+        self.dock_trial = None
+        self.position_callback = None
+        self.invalidate_datum()
+        self.message(f"设备自行移动或静止状态已失效。{reason} 请等开机动作结束，再核对物理位置。", error=True)
+        self.refresh_buttons()
+
+    def select_moving_boot(self):
+        if self.device is None:
+            self.moving_boot_session = True
+            self.cancel_dock_trial()
+        elif not self.moving_boot_session:
+            self.startup_changed(self.device, "已选择开机时自行移动。")
+
+    def confirm_physical_dock(self):
+        if not self.device or not self.moving_boot_session or not self.profile.datum or self.needs_control_probe:
+            return
+        if self.startup_pending:
+            self.confirm_dock_on_rest = self.submit("startup-rest")
+        else:
+            self.capture_position(self.restore_physical_dock, datum=True)
+
+    def restore_physical_dock(self, status):
+        point = self._require_datum_reading(status)
+        if self.profile.datum.boot_mode != "moving":
+            datum = replace(self.profile.datum, boot_mode="moving", restart_positions=())
+            self._persist_profile(replace(self.profile, datum=datum))
+        self._set_frame(point)
+
     def begin_dock_trial(self, status, mode=""):
-        if mode not in ("", "zero", "retained"):
+        if mode not in ("", "zero", "retained", "moving"):
             raise ValueError("请选择设备的重启行为。")
         point = self._require_datum_reading(status)
         self.invalidate_datum()
@@ -544,7 +590,10 @@ class MachinePanel(QtWidgets.QWidget):
             return False
         return self.submit("return", self.frame, self.confirmed_area, self.profile.feed)
 
-    def recovery_options(self):
+    def recovery_options(self, *, sheet=False):
+        if self.moving_boot_session and self.device and not sheet and not self.datum_located:
+            self.open_devices()
+            return
         if self.needs_control_probe:
             self.open_initialization()
             return
@@ -747,6 +796,8 @@ class MachinePanel(QtWidgets.QWidget):
         record = self.store.sheet(self.profile, key)
         if (self.datum_located or not self.profile.accepts_sheet(record) or tuple(record["mark"]) != mark.a):
             raise ValueError("此版式没有可用于恢复的实测记录。")
+        if self.moving_boot_session and self.profile.datum.boot_mode != "moving":
+            self._persist_profile(replace(self.profile, datum=replace(self.profile.datum, boot_mode="moving", restart_positions=())))
         self._set_frame(dock_from_mark(self.profile.axes, record["virtual"], point))
 
     def measure_sheet(self, key, mark, status, *, recovery=False, temporary=False):
@@ -1333,7 +1384,10 @@ class MachinePanel(QtWidgets.QWidget):
         if retained and kind not in {"connect", "disconnect"}:
             self.communication.record("操作被拦截", f"{kind} · 请先重新读取 {retained} 状态")
             return False
-        motion = kind not in {"connect", "disconnect", "position-datum", "position-read", "position-height"}
+        motion = kind not in {"startup-rest", "connect", "disconnect", "position-datum", "position-read", "position-height"}
+        if self.startup_pending and kind not in {"connect", "disconnect", "startup-rest"}:
+            self.message("请在设备管理或初始化向导确认开机动作已结束。", error=True)
+            return False
         trial = self.dock_trial
         commissioning = trial and trial.mode and trial.connection == self.connection_id
         if kind == "axis-trial" and not commissioning:
@@ -1365,7 +1419,7 @@ class MachinePanel(QtWidgets.QWidget):
                 self.message(str(error), error=True)
                 return False
         if kind == "disconnect":
-            self.datum_located_before_disconnect = self.datum_located and self.pen_raised
+            self.datum_located_before_disconnect = not self.moving_boot_session and self.datum_located and self.pen_raised
         area = self.confirmed_area
         if kind in {"device-jog", "jog"}:
             if self.profile is None or self.device is None:
@@ -1425,7 +1479,8 @@ class MachinePanel(QtWidgets.QWidget):
         self.motion_phase = ""
         self.busy = kind
         if kind == "connect":
-            args = (*args, self.control_profile.pen_drive, self.control_profile.control_evidence)
+            args = (*args, self.control_profile.pen_drive, self.control_profile.control_evidence,
+                    bool(self.moving_boot_session or self.profile.datum and self.profile.datum.boot_mode == "moving"))
         if not self.worker.submit(kind, *args):
             if kind == "connect" and not retained:
                 self.release_session_lock()
@@ -1453,7 +1508,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     def recover_connection(self, status):
         saved, self.previous_checkpoint = self.previous_checkpoint, None
-        if (self.needs_control_probe or self.dock_trial or getattr(self.worker, "reset_on_connect", False)
+        if (self.moving_boot_session or self.needs_control_probe or self.dock_trial or getattr(self.worker, "reset_on_connect", False)
                 or not getattr(self.worker, "stable_on_connect", False)):
             return False
         self.frame = restored_frame(self.profile, saved, status)
@@ -1464,7 +1519,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     def confirm_zero_dock(self, status):
         token = self.connection_id
-        if self.needs_control_probe or self.device is not status or self.busy or self.dock_trial or self.datum_located:
+        if self.moving_boot_session or self.needs_control_probe or self.device is not status or self.busy or self.dock_trial or self.datum_located:
             return
         if self.confirm("恢复停靠点", "笔尖现在确实停在初始化时的停靠点吗？"):
             def confirmed(fresh):
@@ -1800,7 +1855,20 @@ class MachinePanel(QtWidgets.QWidget):
                    "page-return": "本页已写完，笔尖已抬起并回停靠点，可以取纸。",
                    "pen": "设备回报已到达抬笔高度。" if self.pen_raised else "设备回报已到达落笔高度。",
                    "axis-trial": "X/Y 试画完成。设备已抬笔。"}.get(kind, "已记录位置。")
+        if kind == "startup-rest":
+            self.startup_pending = False
+            self.moving_boot_session = True
+            message = "开机动作已结束。请核对笔尖的实际位置。"
+            if self.confirm_dock_on_rest:
+                self.confirm_dock_on_rest = False
+                try:
+                    self.restore_physical_dock(status)
+                    message = "已按实际笔尖位置恢复停靠点。"
+                except (OSError, ValueError) as error:
+                    message = str(error)
         if kind in {"connect", "disconnect"}:
+            self.moving_boot_session = self.startup_pending = bool(kind == "connect" and (
+                getattr(self.worker, "startup_guarded", False) or self.profile.datum and self.profile.datum.boot_mode == "moving"))
             checkpoint_error = ""
             if kind == "disconnect" and self.datum_located_before_disconnect:
                 try:
@@ -1818,7 +1886,7 @@ class MachinePanel(QtWidgets.QWidget):
             self.position_callback = None
             recovered = False
             if kind == "connect":
-                if self.needs_control_probe:
+                if self.needs_control_probe or self.moving_boot_session:
                     self.dock_trial = None
                 try:
                     recovered = self.recover_connection(status)
@@ -1827,7 +1895,9 @@ class MachinePanel(QtWidgets.QWidget):
             self.apply_profile(activate=recovered)
             if kind == "connect":
                 message = "已连接。请在设备管理中完成停靠点初始化。"
-                if self.needs_control_probe:
+                if self.moving_boot_session:
+                    message = "请等待开机自检和移动全部结束，然后在设备管理中确认。"
+                elif self.needs_control_probe:
                     message = "已连接。请打开初始化向导，识别坐标单位。"
                 elif self.dock_trial:
                     message = "已重连，请在初始化向导中记录本轮重启读数。"
@@ -1906,6 +1976,7 @@ class MachinePanel(QtWidgets.QWidget):
         if self.closing or self.busy != kind:
             return
         self.busy = None
+        self.confirm_dock_on_rest = False
         self.position_callback = None
         self.temporary = None
         self.progress.hide()
@@ -1956,7 +2027,7 @@ class MachinePanel(QtWidgets.QWidget):
         return ""
 
     def shutdown(self):
-        closing_profile, closing_frame = self.profile, self.frame if self.datum_located and self.pen_raised and not self.busy else None
+        closing_profile, closing_frame = self.profile, self.frame if not self.moving_boot_session and self.datum_located and self.pen_raised and not self.busy else None
         self.closing = True
         self.shutting_down.emit()
         for work in (self.estimate_work, self.session_work, self.placement_work):

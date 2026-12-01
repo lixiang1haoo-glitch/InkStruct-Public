@@ -299,6 +299,8 @@ class GrblLink:
         self.status_count = 0
         self.status_at = 0.0
         self.saw_reset = False
+        self.startup_motion_seen = False
+        self.observing_startup = False
         self.mm_per_report_unit = None
         self.native_offset = None
         self.native_status = None
@@ -333,6 +335,12 @@ class GrblLink:
         if line.startswith("<"):
             previous = self.native_offset
             status = decode_status(line, previous, last_axis=self.drive.last_axis)
+            if self.observing_startup:
+                prior = self.native_status
+                if status.state in {"Run", "Jog", "Home"} or (
+                        prior and prior.position and status.position and
+                        math.dist(prior.position, status.position) * (self.mm_per_report_unit or 1.) > STATIONARY_TOLERANCE_MM):
+                    self.startup_motion_seen = True
             self.native_status = status
             self.native_offset = status.offset
             self.last_status = status.in_millimetres(self.mm_per_report_unit)
@@ -443,12 +451,26 @@ class GrblLink:
                 self.pump()
         raise MachineError(f"设备未确认 {command}。")
 
-    def connect(self, evidence=None, *, commissioning=False):
+    def startup_idle(self, status, control=None, *, timeout=15.):
+        deadline = monotonic() + timeout
+        while status.state in {"Run", "Jog", "Home"}:
+            if monotonic() >= deadline:
+                raise MachineError("设备开机动作仍在进行。停稳后请重新读取状态。")
+            sleep(.1)
+            status = self.status(control)
+        if status.state != "Idle":
+            raise MachineError(f"设备报告 {status.state}，请检查设备后重新读取状态。")
+        return status
+
+    def connect(self, evidence=None, *, commissioning=False, control=None):
+        self.observing_startup = commissioning
         # Read status before any command. Settings are queried, never rewritten.
         try:
             state = self.status()
         except StatusTimeout as error:
             raise StatusTimeout("串口已打开，设备未返回 Grbl 状态。请核对所选串口和通信协议。") from error
+        if commissioning:
+            state = self.startup_idle(state, control)
         if state.state != "Idle":
             raise MachineError(f"设备报告 {state.state}，请在设备侧检查并恢复到 Idle 后重新连接。")
         if state.position is None:
@@ -488,17 +510,26 @@ class GrblLink:
             capacity = re.fullmatch(r"\[OPT:[^,]*,\d+,(\d+)\]", line)
             if capacity and int(capacity[1]) >= 64:
                 self.packet_bytes = min(240, int(capacity[1]) - 1)
-        status = self.require_idle()
+        def read_idle(timeout=2.5):
+            if not commissioning:
+                return self.require_idle(timeout=timeout)
+            state = self.startup_idle(self.status(control, timeout=timeout), control)
+            if state.position is None:
+                raise MachineError("设备没有返回可核对的工作坐标。")
+            return state
+
+        status = read_idle()
         deadline = monotonic() + WCO_WAIT_SECONDS
         while status.offset is None and monotonic() < deadline:
             sleep(min(.05, max(0., deadline - monotonic())))
             remaining = deadline - monotonic()
             if remaining > 0:
                 try:
-                    status = self.require_idle(timeout=remaining)
+                    status = read_idle(timeout=remaining)
                 except StatusTimeout:
                     # This optional query cannot qualify a connection for automatic recovery.
                     break
+        self.observing_startup = False
         return status
 
     def probe_units(self, control, area=None, physically_raised=False):

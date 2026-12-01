@@ -54,7 +54,7 @@ def reconnect_key(profile):
 
 
 def idle_checkpoint(profile, frame, status):
-    if frame is None or not profile.serial or not profile.datum or not profile.datum.boot_mode:
+    if frame is None or not profile.serial or not profile.datum or profile.datum.boot_mode not in ("zero", "retained"):
         return None
     xy = idle_xy(status, profile.pen_drive.up)
     if status.offset is None or at_zero(xy):
@@ -66,7 +66,7 @@ def idle_checkpoint(profile, frame, status):
 def restored_frame(profile, saved, status):
     xy = idle_xy(status, profile.pen_drive.up)
     if (at_zero(xy) or status.offset is None or not profile.serial or not profile.datum
-            or not profile.datum.boot_mode or not saved or saved.get("schema") != "dock-idle-v1"
+            or profile.datum.boot_mode not in ("zero", "retained") or not saved or saved.get("schema") != "dock-idle-v1"
             or saved.get("identity") != reconnect_key(profile)
             or tuple(saved["offset"]) != tuple(status.offset)
             or dist(xy, machine_point(saved["xy"])) > STATIONARY_TOLERANCE_MM):

@@ -161,6 +161,11 @@ class DeviceDialog(QtWidgets.QDialog):
         self.check_directions = panel.button("核对设备方向…", lambda: panel.open_initialization(self, section="directions"))
         self.adjust_height = panel.button("调整抬笔和落笔…", lambda: panel.open_initialization(self, section="heights"))
         locate.addWidget(pair_widget((self.check_directions, self.adjust_height)))
+        self.boot_rest = panel.button("开机自检和移动已结束", lambda: panel.submit("startup-rest"))
+        locate.addWidget(self.boot_rest)
+        self.physical_dock = panel.button("笔尖已在原物理停靠点，确认位置", panel.confirm_physical_dock)
+        self.sheet_restore = panel.button("用已实测的纸面标记恢复…", lambda: panel.recovery_options(sheet=True))
+        locate.addWidget(pair_widget((self.physical_dock, self.sheet_restore)))
         self.datum_park = panel.button("回停靠点", panel.park_at_datum)
         self.datum_reset = panel.button("重新恢复位置", panel.invalidate_datum)
         locate.addWidget(pair_widget((self.datum_park, self.datum_reset)))
@@ -327,6 +332,19 @@ class DeviceDialog(QtWidgets.QDialog):
             status_text += " · 笔高未确认"
         elif connected and not self.panel.needs_control_probe:
             status_text += " · 已抬笔" if self.panel.pen_raised else " · 已落笔"
+        pending = connected and self.panel.startup_pending
+        physical = bool(connected and waiting and self.panel.moving_boot_session and not pending)
+        if pending:
+            status_text = "等设备完成开机自检和所有移动，亲眼确认停稳后再继续。"
+        elif physical:
+            status_text = "请抬笔，点动至原物理停靠点，再确认位置。也可用已实测的纸面标记恢复。"
+        self.boot_rest.setVisible(pending)
+        self.boot_rest.setEnabled(idle)
+        self.physical_dock.setText("开机动作已结束，笔尖已在原物理停靠点" if pending else "笔尖已在原物理停靠点，确认位置")
+        self.physical_dock.setVisible(physical or bool(pending and datum))
+        self.physical_dock.setEnabled(readable and not self.panel.needs_control_probe)
+        self.sheet_restore.setVisible(physical)
+        self.sheet_restore.setEnabled(ready)
         self.datum_status.setText(status_text)
         self.datum_register.setText("重新初始化…" if datum else "开始初始化…")
         self.datum_register.setEnabled(ready and not trial)
@@ -352,7 +370,8 @@ class DeviceDialog(QtWidgets.QDialog):
         self.error.setText(self.panel.report.text())
         self.stop.setVisible(self.panel.is_moving)
         self.stop.setEnabled(self.panel.stop_button.isEnabled())
-        self.panel.refresh_motion_controls(self.nudge, ready)
+        self.raise_button.setEnabled(not pending)
+        self.panel.refresh_motion_controls(self.nudge, ready and not pending)
         for button in self.record_buttons:
             button.setEnabled(ready and not waiting)
         self.save_button.setEnabled(idle and not retained and not trial)

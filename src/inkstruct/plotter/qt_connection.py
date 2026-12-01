@@ -2,9 +2,9 @@
 
 from datetime import datetime, timezone
 from math import dist, isfinite
-from queue import Queue
+from queue import Empty, Queue
 import sys
-from time import monotonic
+from time import monotonic, sleep
 
 from PySide6 import QtCore, QtSerialPort
 
@@ -96,6 +96,8 @@ class N1Serial:
 
 
 class N1Worker(QtCore.QThread):
+    startup_changed = QtCore.Signal(object, str)
+    idle_fault = QtCore.Signal(str)
     succeeded = QtCore.Signal(str, object)
     failed = QtCore.Signal(str, str, bool)
     pen_state = QtCore.Signal(object, object)
@@ -112,6 +114,9 @@ class N1Worker(QtCore.QThread):
         self.pen_observed = None
         self.requests = Queue()
         self.jog_fault_path = None
+        self.startup_guarded = False
+        self.startup_anchor = None
+        self.observe_first_idle = False
         self.stopped_at = self.closed_idle = None
         self.control = None
         self.closing = False
@@ -140,10 +145,42 @@ class N1Worker(QtCore.QThread):
                 self.control.stop_requested.set()
             self.requests.put(None)
 
+    def check_startup_anchor(self, link, control=None):
+        expected = self.startup_anchor
+        state = link.status(control)
+        if state.state not in {"Idle", "Run", "Jog", "Home"} or not state.position:
+            raise MachineError(f"设备状态无法确认：{state.state}。")
+        if state.offset != expected.offset and expected.offset is not None:
+            raise MachineError("设备工作坐标偏置已变化。")
+        if state.state != "Idle" or dist(state.position, expected.position) > STATIONARY_TOLERANCE_MM:
+            self.startup_anchor = link.referenced_idle_xy = None
+            self.observe_first_idle = False
+            self.startup_guarded = True
+            detail = "设备在没有下发运动指令时报告了移动。"
+            self.trace.record("开机位置复核", detail)
+            self.startup_changed.emit(state, detail)
+            raise ValueError(detail)
+
     def run(self):
         link = None
         try:
-            while (request := self.requests.get()) is not None:
+            while True:
+                watching = link and not self.retained_port and self.startup_anchor is not None
+                try:
+                    request = self.requests.get(timeout=.4 if watching else None)
+                except Empty:
+                    try:
+                        self.check_startup_anchor(link)
+                    except ValueError:
+                        pass  # The operator must confirm where the carriage actually stopped.
+                    except (MachineError, OSError) as error:
+                        self.startup_anchor = None
+                        self.retained_port = port_name
+                        self.trace.record("静止复核失败", str(error))
+                        self.idle_fault.emit(str(error))
+                    continue
+                if request is None:
+                    break
                 kind, args, control = request
                 if kind == "setup-drive":
                     if link:
@@ -175,6 +212,14 @@ class N1Worker(QtCore.QThread):
                     detail = f"{slot} · 目标 Z={height if down else self.drive.up:g} mm"
                 self.trace.begin(kind, slot, detail)
                 try:
+                    if self.observe_first_idle and kind not in {"connect", "disconnect", "startup-rest"} and not kind.startswith("position"):
+                        self.observe_first_idle = False
+                        self.startup_anchor = None
+                    if (link and self.startup_guarded and not self.retained_port
+                            and kind not in {"connect", "disconnect", "startup-rest"}):
+                        if self.startup_anchor is None:
+                            raise ValueError("请先确认开机自检和移动已结束。")
+                        self.check_startup_anchor(link, control)
                     if kind == "connect":
                         if link is not None and self.retained_port != args[0]:
                             raise ValueError("请先断开当前串口。")
@@ -199,28 +244,55 @@ class N1Worker(QtCore.QThread):
                         self.trace.record("连接", "复用已打开的串口" if recovering else "已打开所选串口")
                         managed = len(args) > 3
                         evidence = args[3] if managed else None
-                        result = link.connect(evidence, commissioning=managed)
+                        self.startup_anchor = None
+                        self.startup_guarded = bool(len(args) > 4 and args[4])
+                        result = link.connect(evidence, commissioning=managed, control=control)
                         self.measured_control = None
                         self.needs_probe = not link.control_verified
                         self.mm_per_report_unit = link.mm_per_report_unit
-                        fresh = link.require_idle()
+                        if managed:
+                            link.observing_startup = True
+                            fresh = link.startup_idle(link.status(control), control)
+                            link.observing_startup = False
+                            if fresh.position is None:
+                                raise MachineError("设备没有返回可核对的工作坐标。")
+                            self.startup_guarded |= link.startup_motion_seen
+                        else:
+                            fresh = link.require_idle()
                         self.stable_on_connect = (result.offset is not None and fresh.offset == result.offset
                                                   and dist(result.position, fresh.position) <= STATIONARY_TOLERANCE_MM)
                         self.trace.record("握手", f"固件={link.firmware_report or '未报告'} · "
                                           f"静止读数一致={self.stable_on_connect} · 偏置={fresh.offset}")
                         result = fresh
+                        self.observe_first_idle = managed and not self.startup_guarded
+                        self.startup_anchor = fresh if self.observe_first_idle else None
                         self.reset_on_connect = recovering or link.saw_reset
                         self.retained_port = None
                     elif link is None:
                         raise MachineError("设备尚未连接。")
                     elif kind == "disconnect":
-                        if not self.retained_port:
+                        if not self.retained_port and not self.startup_guarded:
                             self.stopped_at = link.verify_rest(control, link.require_idle(control))
                         link.serial.close()
+                        self.observe_first_idle = False
+                        self.startup_anchor = None
+                        self.startup_guarded = False
                         link = result = None
                         self.retained_port = None
                     elif self.retained_port:
                         raise ValueError("请先重新读取设备状态。")
+                    elif kind == "startup-rest":
+                        self.observe_first_idle = False
+                        self.startup_guarded = True
+                        self.startup_anchor = link.referenced_idle_xy = None
+                        first = link.status(control)
+                        sleep(.2)
+                        second = link.status(control)
+                        if (first.state != "Idle" or second.state != "Idle" or not first.position or not second.position
+                                or dist(first.position, second.position) > STATIONARY_TOLERANCE_MM
+                                or first.offset != second.offset):
+                            raise ValueError("设备尚未停稳。请等待开机自检和移动全部结束，再确认。")
+                        self.startup_anchor = result = second
                     elif kind == "probe-units":
                         self.measured_control = None
                         result = link.probe_units(control, *args)
@@ -318,6 +390,8 @@ class N1Worker(QtCore.QThread):
                         while not control.finish_unless_paused():
                             result = link.manual_at_rest(result, control)
                         link.motion_active = False
+                        if self.startup_anchor is not None and not kind.startswith("position"):
+                            self.startup_anchor = result
                         if link.referenced_idle_xy is not None and result.state == "Idle":
                             link.referenced_idle_xy = result.position[:2]
                     self.trace.record("结果", f"{result}" if result is not None else "已断开")

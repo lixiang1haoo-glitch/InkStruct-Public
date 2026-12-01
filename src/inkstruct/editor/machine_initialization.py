@@ -52,6 +52,9 @@ class InitializationDialog(QtWidgets.QDialog):
             choices.addWidget(option)
             self.modes[mode] = option
             option.setChecked(mode == initial)
+        self.moving_boot = QtWidgets.QPushButton("开机时笔尖会自行移动…")
+        self.moving_boot.clicked.connect(panel.select_moving_boot)
+        form.addWidget(self.moving_boot)
         form.addWidget(self.choice)
         self.position = label("")
         right.addWidget(self.position)
@@ -307,6 +310,8 @@ class InitializationDialog(QtWidgets.QDialog):
             self.show_error(str(error))
 
     def selected_mode(self):
+        if self.panel.moving_boot_session:
+            return "moving"
         return next((mode for mode, button in self.modes.items() if button.isChecked()), "")
 
     def show_error(self, text):
@@ -322,7 +327,8 @@ class InitializationDialog(QtWidgets.QDialog):
             self.refresh()
         elif self.read_after_connect and self.isVisible():
             self.read_after_connect = False
-            self.read_position()
+            if not self.panel.moving_boot_session:
+                self.read_position()
 
     def trial_finished(self, kind, status):
         if kind == self.pending:
@@ -343,6 +349,9 @@ class InitializationDialog(QtWidgets.QDialog):
     def next_step(self):
         panel = self.panel
         self.fault = ""
+        if panel.startup_pending:
+            panel.submit("startup-rest")
+            return
         if self.stage == "directions" and panel.device:
             if not self.observed:
                 return
@@ -390,6 +399,13 @@ class InitializationDialog(QtWidgets.QDialog):
             callback = self.finish_initialization
         else:
             def callback(status):
+                if self.section == "detect" and self.selected_mode() == "moving" and panel.profile.datum:
+                    point = panel._require_datum_reading(status)
+                    datum = replace(panel.profile.datum, boot_mode="moving", restart_positions=())
+                    panel._persist_profile(replace(panel.profile, datum=datum))
+                    panel._set_frame(point)
+                    self.accept()
+                    return
                 if trial:
                     panel.record_restart(status)
                 else:
@@ -487,10 +503,12 @@ class InitializationDialog(QtWidgets.QDialog):
         self.height_box.setEnabled(idle and connected)
         if connected and not self.value_z.hasFocus() and not self.numeric.isChecked():
             self.value_z.setText(f"{panel.device.position[2]:.3f}")
-        self.choice.setVisible(dock and not trial and not probing)
+        self.moving_boot.setVisible(not panel.moving_boot_session and not calibrating and self.section in (None, "detect"))
+        self.moving_boot.setEnabled(idle)
+        self.choice.setVisible(dock and not panel.moving_boot_session and not trial and not probing)
         self.calibration.setVisible(dock and calibrating)
         self.calibration.setEnabled(readable)
-        available = connected and idle and not rebooting
+        available = connected and idle and not rebooting and not panel.startup_pending
         xy_feed = (60 if probing else 300) if guiding or heights else panel.control_profile.feed
         self.nudge.show_motion_settings(xy_feed, can_move=available, can_edit=available and dock)
         self.nudge.step.setEnabled(available and dock)
@@ -550,6 +568,18 @@ class InitializationDialog(QtWidgets.QDialog):
             self.heading.setText(("4 / 4   " if calibrating else "3 / 4   ") + title)
             if rebooting and connected and not panel.pen_raised:
                 self.instructions.setText("重启后读到的 Z 与已记抬笔位置不同。请取消并重新核对笔高。")
+        if dock and panel.moving_boot_session and not calibrating and not probing and connected:
+            self.instructions.setText(self.fault or ("抬笔点动至原物理停靠点，停稳后确认。" if self.section == "detect"
+                                                    else "抬笔点动至方便取纸的位置，停稳后确认。无需重启设备。"))
+            if self.section == "detect":
+                self.advance.setText("确认原物理停靠点")
+        if panel.startup_pending:
+            self.heading.setText("等待开机动作结束")
+            self.instructions.setText(self.fault or "等待笔尖完成自检和移动。亲眼确认设备停稳后继续。")
+            self.advance.setText("开机自检和移动已结束")
+            self.advance.setEnabled(connected and idle)
+            for box in (self.direction_box, self.height_box, self.calibration):
+                box.setEnabled(False)
         self.cancel.setEnabled(idle)
         self.stop.setEnabled(panel.is_moving and panel.stop_button.isEnabled())
         self.back.setEnabled(bool(available and not guiding and not self.direct_height
