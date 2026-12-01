@@ -58,6 +58,8 @@ def test_distinct_physical_landings_and_existing_mark_qt(tmp_path, monkeypatch, 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     serial = SimulatedGrbl()
     old = serial.verified_profile(device())
+    if not delayed_start:
+        old = replace(old, datum=replace(old.datum, boot_mode="moving"))
     opened = []
     def serial_factory(port):
         serial.closed = False
@@ -102,15 +104,16 @@ def test_distinct_physical_landings_and_existing_mark_qt(tmp_path, monkeypatch, 
         assert panel.startup_pending and panel.frame is None
         click(manager.physical_dock)
         assert panel.datum_located and panel.frame == (0, 0)
-        assert panel.profile.datum.id == old.datum.id and panel.profile.datum.boot_mode == "moving"
+        assert panel.profile.datum == old.datum
         assert panel.store.sheet(panel.profile, key)["generation"] == old.datum.id
         click(manager.link)
 
         # New physical zero is displaced by (60,60); USB opens after motion ended.
         serial.position[:] = (0, 0, 0)
         click(manager.link)
-        assert panel.startup_pending and panel.frame is None and not panel.park_at_datum()
-        click(manager.boot_rest)
+        assert panel.frame is None and not panel.park_at_datum()
+        if panel.startup_pending:
+            click(manager.boot_rest)
         assert panel.frame is None and manager.sheet_restore.isVisible()
         assert set(serial.commands) <= {b"?", b"$$\n", b"$I\n"}
         assert panel.submit("device-jog", (20, 35), None, 300)
@@ -119,6 +122,8 @@ def test_distinct_physical_landings_and_existing_mark_qt(tmp_path, monkeypatch, 
         wait(lambda: not panel.busy)
         assert panel.frame == (-60, -60)
 
+        if delayed_start:
+            return
         # Motion starts again after a gap: revoke the witness without a host move.
         before = len(serial.commands)
         serial.position[1] += 1

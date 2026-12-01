@@ -1,6 +1,6 @@
 """Evidence used to bind a physical docking point to a controller session."""
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from math import dist
 
 from ..document.schema import digest
@@ -21,29 +21,9 @@ def at_zero(point):
 
 @dataclass
 class DockTrial:
-    device_id: str
-    initial: tuple
     connection: str
-    readings: list = field(default_factory=list)
-    mode: str = ""
-    origin: tuple | None = None
+    origin: tuple
     trial_axes: object = None
-
-    def record_restart(self, connection, status, up=PEN_UP):
-        if self.mode or not connection or connection == self.connection:
-            raise ValueError("请保持笔尖不动，重启设备并手动重连。")
-        point = idle_xy(status, up)
-        self.connection = connection
-        self.readings.append(point)
-        if len(self.readings) == 3:
-            if all(at_zero(p) for p in self.readings):
-                self.mode = "zero"
-            elif not at_zero(self.initial) and all(not at_zero(p) and dist(p, self.initial) <= STATIONARY_TOLERANCE_MM
-                                                   for p in self.readings):
-                self.mode = "retained"
-            else:
-                raise ValueError("三轮重启读数不一致。请重启软件，重新初始化；若仍失败，请联系交流群 1035966437。")
-            self.origin = point
 
 
 def reconnect_key(profile):

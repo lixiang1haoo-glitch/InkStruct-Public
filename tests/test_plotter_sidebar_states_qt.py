@@ -48,6 +48,10 @@ def test_small_sidebar_keyboard_and_job_states(tmp_path, monkeypatch):
                                                  for i in range(12))),), (), "r", "t")
         panel.set_document(snap, 0, True)
         panel.link_button.click()
+        wait(lambda: panel.device and panel.busy is None)
+        assert "开机期间请勿触碰笔架" in panel.connection_hint.text()
+        assert not panel.datum_located
+        panel.confirm_physical_dock()
         wait(lambda: panel.datum_located and panel.busy is None)
         blocked("纸面原点")
         assert panel.next_action.text() == panel.align_button.text() and panel.next_action.isVisible()

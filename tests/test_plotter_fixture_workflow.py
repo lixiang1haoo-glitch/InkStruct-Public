@@ -74,6 +74,8 @@ def exercise(workspace):
     try:
         p.toggle_connection()
         wait()
+        p.confirm_physical_dock()
+        wait()
         assert p.datum_located
         measure(6, (4.316, 16.524), (11.640, .910))
         p.follow_page(5)
@@ -97,6 +99,9 @@ def exercise(workspace):
         p.toggle_connection()
         wait()
         p.toggle_connection()
+        wait()
+        assert not p.datum_located
+        assert p.capture_position(lambda st: p.restore_from_sheet(key, mark, st), datum=True)
         wait()
         assert p.datum_located and p.job.registration.origin == (12.5, 1.5)
         # Moving a printed frame invalidates this geometry, but renaming does not.

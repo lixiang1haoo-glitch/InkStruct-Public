@@ -111,7 +111,7 @@ class AddDeviceDialog(QtWidgets.QDialog):
 class DeviceDialog(QtWidgets.QDialog):
     def __init__(self, panel, parent=None):
         super().__init__(parent or panel)
-        from .machine_panel import field, pair_widget
+        from .machine_panel import PLOTTER_MOVEMENT_HINT, field, pair_widget
 
         self.panel = panel
         self.range_context = None
@@ -151,13 +151,14 @@ class DeviceDialog(QtWidgets.QDialog):
         locate.addWidget(self.datum_status)
         self.position = label("")
         locate.addWidget(self.position)
+        self.movement_hint = label(PLOTTER_MOVEMENT_HINT)
+        locate.addWidget(self.movement_hint)
         self.nudge = panel.motion_controls(self.move)
         locate.addWidget(self.nudge)
         self.raise_button = panel.button("抬笔", panel.raise_pen)
         locate.addWidget(self.raise_button)
         self.datum_register = panel.button("开始初始化…", lambda: panel.open_initialization(self))
-        self.redetect = panel.button("重新检测重启行为…", lambda: panel.open_initialization(self, detect=True))
-        locate.addWidget(pair_widget((self.datum_register, self.redetect)))
+        locate.addWidget(self.datum_register)
         self.check_directions = panel.button("核对设备方向…", lambda: panel.open_initialization(self, section="directions"))
         self.adjust_height = panel.button("调整抬笔和落笔…", lambda: panel.open_initialization(self, section="heights"))
         locate.addWidget(pair_widget((self.check_directions, self.adjust_height)))
@@ -286,7 +287,7 @@ class DeviceDialog(QtWidgets.QDialog):
         trial = self.panel.dock_trial
         datum = profile.datum if profile and profile.datum and profile.datum.boot_mode else None
         located = self.panel.datum_located
-        waiting = datum is not None and not located and not (trial and trial.mode)
+        waiting = datum is not None and not located and not trial
         area = self.panel.confirmed_area
         context = (self.panel.connection_id, profile.id if profile else None,
                    profile.limit_area_enabled if profile else False, datum.id if datum else None,
@@ -333,7 +334,8 @@ class DeviceDialog(QtWidgets.QDialog):
         elif connected and not self.panel.needs_control_probe:
             status_text += " · 已抬笔" if self.panel.pen_raised else " · 已落笔"
         pending = connected and self.panel.startup_pending
-        physical = bool(connected and waiting and self.panel.moving_boot_session and not pending)
+        physical = connected and waiting and not pending
+        self.movement_hint.setVisible(profile is not None)
         if pending:
             status_text = "等设备完成开机自检和所有移动，亲眼确认停稳后再继续。"
         elif physical:
@@ -348,8 +350,6 @@ class DeviceDialog(QtWidgets.QDialog):
         self.datum_status.setText(status_text)
         self.datum_register.setText("重新初始化…" if datum else "开始初始化…")
         self.datum_register.setEnabled(ready and not trial)
-        self.redetect.setVisible(datum is not None)
-        self.redetect.setEnabled(ready and not trial)
         for button in (self.check_directions, self.adjust_height):
             button.setVisible(datum is not None)
             button.setEnabled(ready and not trial and not self.panel.needs_control_probe)

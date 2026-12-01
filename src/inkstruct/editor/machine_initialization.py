@@ -12,11 +12,11 @@ from .machine_panel import field, pair_widget
 
 
 class InitializationDialog(QtWidgets.QDialog):
-    def __init__(self, panel, parent, *, detect=False, section=None):
+    def __init__(self, panel, parent, *, section=None):
         super().__init__(parent)
         self.panel = panel
-        self.section = "detect" if detect else section
-        self.stage = "dock" if detect and not panel.needs_control_probe else ("heights" if section == "heights" else "directions")
+        self.section = section
+        self.stage = "heights" if section == "heights" else "directions"
         self.axis = 0
         self.observed = False
         self.pending = None
@@ -27,8 +27,6 @@ class InitializationDialog(QtWidgets.QDialog):
         self.down = self.up = None
         self.direct_height = section == "heights"
         self.finished.connect(self.release_draft)
-        self.read_after_connect = False
-        self.disconnect_pending = False
         self.fault = ""
         self.setWindowTitle(f"初始化写字机 · {panel.profile.name}")
         self.resize(880, 580)
@@ -43,19 +41,6 @@ class InitializationDialog(QtWidgets.QDialog):
         controls = QtWidgets.QGroupBox("设备控制")
         right = QtWidgets.QVBoxLayout(controls)
         columns.addWidget(scroll_page(controls), 5)
-        self.choice = QtWidgets.QGroupBox("写字机重启后的坐标")
-        choices = QtWidgets.QVBoxLayout(self.choice)
-        self.modes = {}
-        initial = "" if detect or not panel.profile.datum else panel.profile.datum.boot_mode
-        for mode, title in (("zero", "重启后坐标归零"), ("retained", "重启后保留坐标"), ("", "不确定，帮我检测")):
-            option = QtWidgets.QRadioButton(title)
-            choices.addWidget(option)
-            self.modes[mode] = option
-            option.setChecked(mode == initial)
-        self.moving_boot = QtWidgets.QPushButton("开机时笔尖会自行移动…")
-        self.moving_boot.clicked.connect(panel.select_moving_boot)
-        form.addWidget(self.moving_boot)
-        form.addWidget(self.choice)
         self.position = label("")
         right.addWidget(self.position)
         self.nudge = PositionNudge("纸面方向", unit="mm", minimum=.1, maximum=100, plotter=True)
@@ -159,10 +144,7 @@ class InitializationDialog(QtWidgets.QDialog):
         layout.addWidget(pair_widget((self.stop, self.back, self.cancel, self.advance)))
         panel.worker.succeeded.connect(self.trial_finished)
         panel.machine_state.connect(self.refresh)
-        panel.connection_changed.connect(self.connection_changed)
         panel.machine_error.connect(self.show_error)
-        for option in self.modes.values():
-            option.toggled.connect(self.refresh)
         for button in self.findChildren(QtWidgets.QPushButton):
             button.setAutoDefault(False)
         self.refresh()
@@ -181,7 +163,6 @@ class InitializationDialog(QtWidgets.QDialog):
             return
         panel.worker.succeeded.disconnect(self.trial_finished)
         panel.machine_state.disconnect(self.refresh)
-        panel.connection_changed.disconnect(self.connection_changed)
         panel.machine_error.disconnect(self.show_error)
         panel.setup_profile = None
         panel.worker.requests.put(("setup-drive", (panel.profile.pen_drive,), None))
@@ -309,26 +290,11 @@ class InitializationDialog(QtWidgets.QDialog):
         except ValueError as error:
             self.show_error(str(error))
 
-    def selected_mode(self):
-        if self.panel.moving_boot_session:
-            return "moving"
-        return next((mode for mode, button in self.modes.items() if button.isChecked()), "")
-
     def show_error(self, text):
-        self.read_after_connect = False
         self.pending = None
         self.fault = text
         self.observed = False
         self.refresh()
-
-    def connection_changed(self, connected):
-        if not connected:
-            self.disconnect_pending = False
-            self.refresh()
-        elif self.read_after_connect and self.isVisible():
-            self.read_after_connect = False
-            if not self.panel.moving_boot_session:
-                self.read_position()
 
     def trial_finished(self, kind, status):
         if kind == self.pending:
@@ -380,13 +346,9 @@ class InitializationDialog(QtWidgets.QDialog):
                 self.show_error(str(error))
             self.refresh()
             return
-        trial = panel.dock_trial
         if panel.needs_control_probe:
             panel.submit("probe-units", panel.confirmed_area)
-        elif self.disconnect_pending:
-            panel.submit("disconnect")
         elif panel.device is None:
-            self.read_after_connect = bool(trial and not trial.mode)
             panel.toggle_connection(confirmed_profile=panel.profile.id)
         else:
             self.read_position()
@@ -394,25 +356,7 @@ class InitializationDialog(QtWidgets.QDialog):
 
     def read_position(self):
         panel = self.panel
-        trial = panel.dock_trial
-        if trial and trial.mode:
-            callback = self.finish_initialization
-        else:
-            def callback(status):
-                if self.section == "detect" and self.selected_mode() == "moving" and panel.profile.datum:
-                    point = panel._require_datum_reading(status)
-                    datum = replace(panel.profile.datum, boot_mode="moving", restart_positions=())
-                    panel._persist_profile(replace(panel.profile, datum=datum))
-                    panel._set_frame(point)
-                    self.accept()
-                    return
-                if trial:
-                    panel.record_restart(status)
-                else:
-                    panel.begin_dock_trial(status, self.selected_mode())
-                if not panel.dock_trial.mode:
-                    self.disconnect_pending = True
-                    panel.submit("disconnect")
+        callback = self.finish_initialization if panel.dock_trial else panel.begin_dock_trial
         if not panel.capture_position(callback, datum=True, commissioning=True):
             self.show_error("未能开始读取，请检查连接后重试。")
 
@@ -424,14 +368,11 @@ class InitializationDialog(QtWidgets.QDialog):
     def refresh(self):
         panel = self.panel
         trial = panel.dock_trial
-        rebooting = trial is not None and not trial.mode
-        calibrating = bool(trial and trial.mode)
+        calibrating = trial is not None
         connected = panel.device is not None
         idle = panel.busy is None
         readable = connected and idle and panel.pen_raised
         probing = panel.needs_control_probe
-        self.choice.setEnabled(idle)
-        n = len(trial.readings) + 1 if rebooting else 0
         enabled = readable
         if probing:
             title = "识别坐标单位"
@@ -441,28 +382,15 @@ class InitializationDialog(QtWidgets.QDialog):
             if not idle:
                 instructions = "正在读取试动前后的坐标。"
         elif calibrating:
-            title = "检测完成 · 校准 X/Y" if trial.readings else "停靠点已确认 · 校准 X/Y"
+            title = "停靠点已确认 · 校准 X/Y"
             instructions = ("固定测试纸，点动至笔尖四周 100 mm 内均可绘制的位置。试画的两轴各长 50 mm，"
                             "量出两条线的实际长度并填入下方，再保存。")
             action = "保存并完成"
             enabled = readable and trial.trial_axes is not None
-        elif rebooting:
-            title = f"重启检测 · 第 {n} / 3 轮"
-            if self.disconnect_pending:
-                instructions = "停靠点读数已记录。请先断开连接，再按提示重启设备。"
-                action = "断开连接"
-                enabled = idle
-            elif connected:
-                instructions = "保持笔尖不动，重新读取本轮坐标。"
-                action = "重新读取并继续校准" if n == 3 else "重新读取并断开"
-            else:
-                instructions = "保持笔尖不动。请关闭写字机电源，再重新通电。\n通电后点击下方连接按钮。"
-                action = "连接、读取并继续校准" if n == 3 else "连接、读取并断开"
-                enabled = idle
         else:
             title = "选择物理停靠点"
-            instructions = "抬笔点动到方便取纸的位置，建议选机器左上方并留出限位余量。停稳后选择重启行为。"
-            action = "确认停靠点，继续校准" if self.selected_mode() else "记录停靠点并断开连接"
+            instructions = "抬笔点动到方便取纸的位置，建议选机器左上方并留出限位余量。停稳后确认。"
+            action = "确认停靠点，继续校准"
             if not connected:
                 instructions = "请重新连接设备，核对笔尖是否仍在停靠点。"
                 action = "连接设备"
@@ -472,19 +400,11 @@ class InitializationDialog(QtWidgets.QDialog):
         if panel.busy in ("connect", "disconnect", "position-datum"):
             title = {"connect": "正在连接设备", "disconnect": "正在断开连接",
                      "position-datum": "正在读取稳定坐标"}[panel.busy]
-            if rebooting and panel.busy == "disconnect":
-                title += f" · 已记录 {len(trial.readings)} / 3 轮"
-            elif rebooting:
-                title += f" · 第 {n} / 3 轮"
             instructions = "请保持笔尖不动，等待读取结束。" if panel.busy != "disconnect" else "请等断开完成后再关闭电源。"
             action = title
         elif self.fault:
-            title = "设备识别未完成" if probing else ("读取失败 · " if rebooting or trial is None else "校准未完成 · ") + title
+            title = "设备识别未完成" if probing else ("校准未完成 · " if calibrating else "读取失败 · ") + title
             instructions = self.fault
-            if not connected and rebooting and not self.disconnect_pending:
-                instructions += " 确认设备已通电，再重试本轮。"
-                if not panel.profile.serial:
-                    instructions += f" 请核对串口仍连接「{panel.profile.name}」。"
         self.heading.setText(title)
         self.instructions.setText(instructions)
         self.advance.setText(action)
@@ -495,7 +415,6 @@ class InitializationDialog(QtWidgets.QDialog):
         if self.up is None and self.direct_height:
             self.up, self.down = self.original.pen_drive.up, self.original.writing_height
         if dock and self.up is None:
-            # Direct restart detection uses the device's existing heights.
             self.up, self.down = panel.control_profile.pen_drive.up, panel.control_profile.writing_height
         self.direction_box.setVisible(guiding)
         self.height_box.setVisible(heights)
@@ -503,12 +422,9 @@ class InitializationDialog(QtWidgets.QDialog):
         self.height_box.setEnabled(idle and connected)
         if connected and not self.value_z.hasFocus() and not self.numeric.isChecked():
             self.value_z.setText(f"{panel.device.position[2]:.3f}")
-        self.moving_boot.setVisible(not panel.moving_boot_session and not calibrating and self.section in (None, "detect"))
-        self.moving_boot.setEnabled(idle)
-        self.choice.setVisible(dock and not panel.moving_boot_session and not trial and not probing)
         self.calibration.setVisible(dock and calibrating)
         self.calibration.setEnabled(readable)
-        available = connected and idle and not rebooting and not panel.startup_pending
+        available = connected and idle and not panel.startup_pending
         xy_feed = (60 if probing else 300) if guiding or heights else panel.control_profile.feed
         self.nudge.show_motion_settings(xy_feed, can_move=available, can_edit=available and dock)
         self.nudge.step.setEnabled(available and dock)
@@ -566,13 +482,6 @@ class InitializationDialog(QtWidgets.QDialog):
                     self.advance.setText("确认笔高，选择停靠点")
         elif dock and not panel.busy and not self.fault:
             self.heading.setText(("4 / 4   " if calibrating else "3 / 4   ") + title)
-            if rebooting and connected and not panel.pen_raised:
-                self.instructions.setText("重启后读到的 Z 与已记抬笔位置不同。请取消并重新核对笔高。")
-        if dock and panel.moving_boot_session and not calibrating and not probing and connected:
-            self.instructions.setText(self.fault or ("抬笔点动至原物理停靠点，停稳后确认。" if self.section == "detect"
-                                                    else "抬笔点动至方便取纸的位置，停稳后确认。无需重启设备。"))
-            if self.section == "detect":
-                self.advance.setText("确认原物理停靠点")
         if panel.startup_pending:
             self.heading.setText("等待开机动作结束")
             self.instructions.setText(self.fault or "等待笔尖完成自检和移动。亲眼确认设备停稳后继续。")
@@ -582,8 +491,7 @@ class InitializationDialog(QtWidgets.QDialog):
                 box.setEnabled(False)
         self.cancel.setEnabled(idle)
         self.stop.setEnabled(panel.is_moving and panel.stop_button.isEnabled())
-        self.back.setEnabled(bool(available and not guiding and not self.direct_height
-                                  and self.section != "detect"))
+        self.back.setEnabled(available and not guiding and not self.direct_height)
 
     def reject(self):
         if self.panel.busy is not None:

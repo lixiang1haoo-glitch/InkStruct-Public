@@ -43,6 +43,7 @@ def exercise(folder):
         p.refresh_ports()
         p.link_button.click()
         wait(p)
+        p.confirm_physical_dock()
         wait(p)
         return p
     def wait(p):
