@@ -96,8 +96,22 @@ class ProgressFile:
             raise ValueError("本页续写记录无效，请核对纸面。")
         return done, pending
 
+    def review_through(self):
+        if not self.path.exists():
+            return 0
+        data = json.loads(self.path.read_bytes())
+        completed = data["completed"]
+        end = data.get("review_through", completed + int(data["check_stroke"]))
+        if type(end) is not int or not completed <= end <= self.total:
+            raise ValueError("续写笔序范围无效。")
+        return end
+
     def save(self, done, pending):
-        atomic_json(self.path, {"total": self.total, "completed": done, "check_stroke": pending,
+        self.save_range(done, done + int(pending))
+
+    def save_range(self, done, possible):
+        atomic_json(self.path, {"total": self.total, "completed": done, "check_stroke": possible > done,
+                                "review_through": possible,
                                 "optimized": self.optimized, "route_version": self.route_version, "placement": self.placement})
 
 

@@ -65,9 +65,12 @@ class SimulatedGrbl:
             self.held = False
             self.run_reports = 0
             self.responses.clear()
+            self.responses.append("Grbl 1.1f")
         else:
             if data == b"$$\n":
                 self.responses.extend((self.unit_setting, "$20=0", self.hard_limits))
+            elif data == b"$G\n":
+                self.responses.append("[GC:G0 G54 G17 G21 G90 G94]")
             elif data == b"$I\n":
                 self.responses.extend((self.firmware, "[OPT:VMPHL,15,1023]"))
             elif data == b"$J=G91 G21 X1 F60\n":
@@ -817,7 +820,7 @@ try:
     dialog.confirm = lambda *_: True
     dialog.write_button.click()
     wait_for(lambda: "可以取纸" in dialog.report.text() and dialog.busy is None)
-    assert b"G1 Z-1.6 F5000\n" in transport.commands
+    assert b"G1 G90 Z-1.600 F5000\n" in transport.commands
     assert dialog.write_button.isEnabled()
 
     dialog.return_button.click()

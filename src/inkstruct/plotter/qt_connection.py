@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from math import dist
 from queue import Queue
+import sys
 from time import monotonic
 
 from PySide6 import QtCore, QtSerialPort
@@ -115,6 +116,7 @@ class N1Worker(QtCore.QThread):
         self.control = None
         self.closing = False
         self.retained_port = None
+        self.queue_needs_clear = False
 
     def submit(self, kind, *arguments):
         if self.closing:
@@ -194,6 +196,10 @@ class N1Worker(QtCore.QThread):
                             raise ValueError("请先断开当前串口。")
                         recovering = link is not None
                         port_name = args[0]
+                        if recovering and self.queue_needs_clear and getattr(link, "openink_queue_unresolved", False):
+                            from .openink import clear_retained_queue
+                            clear_retained_queue(link, control)
+                            self.queue_needs_clear = False
                         serial = link.serial if recovering else self.serial_factory(port_name)
                         if isinstance(serial, N1Serial):
                             serial.trace = self.trace
@@ -288,8 +294,13 @@ class N1Worker(QtCore.QThread):
                         result = link.run_page(page, area, control, feed=feed, height=height)
                     elif kind == "pen":
                         down, area = args[:2]
-                        height = args[2] if len(args) == 3 else self.drive.default
-                        result = link.set_pen(down, area, control, height=height)
+                        height = args[2] if len(args) >= 3 else self.drive.default
+                        if sys.platform == "win32":
+                            from .openink import manual_pen
+                            speed = args[3] if len(args) > 3 else self.drive.writing_z_feed
+                            result = manual_pen(link, control, height if down else self.drive.up, speed)
+                        else:
+                            result = link.set_pen(down, area, control, height=height)
                     elif kind == "touch":
                         result = link.touch(*args, control)
                     elif kind == "axis-trial":
@@ -302,7 +313,11 @@ class N1Worker(QtCore.QThread):
                         self.trace.record("作业", f"页={page.index + 1} · 笔数={len(page.strokes)} · 速度={feed} · "
                                           f"书写Z速度={options.get('z_feed', link.drive.writing_z_feed)} · 工作范围={area} · 从已完成 {options.get('start', 0)} 笔开始")
                         try:
-                            result = link.run_page(page, area, control, dry_run=kind == "dry", feed=feed, **options)
+                            if sys.platform == "win32":
+                                from .openink import write_page
+                                result = write_page(link, page, area, control, dry_run=kind == "dry", feed=feed, **options)
+                            else:
+                                result = link.run_page(page, area, control, dry_run=kind == "dry", feed=feed, **options)
                         except PageInterrupted as error:
                             self.page_failure = str(error)
                             result, parked = link.park_interrupted_page(error.anchor, control, area, dock, feed)
@@ -349,6 +364,7 @@ class N1Worker(QtCore.QThread):
                                 if fault is not None:
                                     fault["stop_error"] = str(stop_error)
                         self.retained_port = port_name
+                        self.queue_needs_clear = bool(getattr(link, "openink_queue_unresolved", False))
                     detail = (self.page_failure + " " if self.page_failure else "") + str(error)
                     if self.retained_port and getattr(link.serial, "unavailable", False):
                         detail += " 当前串口不可用，请检查 USB，手动断开串口后重新连接。"

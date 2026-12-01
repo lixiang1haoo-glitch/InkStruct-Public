@@ -70,6 +70,8 @@ for package in ('numpy','Pillow','markdown-it-py','PySide6','matplotlib'):
     data += copy_metadata(package, recursive=True)
 if sys.platform == 'win32':
     data += copy_metadata('winrt-Windows.Data.Pdf', recursive=True)
+    data += [(str(root / "native/openink-control/LICENSE"), "licenses/openink"),
+             (str(root / "native/openink-control/target/release/inkstruct_openink.dll"), "inkstruct/plotter")]
     data += [(str(root / 'packaging' / name), 'licenses')
              for name in ('QT_SOURCES.md', 'qt-windows-sources.json')]
 entry = root/'packaging'/('inkstruct_layout_launcher.py' if layout_preview else 'inkstruct_launcher.py')

@@ -1095,7 +1095,7 @@ class MachinePanel(QtWidgets.QWidget):
         if not text and (self.done or self.uncertain):
             text = f"已确认完成 {self.done} 笔。"
             if self.uncertain:
-                text += f"请在原稿上核对第 {self.done + 1} 笔，可点「预览落笔区域」查看位置。"
+                text += f"请从第 {self.done + 1} 笔起核对纸面，可点「预览落笔区域」查看位置。"
             text += "续写前请确认本页对位。"
         self.resume_hint.setText(text)
         self.resume_hint.setVisible(bool(text))
@@ -1254,7 +1254,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.manage_devices.setEnabled(not self.closing)
         self.release_port_button.setVisible(retained)
         self.release_port_button.setEnabled(not busy)
-        self.link_button.setText("重新读取状态" if retained else "断开" if connected else "连接")
+        self.link_button.setText("清除旧队列并读取状态" if retained and getattr(self.worker, "queue_needs_clear", False) else "重新读取状态" if retained else "断开" if connected else "连接")
         self.link_button.setEnabled(not busy and
                                     (retained or (self.pen_raised if connected else self.available_port() is not None)))
         needs_datum = connected and not self.datum_located
@@ -1307,7 +1307,7 @@ class MachinePanel(QtWidgets.QWidget):
             elif self.done and self.done == len(self.raw_page.strokes):
                 hint = "本页已写完，请换纸后再开始。"
             elif self.uncertain:
-                hint = f"请核对纸面上的第 {self.done + 1} 笔。"
+                hint = f"请从第 {self.done + 1} 笔起核对纸面。"
             elif self.done:
                 hint = f"已确认完成 {self.done} 笔，请核对纸面后续写。"
             else:
@@ -1573,13 +1573,13 @@ class MachinePanel(QtWidgets.QWidget):
         if self.can_pause_for_pen:
             self.request_moving_pen(False)
         elif self.device and not self.busy and not self.closing and self.device.state == "Idle":
-            self.submit("pen", self.pen_raised, self.confirmed_area, self.profile.writing_height)
+            self.submit("pen", self.pen_raised, self.confirmed_area, self.profile.writing_height, self.profile.job_z_feed)
 
     def raise_pen(self):
         if self.can_pause_for_pen:
             self.request_moving_pen(False)
         elif self.device is not None and not self.pen_raised:
-            self.submit("pen", False, self.confirmed_area)
+            self.submit("pen", False, self.confirmed_area, self.profile.writing_height, self.profile.job_z_feed)
 
     def handle_primary(self):
         if self.is_moving:
@@ -1601,17 +1601,30 @@ class MachinePanel(QtWidgets.QWidget):
         job, connection = self.job, self.connection_id
         start = self.done
         if self.uncertain:
-            box = QtWidgets.QMessageBox(self)
-            box.setWindowTitle("核对中断笔")
-            box.setText(f"请在原稿上核对第 {start + 1} 笔。未写完整可重写，已完整可从下一笔继续。")
-            rewrite = box.addButton("重写这一笔", QtWidgets.QMessageBox.ButtonRole.ActionRole)
-            skip = box.addButton("从下一笔继续", QtWidgets.QMessageBox.ButtonRole.ActionRole)
-            box.setDefaultButton(box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel))
-            box.exec()
-            if box.clickedButton() == skip:
-                start += 1
-            elif box.clickedButton() != rewrite:
+            try:
+                end = self.journal.review_through() if self.journal else start + 1
+            except (ValueError, OSError) as error:
+                self.message(str(error), error=True)
                 return
+            if end > start + 1:
+                count, accepted = QtWidgets.QInputDialog.getInt(
+                    self, "核对纸面", f"请核对第 {start+1} 至 {end} 笔。纸面上最后完整写到第几笔？",
+                    start, start, end)
+                if not accepted:
+                    return
+                start = count
+            else:
+                box = QtWidgets.QMessageBox(self)
+                box.setWindowTitle("核对中断笔")
+                box.setText(f"请在原稿上核对第 {start + 1} 笔。未写完整可重写，已完整可从下一笔继续。")
+                rewrite = box.addButton("重写这一笔", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+                skip = box.addButton("从下一笔继续", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+                box.setDefaultButton(box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel))
+                box.exec()
+                if box.clickedButton() == skip:
+                    start += 1
+                elif box.clickedButton() != rewrite:
+                    return
         placement_note = ""
         if (self.done or self.uncertain) and self.saved_placement:
             old = self.saved_placement
@@ -1666,7 +1679,7 @@ class MachinePanel(QtWidgets.QWidget):
             except ValueError as error:
                 self.message(str(error), error=True)
                 return False
-        options = dict(failure_dock=self.frame)
+        options = dict(failure_dock=self.frame, z_feed=self.profile.job_z_feed)
         if kind == "write":
             if self.progress_error:
                 return False
@@ -1914,7 +1927,7 @@ class MachinePanel(QtWidgets.QWidget):
             done = self.done
             detail += f" 第 {self.job.index + 1} 页已确认完成 {done}/{len(self.job.strokes)} 笔。"
             if self.uncertain and done < len(self.job.strokes):
-                detail += f"请检查第 {done + 1} 笔的纸面笔迹。"
+                detail += f"请从第 {done + 1} 笔起核对纸面笔迹。"
         if kind == "pen" and not disconnected:
             observed = getattr(self.worker, "pen_observed", None)
             if observed is not None:

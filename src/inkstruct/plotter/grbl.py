@@ -48,12 +48,16 @@ class PageInterrupted(MachineError):
 
 
 def save_stroke_progress(journal, number, before_pen, state, control):
+    retry_progress(lambda: journal.save(number - int(before_pen), before_pen), number, state, control)
+
+
+def retry_progress(save, number, state, control):
     backoff = (0, .04, .10, .20)
     for attempt, delay in enumerate(backoff, start=1):
         if control.stop_requested.wait(delay):
             raise Stopped("已停止作业。")
         try:
-            journal.save(number - int(before_pen), before_pen)
+            save()
             return
         except OSError as error:
             code = getattr(error, "winerror", None)

@@ -113,10 +113,16 @@ def exercise(folder):
         p.worker.submit = capture_area
         del p.confirm
         QtCore.QTimer.singleShot(0, accept_checked_region)
-        def stop_mid(done,total):
-            if done == total//2 - 1:
-                p.finish_stroke.click()
-        p.worker.progress.connect(stop_mid)
+        # A controller can buffer this entire tiny page before its first status poll.
+        # Click while stroke three is being submitted, independently of confirmed progress.
+        lowerings = []
+        def stop_mid(command):
+            if command.startswith(b"G1 G90 Z-"):
+                lowerings.append(command)
+                if len(lowerings) == 3:
+                    QtCore.QMetaObject.invokeMethod(p.finish_stroke, "click", QtCore.Qt.ConnectionType.QueuedConnection)
+                    sleep(.02)
+        mock.on_write = stop_mid
         p.preview_button.click()
         assert p.preview_enabled
         p.write_button.click()
@@ -155,7 +161,7 @@ def exercise(folder):
         values = [seconds for _, seconds in seen]
         assert all(a > b for a,b in zip(values, values[1:])) and values[-1] == 0
         assert p.estimate_label.text() == "本页预计剩余 0 分 0 秒"
-        assert mock.commands.count(b"G1 Z-0.8 F5000\n") == 8-done
+        assert mock.commands.count(b"G1 G90 Z-0.800 F5000\n") == 8-done
         assert p.journal.read() == (8, False) and p.timing_path.exists()
         assert mock.position == [0., 0., 0.] and "可以取纸" in p.report.text()
 

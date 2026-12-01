@@ -70,14 +70,14 @@ def test_small_sidebar_keyboard_and_job_states(tmp_path, monkeypatch):
         panel.next_action.click()
         wait(lambda: panel.busy is None and panel.write_button.isEnabled())
 
-        transport.on_write = lambda data: sleep(.008) if data.startswith(b"G1") else None
+        transport.on_write = lambda data: sleep(.03) if data.startswith(b"G1") else None
         panel.write_button.click()
         assert panel.busy == "write", (panel.report.text(), panel.primary_hint.text(), panel.write_button.isEnabled())
         assert panel.align_toggle.isVisible() and not panel.align_toggle.isChecked()
         assert panel.page_list.isEnabled() is False and panel.pen_button.isVisible() and panel.moving_down.isVisible()
         assert panel.stop_button.isVisible() and panel.finish_stroke.isVisible()
         assert not panel.original_order.isEnabled()
-        wait(lambda: panel.done >= 1)
+        wait(lambda: any(c.startswith(b"G1 G90 Z-") for c in transport.commands))
         panel.write_button.click()
         wait(lambda: panel.motion_phase == "paused")
         assert "已暂停" in panel.primary_hint.text() and panel.write_button.text() == "继续"

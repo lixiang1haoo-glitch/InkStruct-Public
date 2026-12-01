@@ -93,7 +93,7 @@ def test_worker_export_identifies_stage_and_actual_outcome(mode):
     if mode == "unplug":
         serial.fail_next_motion = True
     def simulate(command):
-        if command.startswith(b"G1 Z"):
+        if command.startswith(b"G1 G90 Z"):
             if mode in {"stuck", "delayed-z"}:
                 previous = serial.position[2]
                 ticks = iter((0, 0, 0, 0))
@@ -125,7 +125,7 @@ def test_worker_export_identifies_stage_and_actual_outcome(mode):
         success, result = results.get(timeout=8)
         assert success == (mode == "delayed-z")
         log = worker.trace.render()
-        for term in ("115200", serial.firmware, "落笔", "G1 Z-1.6 F5000", "TX完成", "RX"):
+        for term in ("115200", serial.firmware, "落笔", "G1 G90 Z-1.6 F5000", "TX完成", "RX"):
             assert term in log
         if mode == "stuck":
             assert "上报 Z=0" in log and "目标为 -1.6" in log and "ok" in log
@@ -192,7 +192,7 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
             panel.pen_button.click()
             wait(lambda: panel.busy is None)
             assert panel.device.position == (0, 0, height)
-        assert [c for c in serial.commands if c.startswith(b"G1 ")] == [b"G1 Z4 F300\n", b"G1 Z0 F300\n"]
+        assert [c for c in serial.commands if c.startswith(b"G1 ")] == [b"G1 G90 Z4 F2340\n", b"G1 G90 Z0 F2340\n"]
         normal_report = serial.report
         serial.report = lambda state, _: f"<{state}|WPos:0,0,30,0|WCO:0,0,0,0>"
         panel.pen_button.click()
@@ -217,7 +217,7 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
         chooser.accept()
         wait(lambda: path.is_file() and "已保存到" in dialog.error.text())
         log = path.read_text(encoding="utf-8-sig")
-        for term in ("0.1.", "G1 Z4 F300", "G1 Z0 F300", "正向", "点击被拦截", "请先连接", "已断开"):
+        for term in ("0.1.", "G1 G90 Z4 F2340", "G1 G90 Z0 F2340", "正向", "点击被拦截", "请先连接", "已断开"):
             assert term in log
         assert serial.commands == before
         dialog.save_log(str(tmp_path / "absent" / "failed.txt"))

@@ -1242,6 +1242,9 @@ def verify_capture_input(window, app):
 
 
 def verify_plotter_controls(panel, out):
+    if sys.platform == "win32":
+        from inkstruct.plotter.openink import _worker
+        _worker()
     from dataclasses import replace
     from tempfile import TemporaryDirectory
 

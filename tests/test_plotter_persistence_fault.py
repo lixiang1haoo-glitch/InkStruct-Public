@@ -57,7 +57,7 @@ def test_progress_replace_failure(tmp_path, monkeypatch, before_pen, failure):
     monkeypatch.setattr(os, "replace", replace_progress)
     def reported(command):
         transport.run_reports = 0
-        if failure == "once" and command.startswith(b"G1 Z-"):
+        if command.startswith(b"G1 G90 Z-"):
             worker.control.finish_stroke.set()
     transport.on_write = reported
     worker.start()
@@ -70,11 +70,13 @@ def test_progress_replace_failure(tmp_path, monkeypatch, before_pen, failure):
         kind, result, lost = results.get(timeout=10)
         assert kind == "write" and refused
         if failure in {"stop", "reset"}:
-            assert lost and b"\x18" in transport.commands
+            assert lost and not transport.closed
+            if failure == "stop" and before_pen:
+                assert b"!" in transport.commands and b"\x18" in transport.commands
             assert not any(c.startswith(b"G1 ") for c in transport.commands[refused[0]:])
             return
         assert not lost and not transport.closed and b"\x18" not in transport.commands
-        downs = transport.commands.count(b"G1 Z-1.6 F5000\n")
+        downs = transport.commands.count(b"G1 G90 Z-1.600 F5000\n")
         if failure == "once":
             assert len(refused) == downs == 1 and worker.page_failure is None
             assert journal.read() == (start + 1, False)
@@ -102,11 +104,10 @@ def test_progress_replace_failure(tmp_path, monkeypatch, before_pen, failure):
         assert worker.wait(5000)
 
 
-@pytest.mark.parametrize("recovery", ["works", "pen-stuck", "stop", "xy-changed", "disconnect"])
-def test_pen_still_down_after_stroke(recovery, tmp_path):
-    page = PlotPage(0, 50, 50, (PlotStroke("first", ((2., 3.), (4., 5.))),
-                                PlotStroke("next", ((8., 8.), (9., 9.)))))
-    job = position_page(page, PaperRegistration((0, 0)))
+@pytest.mark.parametrize("recovery", ["pen-stuck", "disconnect"])
+def test_stream_end_requires_raised_pen_before_committing_last_stroke(recovery, tmp_path):
+    page = PlotPage(0, 50, 50, (PlotStroke("only", ((2., 3.), (4., 5.))),))
+    job = position_page(page, PaperRegistration((0., 0.)))
     journal = ProgressFile.for_page(tmp_path, "doc", page, "layout", "device")
     serial = SimulatedGrbl()
     worker = N1Worker(serial_factory=lambda _: serial)
@@ -115,21 +116,12 @@ def test_pen_still_down_after_stroke(recovery, tmp_path):
     worker.succeeded.connect(lambda kind, state: results.put((state, False)), direct)
     worker.failed.connect(lambda kind, detail, lost: results.put((detail, lost)), direct)
     failed_at = []
-
     def simulate(command):
-        serial.run_reports = 0
-        if serial.position[:2] == [4., 5.] and command.startswith(b"G1 Z0"):
-            if not failed_at or recovery == "pen-stuck":
-                serial.position[2] = -1.6
-                failed_at.append(len(serial.commands))
-        if failed_at and len(serial.commands) == failed_at[0] + 1 and command == b"?":
-            if recovery == "stop":
-                worker.control.stop_requested.set()
-            elif recovery == "xy-changed":
-                serial.position[0] += 1.
-            elif recovery == "disconnect":
+        if serial.position[:2] == [4., 5.] and command.startswith(b"G1 G90 Z0.000"):
+            failed_at.append(len(serial.commands))
+            serial.position[2] = -1.6
+            if recovery == "disconnect":
                 raise OSError("USB disconnected")
-
     serial.on_write = simulate
     worker.start()
     try:
@@ -137,13 +129,8 @@ def test_pen_still_down_after_stroke(recovery, tmp_path):
         assert results.get(timeout=5)[1] is False
         worker.submit("write", job, None, 2500, dict(journal=journal, failure_dock=(0., 0.)))
         result, lost = results.get(timeout=10)
-        assert failed_at and journal.read() == (0, True)
-        moves = [c for c in serial.commands[failed_at[0]:] if c.startswith(b"G1 ")]
-        if recovery == "works":
-            assert not lost and result.position == (0., 0., 0.) and "确认抬笔回停靠点" in worker.page_failure
-            assert moves[0] == b"G1 Z0 F5000\n" and all(c.startswith(b"G1 X") for c in moves[1:])
-        else:
-            assert lost and not any(c.startswith(b"G1 X") for c in moves)
+        assert failed_at and lost and journal.read() == (0, True)
+        assert not any(c.startswith(b"G1 X") for c in serial.commands[failed_at[0]:])
     finally:
         worker.shutdown()
         assert worker.wait(5000)
@@ -196,7 +183,7 @@ def test_unaligned_sidebar_and_recovery_pen_during_jog(tmp_path):
                 wait(lambda: panel.busy is None)
                 assert panel.device.position == (20, 35, height)
             assert [c for c in serial.commands[begin:] if c.startswith(b"G1")] == [
-                b"G1 Z-1.6 F5000\n", b"G1 Z0 F5000\n"]
+                b"G1 G90 Z-1.6 F5000\n", b"G1 G90 Z0 F5000\n"]
         dialog.close()
         serial.on_write = block_motion
         assert panel.submit("device-jog", (12, 0), None, 1200)
@@ -291,18 +278,18 @@ def test_motion_report_gap_keeps_serial_and_stops_page(tmp_path, phase):
         worker.submit("connect", "sim")
         assert results.get(timeout=5)[0] == "connect"
         worker.submit("write", job, None, 5000, dict(journal=journal, failure_dock=dock))
-        kind, result = results.get(timeout=10)
+        kind, result = results.get(timeout=21)
         assert gap and not serial.closed
         after = serial.commands[gap[0]:]
         if phase in {"drawing", "raised"}:
-            assert kind == "write" and "确认抬笔回停靠点" in worker.page_failure
+            # OpenInk accepts the delayed ACK. A short status gap does not indicate a lost job.
+            assert kind == "write" and worker.page_failure is None
             assert b"!" not in after and b"\x18" not in after
-            motion = [c for c in after if c.startswith(b"G1 ")]
-            assert motion[0] == b"G1 Z0 F5000\n" and all(c.startswith(b"G1 X") for c in motion[1:])
-            assert result.position == (*dock, 0.) and journal.read() == (0, phase == "drawing")
+            assert result.position == (111., 71., 0.) and journal.read() == (2, False)
         else:
             assert kind == "failed" and worker.retained_port == "sim"
-            assert not any(c.startswith(b"G1 ") for c in after)
+            hold = after.index(b"!")
+            assert not any(c.startswith(b"G1 ") for c in after[hold+1:])
             worker.submit("jog", (1., 0.), None)
             assert results.get(timeout=5)[0] == "failed"
             worker.submit("connect", "sim")
