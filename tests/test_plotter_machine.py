@@ -29,6 +29,8 @@ class SimulatedGrbl:
         self.closed = False
         self.trace = []
         self.unit_setting = "$13=0 (report inches, bool)"
+        self.idle_delay = 255
+        self.store_idle_delay = True
         self.firmware = "[VER:1.1f / CX-Elite V2.1.003:]"
         self.hard_limits = "$21=0"
         self.report = lambda state, coords: f"<{state}|WPos:{coords}|WCO:0,0,0>"
@@ -68,7 +70,11 @@ class SimulatedGrbl:
             self.responses.append("Grbl 1.1f")
         else:
             if data == b"$$\n":
+                if self.idle_delay is not None:
+                    self.responses.append(f"$1={self.idle_delay} (step idle delay, msec)")
                 self.responses.extend((self.unit_setting, "$20=0", self.hard_limits))
+            elif data == b"$1=255\n" and self.store_idle_delay:
+                self.idle_delay = 255
             elif data == b"$G\n":
                 self.responses.append("[GC:G0 G54 G17 G21 G90 G94]")
             elif data == b"$I\n":
@@ -497,6 +503,35 @@ finally:
                  env={**os.environ, "QT_QPA_PLATFORM": os.environ.get("INKSTRUCT_TEST_QT_PLATFORM", "offscreen")},
                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=35)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_grbl_holds_steppers_on_connect_and_skips_redundant_write():
+    serial = SimulatedGrbl()
+    serial.idle_delay = 25
+    state = GrblLink(serial).connect(commissioning=True)
+    assert state.position == (0., 0., 0.) and serial.idle_delay == 255
+    assert serial.commands == [b"?", b"$$\n", b"$I\n", b"?", b"$1=255\n", b"$$\n", b"?"]
+    serial.commands.clear()
+    GrblLink(serial).connect(commissioning=True)
+    assert serial.commands == [b"?", b"$$\n", b"$I\n", b"?"]
+
+
+@pytest.mark.parametrize("failure", ["missing", "not_saved", "rejected"])
+def test_grbl_connection_reports_unverified_stepper_hold(failure):
+    serial = SimulatedGrbl()
+    serial.idle_delay = None if failure == "missing" else 25
+    serial.store_idle_delay = False
+
+    def reject(command):
+        if failure == "rejected" and command == b"$1=255\n":
+            serial.responses.pop()
+            serial.responses.append("error:3")
+
+    serial.on_write = reject
+    with pytest.raises(MachineError, match={"missing": r"\$1 空闲延时", "not_saved": r"读回 \$1=25",
+                                           "rejected": "error:3"}[failure]):
+        GrblLink(serial).connect(commissioning=True)
+    assert serial.commands.count(b"$1=255\n") == (failure != "missing")
 
 
 @pytest.mark.parametrize("setting", ["$13=0", "$13=0 (report inches, bool)"])

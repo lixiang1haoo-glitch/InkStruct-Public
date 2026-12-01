@@ -462,9 +462,18 @@ class GrblLink:
             raise MachineError(f"设备报告 {status.state}，请检查设备后重新读取状态。")
         return status
 
+    @staticmethod
+    def step_idle_delay(settings):
+        values = [line for line in settings if re.match(r"^\$1\s*=", line)]
+        match = (re.fullmatch(r"\$1\s*=\s*([0-9]{1,3})(?:\.0+)?\s*(?:\([^()]*\))?", values[0])
+                 if len(values) == 1 else None)
+        if not match or int(match[1]) > 255:
+            raise MachineError("设备未报告可确认的 $1 空闲延时。请核对固件是否支持 Grbl 步进电机保持设置。")
+        return int(match[1])
+
     def connect(self, evidence=None, *, commissioning=False, control=None):
         self.observing_startup = commissioning
-        # Read status before any command. Settings are queried, never rewritten.
+        # Confirm the controller is idle before reading or updating its settings.
         try:
             state = self.status()
         except StatusTimeout as error:
@@ -519,6 +528,20 @@ class GrblLink:
             return state
 
         status = read_idle()
+        idle_delay = self.step_idle_delay(settings)
+        if idle_delay != 255:
+            if self.trace:
+                self.trace.record("步进电机保持", f"原值 $1={idle_delay}，设置为 255")
+            # Wait for the acknowledgement before transmitting anything else:
+            # Grbl can disable serial RX interrupts during EEPROM writes.
+            try:
+                self.command("$1=255", control)
+                verified = self.step_idle_delay(self.command("$$", control))
+            except MachineError as error:
+                raise MachineError(f"无法设置或确认 $1=255：{error}") from error
+            if verified != 255:
+                raise MachineError(f"设备未保存 $1=255，读回 $1={verified}。")
+            status = read_idle()
         deadline = monotonic() + WCO_WAIT_SECONDS
         while status.offset is None and monotonic() < deadline:
             sleep(min(.05, max(0., deadline - monotonic())))
@@ -529,6 +552,8 @@ class GrblLink:
                 except StatusTimeout:
                     # This optional query cannot qualify a connection for automatic recovery.
                     break
+        if self.trace:
+            self.trace.record("步进电机保持", "已确认 $1=255")
         self.observing_startup = False
         return status
 
