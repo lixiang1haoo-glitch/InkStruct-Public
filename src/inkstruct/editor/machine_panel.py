@@ -572,7 +572,7 @@ class MachinePanel(QtWidgets.QWidget):
         return self.submit("return", self.frame, self.confirmed_area, self.profile.feed)
 
     def recovery_options(self, *, sheet=False):
-        if self.device and not self.has_dock and not sheet:
+        if self.device and not sheet and (self.needs_control_probe or not self.has_dock):
             self.open_initialization()
             return
         if not sheet or not self.device or self.datum_located or self.dock_trial or self.startup_pending:

@@ -346,7 +346,7 @@ class DeviceDialog(QtWidgets.QDialog):
         self.physical_dock.setVisible(physical or bool(pending and datum))
         self.physical_dock.setEnabled(readable and not self.panel.needs_control_probe)
         self.sheet_restore.setVisible(physical)
-        self.sheet_restore.setEnabled(ready)
+        self.sheet_restore.setEnabled(ready and not self.panel.needs_control_probe)
         self.datum_status.setText(status_text)
         self.datum_register.setText("重新初始化…" if datum else "开始初始化…")
         self.datum_register.setEnabled(ready and not trial)

@@ -199,7 +199,7 @@ def test_unit_probe_cancellation_and_reopen_without_pen_calibration(tmp_path, ol
         assert saved.control_evidence.measured_scale == 1.
         assert saved.pen_drive == profile.pen_drive
         assert (saved.active_pen, saved.writing_height, saved.job_z_feed) == ("old", 4.5, 2340)
-        assert panel.profile.datum == profile.datum and wizard.observed and not wizard.choice.isVisible()
+        assert panel.profile.datum == profile.datum and wizard.observed and not panel.datum_located
         assert not any(cmd.startswith(b"G1 ") for cmd in serial.commands)
         wizard.cancel.click()
         panel.submit("disconnect")
