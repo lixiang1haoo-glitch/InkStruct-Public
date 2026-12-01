@@ -187,19 +187,19 @@ def test_unit_probe_cancellation_and_reopen_without_pen_calibration(tmp_path, ol
         assert not panel.submit("device-jog", (1.,0.), None, 2500)
         wizard = InitializationDialog(panel, panel)
         wizard.show()
-        assert wizard.heading.text() == "识别坐标单位"
+        assert "核对方向" in wizard.heading.text()
         assert not any(cmd.startswith((b"G1 ", b"$J=")) for cmd in serial.commands)
         wizard.cancel.click()
         assert panel.store.devices()[0].control_evidence is None
         wizard = InitializationDialog(panel, panel)
         wizard.show()
-        wizard.advance.click()
+        wizard.nudge.buttons[(1, 0)].click()
         wait()
-        saved = panel.store.devices()[0]
+        saved = panel.setup_profile
         assert saved.control_evidence.measured_scale == 1.
         assert saved.pen_drive == profile.pen_drive
         assert (saved.active_pen, saved.writing_height, saved.job_z_feed) == ("old", 4.5, 2340)
-        assert panel.profile.datum == profile.datum and wizard.choice.isVisible()
+        assert panel.profile.datum == profile.datum and wizard.observed and not wizard.choice.isVisible()
         assert not any(cmd.startswith(b"G1 ") for cmd in serial.commands)
         wizard.cancel.click()
         panel.submit("disconnect")
@@ -210,11 +210,10 @@ def test_unit_probe_cancellation_and_reopen_without_pen_calibration(tmp_path, ol
         serial.commands.clear()
         panel.toggle_connection()
         wait()
-        assert not panel.needs_control_probe
+        assert panel.needs_control_probe
         assert set(serial.commands) == {b"?", b"$$\n", b"$I\n"}
-        assert panel.submit("device-jog", (1.,0.), None, 1200)
-        wait()
-        assert serial.position == [2., 0., 0.] and panel.worker.drive.positive
+        assert not panel.submit("device-jog", (1.,0.), None, 1200)
+        assert serial.position == [1., 0., 0.] and panel.worker.drive.positive
     finally:
         panel.shutdown()
         panel.close()

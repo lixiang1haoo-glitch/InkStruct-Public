@@ -47,7 +47,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
         assert panel.busy is None, panel.report.text()
         app.processEvents()
 
-    def visit(interact, *, detect=False):
+    def visit(interact, *, detect=False, button=None):
         errors = []
         def drive():
             wizard = app.activeModalWidget()
@@ -60,7 +60,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
                     wait()
                     wizard.reject()
         QtCore.QTimer.singleShot(0, drive)
-        (manager.redetect if detect else manager.datum_register).click()
+        (button or (manager.redetect if detect else manager.datum_register)).click()
         if errors:
             raise errors[0]
 
@@ -72,18 +72,44 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
                    if b.isVisible())
 
     def commission(w):
-        assert not w.nudge.isVisible() and not w.trial_button.isVisible()
         before = len(controller.commands)
-        assert w.advance.text() == "沿 X 试动 1 mm"
-        w.advance.click()
-        wait()
-        assert not any(cmd.startswith(b"G1 ") for cmd in controller.commands[before:])
-        assert controller.commands[before:].count(b"$J=G91 G21 X1 F60\n") == 1
-        assert panel.profile.control_evidence.measured_scale == 1.
-        # The user positions the head at their chosen physical dock.
-        w.nudge.buttons[(-1, 0)].click()
-        wait()
         assert w.nudge.isVisible() and not w.trial_button.isVisible()
+        assert not w.nudge.buttons[(0, 1)].isEnabled() and not w.lower_pen.isEnabled()
+        assert not w.advance.isEnabled()
+        def act(button):
+            assert button.isEnabled(), (button.text(), w.instructions.text(), panel.report.text())
+            button.click()
+            wait()
+            assert not w.fault, w.fault
+        act(w.nudge.buttons[(1, 0)])
+        assert controller.commands[before:].count(b"$J=G91 G21 X1 F60\n") == 1
+        assert panel.profile.control_evidence is None
+        act(w.advance)
+        act(w.nudge.buttons[(0, 1)])
+        act(w.opposite)
+        assert not w.advance.isEnabled()
+        act(w.nudge.buttons[(0, 1)])
+        assert controller.position[1] == origin[1]
+        act(w.advance)
+        act(w.z_up)
+        act(w.opposite)
+        act(w.z_up)
+        act(w.advance)
+        assert "2 / 4" in w.heading.text()
+        act(w.remember_up)
+        act(w.z_down)
+        act(w.remember_down)
+        act(w.raise_pen)
+        assert not w.lower_pen.isHidden()
+        act(w.lower_pen)
+        act(w.line)
+        assert w.down == (.1 if mode != "retained" else -.1)
+        assert w.up == 0.
+        act(w.advance)
+        # Return from the three-millimetre line and one-millimetre unit probe.
+        for _ in range(4):
+            act(w.nudge.buttons[(-1, 0)])
+        assert controller.position[:2] == list(origin)
         w.modes[mode].click()
         operations.clear()
         w.advance.click()
@@ -99,7 +125,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
                 assert f"第 {n} / 3 轮" in w.heading.text()
                 assert "保持笔尖不动。请关闭写字机电源，再重新通电。" in w.instructions.text()
                 assert w.advance.text() == ("连接、读取并继续校准" if n == 3 else "连接、读取并断开")
-                assert w.advance.isEnabled() and not w.nudge.isVisible()
+                assert w.advance.isEnabled() and not any(b.isEnabled() for b in w.nudge.buttons.values())
                 assert panel.device is None and controller.closed
                 operations.clear()
                 if unstable and n == 2:
@@ -126,9 +152,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
             assert "检测完成" in w.heading.text() and not controller.closed
         assert w.trial_button.isVisible()
         assert not w.advance.isEnabled()
-        w.axes[0].setChecked(True)
-        w.axes[2].setChecked(True)
-        w.nudge.buttons[(1, 0)].click()
+        w.nudge.buttons[(0, 1)].click()
         wait()
         assert controller.position[:2] == [origin[0], origin[1] - 1]
         before = len(controller.commands)
@@ -141,12 +165,13 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
         assert not w.close()
         wait()
         assert w.advance.isEnabled()
-        down = 4. if mode == "retained" else -1.6
+        down = -.1 if mode == "retained" else .1
         if os.name == "nt":
-            speed = 3000 if mode == "retained" else 5000
+            speed = 5000 if mode == "retained" else 3000
             assert f"G1 G90 Z{down:.3f} F{speed}\n".encode() in controller.commands[before:]
         else:
             assert any(cmd.startswith(f"G1 Z{down:g}".encode()) for cmd in controller.commands[before:])
+        w.scales[0].setValue(40)
         w.advance.click()
         wait()
         assert w.result() == QtWidgets.QDialog.DialogCode.Accepted
@@ -157,18 +182,43 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
         no_trial()
         visit(commission)
         no_trial()
-        assert panel.datum_located and panel.profile.axes.swap and panel.profile.axes.mirror_x
+        assert panel.datum_located and not panel.profile.axes.swap and panel.profile.axes.mirror_y
+        assert panel.profile.axes.x_scale == 1.25 and not panel.profile.axes.mirror_x
+        assert panel.profile.control_evidence.drive == panel.profile.pen_drive
         datum = panel.profile.datum
         assert datum.restart_positions == (() if mode else ((0, 0),) * 4)
         assert datum.boot_mode == (mode or "zero") and manager.redetect.isVisible()
         assert panel.frame == origin
         def reinitialize(w):
-            assert w.choice.isVisible() and w.heading.text() == "选择物理停靠点"
+            assert w.direction_box.isVisible() and "核对方向" in w.heading.text()
             assert not any("试落笔" in b.text() or "保存笔高" in b.text()
                            for b in w.findChildren(QtWidgets.QPushButton))
             w.cancel.click()
         visit(reinitialize)
         assert panel.datum_located and panel.profile.datum == datum
+        def adjust_height(w):
+            assert "调整落笔和抬笔" in w.heading.text()
+            assert w.lower_pen.isEnabled() and w.raise_pen.isEnabled()
+            w.numeric.click()
+            w.value_z.setValue(.8 if w.positive else -.8)
+            assert abs(controller.position[2]) < .01
+            w.numeric_box.findChild(QtWidgets.QPushButton).click()
+            wait()
+            w.remember_down.click()
+            wait()
+            w.raise_pen.click()
+            wait()
+            w.advance.click()
+        visit(adjust_height, button=manager.adjust_height)
+        assert panel.store.devices()[0].datum == datum and abs(panel.profile.writing_height) == .8
+        def check_directions(w):
+            assert w.direction_box.isVisible() and not w.choice.isVisible()
+            w.nudge.buttons[(1, 0)].click()
+            wait()
+            w.opposite.click()
+            w.cancel.click()
+        visit(check_directions, button=manager.check_directions)
+        assert panel.profile.axes == datum.axes and panel.profile.control_evidence.drive == panel.profile.pen_drive
         def cancel_restart(w):
             assert w.modes[""].isChecked()
             w.advance.click()

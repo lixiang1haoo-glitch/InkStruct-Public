@@ -194,6 +194,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.page_return = None
         self.completed_pages = set()
         self.dock_trial = None
+        self.setup_profile = None
         self.session_lock = None
         self.temporary = None
         self.closing = False
@@ -492,7 +493,7 @@ class MachinePanel(QtWidgets.QWidget):
         if not trial or self.profile.id != trial.device_id:
             raise ValueError("请重新开始初始化。")
         try:
-            trial.record_restart(self.connection_id, status, self.profile.pen_drive.up)
+            trial.record_restart(self.connection_id, status, self.control_profile.pen_drive.up)
         except ValueError:
             if len(trial.readings) >= 3:
                 self.cancel_dock_trial()
@@ -508,7 +509,7 @@ class MachinePanel(QtWidgets.QWidget):
         if not (trial and trial.mode and trial.connection == self.connection_id
                 and trial.trial_axes is not None and self.device and self.pen_raised):
             raise ValueError("请先确认停靠点并完成 X/Y 试画，再保存方向和比例。")
-        profile = replace(self.profile, axes=axes, datum=None,
+        profile = replace(self.control_profile, axes=axes, datum=None,
                           area=area, offset=self.offset, limit_area_enabled=area is not None)
         datum = replace(DeviceDatum.create(profile, "停靠点"), boot_mode=trial.mode,
                         restart_positions=(trial.initial, *trial.readings) if trial.readings else ())
@@ -606,6 +607,10 @@ class MachinePanel(QtWidgets.QWidget):
     def needs_control_probe(self):
         return self.device is not None and getattr(self.worker, "needs_probe", False)
 
+    @property
+    def control_profile(self):
+        return self.setup_profile or self.profile
+
     def accept_control_probe(self):
         evidence = self.worker.measured_control
         if not self.needs_control_probe or self.busy or evidence is None:
@@ -616,18 +621,22 @@ class MachinePanel(QtWidgets.QWidget):
         if (old_scale != evidence.measured_scale or
                 previous and previous.firmware != evidence.firmware):
             profile = replace(profile, datum=None, offset=None, area=None)
-        self._persist_profile(replace(profile, control_evidence=evidence))
+        profile = replace(profile, control_evidence=evidence)
+        if self.setup_profile is None:
+            self._persist_profile(profile)
+        else:
+            self.setup_profile = profile
         self.worker.accept_control(evidence)
         self.worker.trace.record("坐标单位", "已核对 1 mm 相对试动")
         self.invalidate_datum()
         self.refresh_buttons()
 
-    def open_initialization(self, parent=None, *, detect=False):
+    def open_initialization(self, parent=None, *, detect=False, section=None):
         from .machine_initialization import InitializationDialog
 
         if self.busy is not None or self.device is None or self.dock_trial is not None:
             return
-        dialog = InitializationDialog(self, parent or self, detect=detect)
+        dialog = InitializationDialog(self, parent or self, detect=detect, section=section)
         try:
             dialog.exec()
         finally:
@@ -647,11 +656,12 @@ class MachinePanel(QtWidgets.QWidget):
         dialog.raise_()
         dialog.activateWindow()
 
-    def capture_position(self, callback, *, datum=False, commissioning=False):
+    def capture_position(self, callback, *, datum=False, commissioning=False, height=False):
         if self.device is None:
             return False
         context = self.connection_id, self.profile, self.frame, self.offset
-        if self.submit("position-datum" if datum else "position-read", commissioning):
+        kind = "position-height" if height else "position-datum" if datum else "position-read"
+        if self.submit(kind, commissioning):
             self.position_callback = callback, context
             return True
         return False
@@ -787,12 +797,12 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def is_moving(self):
-        return self.busy in {"probe-units", "dry", "write", "axis-trial", "jog", "device-jog", "return", "page-return", "pen"}
+        return self.busy in {"setup-xy", "setup-z", "setup-line", "probe-units", "dry", "write", "axis-trial", "jog", "device-jog", "return", "page-return", "pen"}
 
     @property
     def pen_raised(self):
         return (not self.pen_height_uncertain and self.device is not None
-                and abs(self.device.position[2] - self.profile.pen_drive.up) <= Z_TOLERANCE_MM)
+                and abs(self.device.position[2] - self.control_profile.pen_drive.up) <= Z_TOLERANCE_MM)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1323,7 +1333,7 @@ class MachinePanel(QtWidgets.QWidget):
         if retained and kind not in {"connect", "disconnect"}:
             self.communication.record("操作被拦截", f"{kind} · 请先重新读取 {retained} 状态")
             return False
-        motion = kind not in {"connect", "disconnect", "position-datum", "position-read"}
+        motion = kind not in {"connect", "disconnect", "position-datum", "position-read", "position-height"}
         trial = self.dock_trial
         commissioning = trial and trial.mode and trial.connection == self.connection_id
         if kind == "axis-trial" and not commissioning:
@@ -1336,7 +1346,10 @@ class MachinePanel(QtWidgets.QWidget):
         if self.needs_control_probe and motion and not (probe_action or kind == "pen"):
             self.message("请先在设备管理的初始化向导中识别坐标单位。", error=True)
             return False
-        recovery_action = probe_action or kind in {"jog", "device-jog", "pen"}
+        setup_action = kind in {"setup-xy", "setup-z", "setup-line"}
+        if setup_action and self.setup_profile is None:
+            return False
+        recovery_action = probe_action or setup_action or kind in {"jog", "device-jog", "pen"}
         if motion and not self.datum_located and not recovery_action and not (commissioning and kind == "axis-trial"):
             self.message("请先恢复停靠点。", error=True)
             return False
@@ -1385,7 +1398,7 @@ class MachinePanel(QtWidgets.QWidget):
                     except ValueError:
                         self.message("试画范围与已确认的工作范围没有重合区域。", error=True)
                         return False
-                args = axes, effective, feed, area, self.profile.writing_height, self.profile.job_z_feed
+                args = axes, effective, feed, area, self.control_profile.writing_height, self.control_profile.job_z_feed
         # Consume the on-disk proof before opening the serial port. While
         # connected there is no reusable credential to survive a reset/crash.
         if kind == "connect" and not retained:
@@ -1412,7 +1425,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.motion_phase = ""
         self.busy = kind
         if kind == "connect":
-            args = (*args, self.profile.pen_drive, self.profile.control_evidence)
+            args = (*args, self.control_profile.pen_drive, self.control_profile.control_evidence)
         if not self.worker.submit(kind, *args):
             if kind == "connect" and not retained:
                 self.release_session_lock()
@@ -1507,7 +1520,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def can_pause_for_pen(self):
-        return self.is_moving and self.busy not in {"pen", "probe-units"}
+        return self.is_moving and self.busy not in {"pen", "probe-units", "setup-z", "setup-xy", "setup-line"}
 
     def eventFilter(self, watched, event):
         if (watched is getattr(self, "pen_button", None) and not watched.isEnabled()
@@ -1776,7 +1789,7 @@ class MachinePanel(QtWidgets.QWidget):
             return
         self.busy = None
         self.device = status
-        if kind in {"connect", "disconnect", "pen"}:
+        if kind in {"connect", "disconnect", "pen", "setup-z"}:
             self.pen_height_uncertain = False
         message = {"disconnect": "已断开。", "dry": "抬笔试走完成，可以开始书写。",
                    "write": "书写完成。设备已抬笔并处于 Idle。",
@@ -1825,7 +1838,7 @@ class MachinePanel(QtWidgets.QWidget):
                     if at_zero(status.position[:2]) and self.pen_raised:
                         QtCore.QTimer.singleShot(0, lambda: self.confirm_zero_dock(status))
             message += checkpoint_error
-        elif kind in {"position-read", "position-datum"}:
+        elif kind in {"position-read", "position-datum", "position-height"}:
             pending, self.position_callback = self.position_callback, None
             if pending is not None:
                 callback, context = pending
@@ -1866,7 +1879,7 @@ class MachinePanel(QtWidgets.QWidget):
                     self.message("正在抬笔回停靠点…")
                     return
                 message += " 回停靠点的操作未能开始。"
-        if kind == "pen" and getattr(self.worker.control, "manual_reference_lost", False):
+        if kind in {"pen", "setup-z", "setup-line"} and getattr(self.worker.control, "manual_reference_lost", False):
             self.dock_trial = None
             self.invalidate_datum()
             message += " XY 参考位置已变化，自动移动前请恢复位置。"
@@ -1909,7 +1922,7 @@ class MachinePanel(QtWidgets.QWidget):
             detail += f" 第 {self.job.index + 1} 页已确认完成 {done}/{len(self.job.strokes)} 笔。"
             if self.uncertain and done < len(self.job.strokes):
                 detail += f"请从第 {done + 1} 笔起核对纸面笔迹。"
-        if kind == "pen" and not disconnected:
+        if kind in {"pen", "setup-z", "setup-line"} and not disconnected:
             observed = getattr(self.worker, "pen_observed", None)
             if observed is not None:
                 self.device = observed

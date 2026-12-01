@@ -94,7 +94,7 @@ class PenDrive:
         return self.accepts(height) and gap >= .1 - 1e-9
 
     def accepts(self, height, margin=0.):
-        low, high = (0., 10.) if self.positive else (PEN_DOWN, 0.)
+        low, high = PEN_DOWN, 10.
         return low - margin <= height <= high + margin
 
 
@@ -504,14 +504,14 @@ class GrblLink:
                     break
         return status
 
-    def probe_units(self, control, area=None):
+    def probe_units(self, control, area=None, physically_raised=False):
         self.require_idle(control, check_reference=False)
         initial = self.native_status.position
         self.require_idle(control, check_reference=False)
         start = self.native_status.position
         if math.dist(initial, start) * 25.4 > STATIONARY_TOLERANCE_MM:
             raise ValueError("试动前的坐标仍在变化，请等设备停稳后重试。")
-        scales = [s for s in (1., 25.4) if abs(start[2] * s - self.drive.up) <= Z_TOLERANCE_MM]
+        scales = [s for s in (1., 25.4) if physically_raised or abs(start[2] * s - self.drive.up) <= Z_TOLERANCE_MM]
         if not scales:
             raise ValueError("请先抬笔，再试动。")
         for scale in scales:
@@ -851,8 +851,7 @@ class GrblLink:
         if not control.pause_at_idle.is_set():
             return state
         anchor = state.position[:2]
-        original_z = (max(0., min(10., state.position[2])) if self.drive.positive else
-                      min(0., max(PEN_DOWN, state.position[2])))
+        original_z = max(PEN_DOWN, min(10., state.position[2]))
         state = self.verify_rest(control, state)
         self.phase("paused")
         self.pen_state(state)
@@ -932,6 +931,17 @@ class GrblLink:
                 return state
         self.pen(self.drive.up, control, z_feed)
         return self.wait_idle(control, z=self.drive.up, anchor=state)
+
+    def setup_xy(self, offset, area, control):
+        state = self.require_idle(control, for_motion=True)
+        start = state.position[:2]
+        end = machine_point(tuple(a + b for a, b in zip(start, offset, strict=True)))
+        if area:
+            area.require(start, '方向核对起点')
+            area.require(end, '方向核对终点')
+        self.command('G21 G90 G94', control)
+        self.motion_active = True
+        return self.move_path(state, (end,), area, 300, state.position[2], control, segment_travel=False)
 
     def trial_axes(self, axes, area, feed, control, *, confirmed_area=None, writer=None, height=None, z_feed=None):
         state = self.require_idle(control, for_motion=True)

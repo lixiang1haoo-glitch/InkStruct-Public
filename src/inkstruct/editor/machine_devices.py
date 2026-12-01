@@ -158,6 +158,9 @@ class DeviceDialog(QtWidgets.QDialog):
         self.datum_register = panel.button("开始初始化…", lambda: panel.open_initialization(self))
         self.redetect = panel.button("重新检测重启行为…", lambda: panel.open_initialization(self, detect=True))
         locate.addWidget(pair_widget((self.datum_register, self.redetect)))
+        self.check_directions = panel.button("核对设备方向…", lambda: panel.open_initialization(self, section="directions"))
+        self.adjust_height = panel.button("调整抬笔和落笔…", lambda: panel.open_initialization(self, section="heights"))
+        locate.addWidget(pair_widget((self.check_directions, self.adjust_height)))
         self.datum_park = panel.button("回停靠点", panel.park_at_datum)
         self.datum_reset = panel.button("重新恢复位置", panel.invalidate_datum)
         locate.addWidget(pair_widget((self.datum_park, self.datum_reset)))
@@ -324,6 +327,9 @@ class DeviceDialog(QtWidgets.QDialog):
         self.datum_register.setEnabled(ready and not trial)
         self.redetect.setVisible(datum is not None)
         self.redetect.setEnabled(ready and not trial)
+        for button in (self.check_directions, self.adjust_height):
+            button.setVisible(datum is not None)
+            button.setEnabled(ready and not trial and not self.panel.needs_control_probe)
         self.datum_park.setVisible(located)
         self.datum_park.setEnabled(readable and located and (not profile.limit_area_enabled or
                                    (area is not None and area.contains(self.panel.frame)

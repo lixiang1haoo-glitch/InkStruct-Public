@@ -9,7 +9,7 @@ from time import monotonic
 from PySide6 import QtCore, QtSerialPort
 
 from .communication import CommunicationLog
-from .grbl import ControlEvidence, PenDrive, PenHeightUnconfirmed, DEFAULT_WRITE_FEED, STATIONARY_TOLERANCE_MM, ExternalHold, GrblLink, MachineError, MotionControl, PageInterrupted, Stopped
+from .grbl import Z_TOLERANCE_MM, ControlEvidence, PenDrive, PenHeightUnconfirmed, DEFAULT_WRITE_FEED, STATIONARY_TOLERANCE_MM, ExternalHold, GrblLink, MachineError, MotionControl, PageInterrupted, Stopped
 
 
 def serial_ports():
@@ -145,6 +145,10 @@ class N1Worker(QtCore.QThread):
         try:
             while (request := self.requests.get()) is not None:
                 kind, args, control = request
+                if kind == "setup-drive":
+                    if link:
+                        self.drive = link.drive = args[0]
+                    continue
                 if kind == "accept-control":
                     if link and args[0] == self.measured_control:
                         self.drive = link.drive = args[0].drive
@@ -219,7 +223,7 @@ class N1Worker(QtCore.QThread):
                         raise ValueError("请先重新读取设备状态。")
                     elif kind == "probe-units":
                         self.measured_control = None
-                        result = link.probe_units(control, args[0])
+                        result = link.probe_units(control, *args)
                         self.measured_control = ControlEvidence(link.firmware_report, link.declared_scale,
                                                                 link.mm_per_report_unit, self.drive)
                         self.mm_per_report_unit = link.mm_per_report_unit
@@ -252,6 +256,35 @@ class N1Worker(QtCore.QThread):
                             result = manual_pen(link, control, height if down else self.drive.up, speed)
                         else:
                             result = link.set_pen(down, area, control, height=height)
+                    elif kind == "setup-xy":
+                        result = link.setup_xy(*args, control)
+                    elif kind == "setup-z":
+                        from .openink import manual_pen
+                        value, relative, feed = args
+                        start = link.require_idle(control, check_reference=False)
+                        target = round(start.position[2] + value, 3) if relative else value
+                        if not self.drive.accepts(target):
+                            raise ValueError("笔尖坐标超出可调范围。")
+                        result = (manual_pen(link, control, target, feed) if sys.platform == "win32" else
+                                  link.set_pen(True, None, control, height=target))
+                    elif kind == "setup-line":
+                        from .openink import manual_pen, write_page
+                        from .physical import MachinePage, MachineStroke
+                        axes, area, feed, height, z_feed = args
+                        state = link.require_idle(control, for_motion=True)
+                        start = state.position[:2]
+                        registration = axes.register((0, 0), start)
+                        delta = axes.map(3., 0.)
+                        end = tuple(a + b for a, b in zip(start, delta, strict=True))
+                        page = MachinePage(0, (MachineStroke("试线", (start, end), .2),), registration)
+                        page.check(area, start)
+                        if abs(state.position[2] - self.drive.up) > Z_TOLERANCE_MM:
+                            if sys.platform == "win32":
+                                manual_pen(link, control, self.drive.up, z_feed)
+                            else:
+                                link.set_pen(False, area, control)
+                        writer = write_page if sys.platform == "win32" else type(link).run_page
+                        result = writer(link, page, area, control, feed=feed, height=height, z_feed=z_feed)
                     elif kind == "touch":
                         result = link.touch(*args, control)
                     elif kind == "axis-trial":
