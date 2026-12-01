@@ -306,9 +306,6 @@ class GrblLink:
         self.native_offset = None
         self.native_status = None
         self.probing_jog = False
-        self.probe_pen_scale = None
-        self.probe_raised = False
-        self.probe_contact = None
         self.motion_active = False
         self.xy_window = None
         self.referenced_idle_xy = None
@@ -507,95 +504,57 @@ class GrblLink:
                     break
         return status
 
-    def _probe_idle(self, control, matches, observe=None):
-        # Poll past early Idle acknowledgements. Only fresh, stable endpoint
-        # reports count; a stalled or unsupported actuator cannot pass on ok.
-        deadline = monotonic() + 4
-        previous = None
-        stable = False
-        while monotonic() < deadline:
-            state = self.status(control)
-            raw = self.native_status
-            if raw.position is None:
-                raise MachineError("检测期间未收到有效坐标。")
-            if observe:
-                observe(raw.position)
-            stable = False
-            if state.state == "Idle":
-                scale = self.probe_pen_scale or 25.4
-                stable = previous is not None and math.dist(previous, raw.position) * scale <= STATIONARY_TOLERANCE_MM
-                if stable and matches(raw.position):
-                    self.motion_active = False
-                    return raw
-                previous = raw.position
-            else:
-                previous = None
-            sleep(.04)
-        if not stable:
-            raise MachineError("检测动作未能确认停稳，请核对设备状态。")
-        self.motion_active = False
-        raise ValueError("设备应答后，稳定坐标与检测动作不符。请核对笔控类型和设备回包。")
-
-    def probe_pen(self, down, control, *, height):
-        self.probe_raised = False
-        if down:
-            self.probe_pen_scale = None
-            self.probe_contact = None
-        self.require_idle(control, check_reference=False)
-        before = self.native_status.position
-        if not self.drive.accepts(height) or down and not self.drive.accepts_down(height):
-            raise ValueError("请核对已选择的落笔方向和笔高。")
-        target = height if down else self.drive.up
-        self.command("G21 G90 G94", control)
-        self.motion_active = True
-        self.pen(target, control)
-        def matches(xyz):
-            candidates = (self.probe_pen_scale,) if not down and self.probe_pen_scale else (1., 25.4)
-            scales = [s for s in candidates if abs(xyz[2] * s - target) <= Z_TOLERANCE_MM
-                      and math.dist(before[:2], xyz[:2]) * s <= XY_TOLERANCE_MM]
-            if not down and self.probe_contact is not None:
-                contact_target, raw_z = self.probe_contact
-                scales = [s for s in scales if abs((xyz[2] - raw_z) * s -
-                                                    (target - contact_target)) <= Z_TOLERANCE_MM]
-            if len(scales) == 1 and (down or self.probe_contact is not None):
-                self.probe_pen_scale = scales[0]
-            return bool(scales)
-        raw = self._probe_idle(control, matches)
-        if down:
-            self.probe_contact = (height, raw.position[2])
-        self.probe_raised = not down
-        return raw.in_millimetres(self.mm_per_report_unit)
-
     def probe_units(self, control, area=None):
-        scale = self.probe_pen_scale
-        if scale is None or not self.probe_raised:
-            raise ValueError("请先在测试纸上核对落笔和抬笔。")
         self.require_idle(control, check_reference=False)
         initial = self.native_status.position
         self.require_idle(control, check_reference=False)
         start = self.native_status.position
-        if math.dist(initial, start) * scale > STATIONARY_TOLERANCE_MM:
+        if math.dist(initial, start) * 25.4 > STATIONARY_TOLERANCE_MM:
             raise ValueError("试动前的坐标仍在变化，请等设备停稳后重试。")
-        if abs(start[2] * scale - self.drive.up) > Z_TOLERANCE_MM:
-            raise ValueError("请先确认笔尖已抬起。")
-        if area:
-            xy = tuple(v * scale for v in start[:2])
-            area.require(xy, "检测起点")
-            area.require((xy[0] + 1., xy[1]), "检测终点")
+        scales = [s for s in (1., 25.4) if abs(start[2] * s - self.drive.up) <= Z_TOLERANCE_MM]
+        if not scales:
+            raise ValueError("请先抬笔，再试动。")
+        for scale in scales:
+            if area:
+                xy = tuple(v * scale for v in start[:2])
+                area.require(xy, "检测起点")
+                area.require((xy[0] + 1., xy[1]), "检测终点")
+
+        def delta(xyz, scale):
+            return tuple((b - a) * scale for a, b in zip(start, xyz))
+
+        def observe(xyz):
+            for scale in scales.copy():
+                dx, dy, dz = delta(xyz, scale)
+                if (not -XY_TOLERANCE_MM <= dx <= 1. + XY_TOLERANCE_MM or
+                        abs(dy) > XY_TOLERANCE_MM or abs(dz) > Z_TOLERANCE_MM or
+                        area and not area.contains((xyz[0]*scale, xyz[1]*scale), inset=-XY_TOLERANCE_MM)):
+                    scales.remove(scale)
+            if not scales:
+                raise MachineError("相对试动的方向、距离或笔高与指令不符，已停止。")
+
         self.probing_jog = self.motion_active = True
         try:
             self.command("$J=G91 G21 X1 F60", control)
-            def matches(xyz):
-                delta = tuple((b - a) * scale for a, b in zip(start, xyz))
-                return math.dist(delta, (1., 0., 0.)) <= XY_TOLERANCE_MM
-            def observe(xyz):
-                dx, dy, dz = ((b - a) * scale for a, b in zip(start, xyz))
-                if (not -XY_TOLERANCE_MM <= dx <= 1. + XY_TOLERANCE_MM
-                        or abs(dy) > XY_TOLERANCE_MM or abs(dz) > Z_TOLERANCE_MM):
-                    raise MachineError("相对试动的方向、距离或笔高与指令不符，已停止。")
-                if area and not area.contains((xyz[0]*scale, xyz[1]*scale), inset=-XY_TOLERANCE_MM):
-                    raise MachineError("相对试动超出已确认的工作范围。")
-            raw = self._probe_idle(control, matches, observe)
+            deadline = monotonic() + 4
+            previous = None
+            while monotonic() < deadline:
+                self.status(control)
+                raw = self.native_status
+                if raw.position is None:
+                    raise MachineError("检测期间未收到有效坐标。")
+                observe(raw.position)
+                if raw.state == "Idle" and previous is not None:
+                    scale = next((s for s in scales
+                                  if math.dist(delta(raw.position, s), (1., 0., 0.)) <= XY_TOLERANCE_MM
+                                  and math.dist(previous, raw.position) * s <= STATIONARY_TOLERANCE_MM), None)
+                    if scale is not None:
+                        self.motion_active = False
+                        break
+                previous = raw.position if raw.state == "Idle" else None
+                sleep(.04)
+            else:
+                raise MachineError("未能确认试动距离和停稳位置，请核对设备状态。")
         except CommandRejected as error:
             self.motion_active = False
             raise ValueError(f"设备拒绝相对点动。请导出通信日志核对固件能力。{error}") from error
@@ -974,12 +933,14 @@ class GrblLink:
         self.pen(self.drive.up, control, z_feed)
         return self.wait_idle(control, z=self.drive.up, anchor=state)
 
-    def trial_axes(self, axes, area, feed, control, *, confirmed_area=None):
+    def trial_axes(self, axes, area, feed, control, *, confirmed_area=None, writer=None, height=None, z_feed=None):
         state = self.require_idle(control, for_motion=True)
         page = axis_trial(axes.register((0, 0), state.position[:2]))
         if confirmed_area is not None and area is not None and area != confirmed_area:
             page.check(area, state.position[:2])
-        return self.run_page(page, confirmed_area or area, control, feed=feed,
+        if writer is not None:
+            return writer(self, page, confirmed_area or area, control, feed=feed, height=height, z_feed=z_feed)
+        return self.run_page(page, confirmed_area or area, control, feed=feed, height=height, z_feed=z_feed,
                              state=state, segment_travel=False)
 
     def jog(self, offset: Point, area: WorkArea | None, control: MotionControl, *,

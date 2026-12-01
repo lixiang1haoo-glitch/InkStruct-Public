@@ -1,9 +1,6 @@
 """Guided commissioning of one connected plotter."""
 from PySide6 import QtWidgets
 
-from dataclasses import replace
-
-from ..plotter.grbl import PEN_DOWN, PenDrive
 from ..plotter.physical import WorkArea
 from ..plotter.profiles import DeviceAxes
 from ..settings_pages import label, scroll_page
@@ -11,24 +8,13 @@ from .machine_panel import field, pair_widget
 
 
 class InitializationDialog(QtWidgets.QDialog):
-    def __init__(self, panel, parent, *, detect=False, heights_only=False):
+    def __init__(self, panel, parent, *, detect=False):
         super().__init__(parent)
         self.panel = panel
-        self.heights_only = heights_only
-        self.height_page = heights_only or not detect or panel.needs_control_probe
-        self.probe_step = "pen"
-        self.tested_down = self.tested_up = False
-        self.next_down = True if panel.needs_control_probe else panel.pen_raised
-        self.pending_test = None
-        drive = panel.profile.pen_drive
-        self.height_drafts = {positive: (PenDrive(positive).default, 0.) for positive in (False, True)}
-        self.height_drafts[drive.positive] = (panel.profile.writing_height, drive.up)
-        self.positive = drive.positive
-        self.probe_connection = panel.connection_id
         self.read_after_connect = False
         self.disconnect_pending = False
         self.fault = ""
-        self.setWindowTitle(("调整升降笔" if heights_only else "初始化写字机") + f" · {panel.profile.name}")
+        self.setWindowTitle(f"初始化写字机 · {panel.profile.name}")
         self.resize(570, 590)
         layout = QtWidgets.QVBoxLayout(self)
         self.heading = label("")
@@ -52,31 +38,6 @@ class InitializationDialog(QtWidgets.QDialog):
         form.addWidget(self.nudge)
         self.raise_pen = panel.button("抬笔", panel.raise_pen)
         form.addWidget(self.raise_pen)
-        self.height_controls = QtWidgets.QGroupBox("原地试笔")
-        height_form = QtWidgets.QFormLayout(self.height_controls)
-        self.reverse = QtWidgets.QCheckBox("反转 Z 轴升降方向")
-        self.reverse.setChecked(self.positive)
-        height_form.addRow(self.reverse)
-        self.down_z, self.up_z = (QtWidgets.QDoubleSpinBox() for _ in range(2))
-        for spin, name in ((self.down_z, "落笔 Z 坐标"), (self.up_z, "抬笔 Z 坐标")):
-            spin.setAccessibleName(name)
-            spin.setDecimals(2)
-            spin.setSingleStep(.1)
-            spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
-            minus = panel.button("−", spin.stepDown)
-            plus = panel.button("+", spin.stepUp)
-            for button, verb in ((minus, "减小"), (plus, "增大")):
-                button.setAccessibleName(verb + name)
-                button.setFixedWidth(40)
-            height_form.addRow(name + "（mm）", pair_widget((minus, spin, plus)))
-        self.try_pen = panel.button("试落笔", self.test_height)
-        height_form.addRow(self.try_pen)
-        form.addWidget(self.height_controls)
-        self.load_heights()
-        self.reverse.toggled.connect(self.change_direction)
-        self.down_z.valueChanged.connect(lambda: self.edited_height(True))
-        self.up_z.valueChanged.connect(lambda: self.edited_height(False))
-
         self.calibration = QtWidgets.QWidget()
         axes = QtWidgets.QFormLayout(self.calibration)
         config = panel.profile.axes
@@ -130,7 +91,7 @@ class InitializationDialog(QtWidgets.QDialog):
         self.advance = panel.button("", self.next_step)
         self.advance.setProperty("inkRole", "primary")
         layout.addWidget(pair_widget((self.stop, self.cancel, self.advance)))
-        panel.worker.succeeded.connect(self.probe_done)
+        panel.worker.succeeded.connect(self.trial_finished)
         panel.machine_state.connect(self.refresh)
         panel.connection_changed.connect(self.connection_changed)
         panel.machine_error.connect(self.show_error)
@@ -138,8 +99,6 @@ class InitializationDialog(QtWidgets.QDialog):
             option.toggled.connect(self.refresh)
         for button in self.findChildren(QtWidgets.QPushButton):
             button.setAutoDefault(False)
-        if self.height_page:
-            self.resize(510, 400)
         self.refresh()
 
     def draft_axes(self):
@@ -171,10 +130,6 @@ class InitializationDialog(QtWidgets.QDialog):
 
     def show_error(self, text):
         self.read_after_connect = False
-        if self.pending_test:
-            self.pending_test = None
-            self.next_down = False
-            self.tested_up = False
         self.fault = text
         self.refresh()
 
@@ -186,83 +141,20 @@ class InitializationDialog(QtWidgets.QDialog):
             self.read_after_connect = False
             self.read_position()
 
-    def load_heights(self):
-        for spin, value in zip((self.down_z, self.up_z), self.height_drafts[self.positive]):
-            spin.blockSignals(True)
-            spin.setRange(*((0., 10.) if self.positive else (PEN_DOWN, 0.)))
-            spin.setValue(value)
-            spin.blockSignals(False)
-
-    def change_direction(self, positive):
-        self.height_drafts[self.positive] = (self.down_z.value(), self.up_z.value())
-        self.positive = positive
-        self.load_heights()
-        self.edited_height(True)
-
-    def edited_height(self, down):
-        self.next_down = down or (self.panel.needs_control_probe and not self.tested_down)
-        if down:
-            self.tested_down = False
-        self.tested_up = False
-        self.probe_step = "pen"
-        self.fault = ""
-        self.refresh()
-
-    def draft_drive(self):
-        return replace(self.panel.profile.pen_drive, positive=self.positive,
-                       down=self.down_z.value(), up=self.up_z.value())
-
-    def test_height(self):
-        try:
-            drive = self.draft_drive()
-        except ValueError as error:
-            self.show_error(str(error))
-            return
-        direction = "down" if self.next_down else "up"
-        kind = ("probe-" if self.panel.needs_control_probe else "height-") + direction
-        self.fault = ""
-        if self.panel.submit(kind, drive.default, drive):
-            self.pending_test = kind
-
-    def probe_done(self, kind, _status):
-        if kind != self.pending_test:
-            return
-        self.pending_test = None
+    def trial_finished(self, kind, status):
         if kind == "probe-units":
-            self.probe_step = "confirm"
-        elif kind.endswith("-down"):
-            self.tested_down, self.tested_up, self.next_down = True, False, False
-        else:
-            self.tested_up, self.next_down = True, True
-        self.refresh()
-
-    def probe_advance(self):
-        panel = self.panel
-        if not panel.needs_control_probe or self.probe_step == "confirm":
             try:
-                if panel.needs_control_probe:
-                    panel.accept_control_probe()
-                else:
-                    panel.save_pen_drive(self.draft_drive())
-            except (OSError, ValueError) as error:
-                self.show_error(f"设置未保存。{error}")
-                return
-            if self.heights_only:
-                panel.message("本机已保存这台设备的升降笔坐标。")
-                self.accept()
-            else:
-                self.height_page = False
-                self.resize(570, 590)
-        elif self.tested_down and self.tested_up:
-            if panel.submit("probe-units", panel.confirmed_area, self.draft_drive()):
-                self.pending_test = "probe-units"
+                self.panel.accept_control_probe()
+            except (ValueError, OSError) as error:
+                self.show_error(str(error))
+            self.refresh()
 
     def next_step(self):
         panel = self.panel
         self.fault = ""
         trial = panel.dock_trial
-        if self.height_page or panel.needs_control_probe:
-            self.probe_advance()
+        if panel.needs_control_probe:
+            panel.submit("probe-units", panel.confirmed_area)
         elif self.disconnect_pending:
             panel.submit("disconnect")
         elif panel.device is None:
@@ -302,44 +194,18 @@ class InitializationDialog(QtWidgets.QDialog):
         connected = panel.device is not None
         idle = panel.busy is None
         readable = connected and idle and panel.pen_raised
-        probing = self.height_page or panel.needs_control_probe
-        if probing and panel.connection_id != self.probe_connection:
-            self.probe_step = "pen"
-            self.tested_down = self.tested_up = False
-            self.next_down = True
-            self.pending_test = None
-            self.probe_connection = panel.connection_id
+        probing = panel.needs_control_probe
         self.choice.setVisible(trial is None and not probing)
         self.choice.setEnabled(idle)
         n = len(trial.readings) + 1 if rebooting else 0
         enabled = readable
         if probing:
-            title = "调整升降笔" if self.heights_only else "校准落笔和抬笔高度"
-            instructions = "用 − 或 + 调整坐标。可点击试笔观察效果，方向相反时勾选反转。"
-            action = "保存笔高" if self.heights_only else "保存笔高，继续初始化"
+            title = "识别坐标单位"
+            instructions = "确认笔尖已离纸，X 正方向有 1 mm 余量后，点击试动。"
+            action = "沿 X 试动 1 mm"
             enabled = connected
-            if panel.needs_control_probe:
-                action = "笔尖已离纸，试动 1 mm"
-                enabled = connected and self.tested_down and self.tested_up
-                if not self.tested_down:
-                    instructions = "放好测试纸，点击试落笔，观察笔尖是否触纸。方向相反可勾选反转。"
-                elif not self.tested_up:
-                    instructions = "点击试抬笔，观察笔尖是否离纸，再继续试动。"
-                else:
-                    instructions = "确认落笔能触纸、抬笔已离纸。笔架将沿 X 正向试动 1 mm，请留出余量。"
-                if self.probe_step == "confirm":
-                    title = "核对试动结果"
-                    instructions = "看到笔架沿 X 移动了一小步后，点击继续。"
-                    action = "已看到移动，继续初始化"
-            try:
-                self.draft_drive()
-            except ValueError as error:
-                instructions = str(error)
-                enabled = False
             if not idle:
-                instructions = "正在等候设备回报并确认停稳。"
-            elif not connected:
-                instructions = "设备已断开。请关闭此窗口，重新连接后再试笔。"
+                instructions = "正在读取试动前后的坐标。"
         elif calibrating:
             title = "检测完成 · 校准 X/Y" if trial.readings else "停靠点已确认 · 校准 X/Y"
             instructions = ("固定测试纸，点动至笔尖四周 100 mm 内均可绘制的位置。试画的两轴各长 50 mm，"
@@ -394,16 +260,13 @@ class InitializationDialog(QtWidgets.QDialog):
             if calibrating and self.bounds:
                 x, y = panel.device.position[:2]
                 pen += f" · 设备当前读数 X {x:.3f} · Y {y:.3f} mm"
-            self.position.setText("观察纸面上的实际笔尖动作。" if probing else pen)
+            self.position.setText(pen)
         else:
             self.position.setText(panel.position_label.text())
-        self.height_controls.setVisible(probing and self.probe_step != "confirm")
-        self.height_controls.setEnabled(connected and idle)
-        self.try_pen.setText("试落笔" if self.next_down else "试抬笔")
         self.position.setVisible(not probing)
         self.nudge.setVisible(not rebooting and not probing)
         panel.refresh_motion_controls(self.nudge, connected and idle and not rebooting)
-        self.raise_pen.setVisible(connected and not panel.pen_raised and not probing)
+        self.raise_pen.setVisible(connected and not panel.pen_raised)
         self.raise_pen.setEnabled(idle)
         self.calibration.setVisible(calibrating)
         self.calibration.setEnabled(readable)

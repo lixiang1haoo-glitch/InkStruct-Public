@@ -13,6 +13,8 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
     from inkstruct.editor.machine_devices import DeviceDialog
     from inkstruct.editor.machine_initialization import InitializationDialog
     from inkstruct.editor.machine_panel import MachinePanel
+    from dataclasses import replace
+    from inkstruct.plotter.grbl import PenDrive
     from inkstruct.plotter.profiles import DeviceProfile
     from inkstruct.plotter.qt_connection import N1Worker
     from test_plotter_machine import SimulatedGrbl
@@ -29,7 +31,8 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
     panel = MachinePanel(None, worker_factory=lambda parent: N1Worker(parent, serial_factory=connect),
                          ports=lambda: [port])
     panel.set_workspace(tmp_path)
-    panel.save_profile(DeviceProfile.create("模拟 N1", "SIM", "wizard"))
+    profile = DeviceProfile.create("模拟设备", "SIM", "wizard")
+    panel.save_profile(replace(profile, pen_drive=PenDrive(positive=mode == "retained")))
     panel.confirm = lambda *_: True
     operations = []
     panel.worker.succeeded.connect(lambda kind, _state: operations.append(kind))
@@ -71,14 +74,10 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
     def commission(w):
         assert not w.nudge.isVisible() and not w.trial_button.isVisible()
         before = len(controller.commands)
-        for prompt in ("试落笔", "试抬笔"):
-            assert w.try_pen.text() == prompt
-            w.try_pen.click()
-            wait()
-        for prompt in ("笔尖已离纸，试动 1 mm", "已看到移动，继续初始化"):
-            assert w.advance.text() == prompt
-            w.advance.click()
-            wait()
+        assert w.advance.text() == "沿 X 试动 1 mm"
+        w.advance.click()
+        wait()
+        assert not any(cmd.startswith(b"G1 ") for cmd in controller.commands[before:])
         assert controller.commands[before:].count(b"$J=G91 G21 X1 F60\n") == 1
         assert panel.profile.control_evidence.measured_scale == 1.
         # The user positions the head at their chosen physical dock.
@@ -141,7 +140,13 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
         assert w.stop.isVisible()
         assert not w.close()
         wait()
-        assert w.advance.isEnabled() and any(cmd.startswith(b"G1 Z-") for cmd in controller.commands[before:])
+        assert w.advance.isEnabled()
+        down = 4. if mode == "retained" else -1.6
+        if os.name == "nt":
+            speed = 3000 if mode == "retained" else 5000
+            assert f"G1 G90 Z{down:.3f} F{speed}\n".encode() in controller.commands[before:]
+        else:
+            assert any(cmd.startswith(f"G1 Z{down:g}".encode()) for cmd in controller.commands[before:])
         w.advance.click()
         wait()
         assert w.result() == QtWidgets.QDialog.DialogCode.Accepted
@@ -158,13 +163,9 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
         assert datum.boot_mode == (mode or "zero") and manager.redetect.isVisible()
         assert panel.frame == origin
         def reinitialize(w):
-            assert w.height_controls.isVisible() and not w.choice.isVisible()
-            assert w.heading.text() == "校准落笔和抬笔高度"
-            before = len(controller.commands)
-            w.advance.click()
-            wait()
-            assert w.choice.isVisible() and not w.height_controls.isVisible()
-            assert len(controller.commands) == before
+            assert w.choice.isVisible() and w.heading.text() == "选择物理停靠点"
+            assert not any("试落笔" in b.text() or "保存笔高" in b.text()
+                           for b in w.findChildren(QtWidgets.QPushButton))
             w.cancel.click()
         visit(reinitialize)
         assert panel.datum_located and panel.profile.datum == datum

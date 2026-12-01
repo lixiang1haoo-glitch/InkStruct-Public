@@ -5,7 +5,7 @@ from datetime import datetime
 
 from PySide6 import QtCore, QtWidgets
 
-from ..plotter.grbl import MAX_WRITE_FEED, PenDrive
+from ..plotter.grbl import PenDrive
 from ..plotter.physical import WorkArea
 from ..plotter.profiles import DeviceProfile
 from ..settings_pages import label, scroll_page
@@ -103,8 +103,9 @@ class AddDeviceDialog(QtWidgets.QDialog):
         button.setText("添加待识别设备" if self.selection and self.selection[2] == "待识别设备" else "添加")
 
     def profile(self):
-        port, serial, _ = self.selection
-        return DeviceProfile.create(self.name.text().strip() or self.name.placeholderText(), port, serial)
+        port, serial, category = self.selection
+        profile = DeviceProfile.create(self.name.text().strip() or self.name.placeholderText(), port, serial)
+        return replace(profile, pen_drive=PenDrive(positive=category == "待识别设备"))
 
 
 class DeviceDialog(QtWidgets.QDialog):
@@ -161,29 +162,11 @@ class DeviceDialog(QtWidgets.QDialog):
         self.datum_reset = panel.button("重新恢复位置", panel.invalidate_datum)
         locate.addWidget(pair_widget((self.datum_park, self.datum_reset)))
         options.addWidget(locating)
-        self.pen_choice = QtWidgets.QComboBox()
-        self.pen_choice.setAccessibleName("当前笔具")
-        self.pen_choice.activated.connect(self.select_pen)
-        self.adjust_heights = panel.button("调整升降笔…", lambda: panel.open_initialization(self, heights_only=True))
-        options.addWidget(self.adjust_heights)
-        self.calibrate = panel.button("笔具试写…", self.calibrate_pen)
-        options.addWidget(pair_widget((self.pen_choice, self.calibrate)))
-
-        protocol = QtWidgets.QGroupBox("设备笔控")
+        protocol = QtWidgets.QGroupBox("设备回报格式")
         fields = QtWidgets.QFormLayout(protocol)
-        self.direction = QtWidgets.QComboBox()
-        self.direction.addItems(["Z 负向落笔（N1）", "Z 正向落笔"])
-        fields.addRow("落笔方向", self.direction)
         self.z_axis = QtWidgets.QComboBox()
         self.z_axis.addItems(["第三轴（X/Y/Z 或 X/Y/Z/A）", "末轴（X/Y/Y2/Z）"])
         fields.addRow("状态回包中的笔高", self.z_axis)
-        fields.addRow(label("落笔方向和回报轴按设备说明选择，断开串口后可修改。"))
-        self.writing_z_feed = QtWidgets.QSpinBox()
-        self.writing_z_feed.setRange(60, MAX_WRITE_FEED)
-        self.writing_z_feed.setSuffix(" mm/min")
-        self.writing_z_feed.setAccessibleName("书写升降笔速度")
-        fields.addRow("书写升降笔速度", self.writing_z_feed)
-        self.direction.activated.connect(self.update_default_z_feed)
         options.addWidget(protocol)
 
         limits = QtWidgets.QGroupBox("安全工作范围")
@@ -237,7 +220,6 @@ class DeviceDialog(QtWidgets.QDialog):
                     self.devices.setCurrentItem(item)
 
     def load(self):
-        self.speed_context = None
         self.range_context = None
         self.refresh()
 
@@ -293,18 +275,7 @@ class DeviceDialog(QtWidgets.QDialog):
         retained = bool(getattr(self.panel.worker, "retained_port", None))
         idle = self.panel.busy is None
         profile = self.panel.profile
-        if profile and getattr(self, "speed_context", None) != (profile.id, profile.job_z_feed):
-            self.speed_context = (profile.id, profile.job_z_feed)
-            self.writing_z_feed.setValue(profile.job_z_feed)
-        choices = ["设备默认"] + list(dict(profile.pen_heights)) if profile else []
-        if choices != [self.pen_choice.itemText(i) for i in range(self.pen_choice.count())]:
-            self.pen_choice.clear()
-            self.pen_choice.addItems(choices)
-        self.pen_choice.setCurrentIndex(choices.index(profile.active_pen) if profile and profile.active_pen else 0)
-        self.pen_choice.setEnabled(bool(profile and idle))
-        self.calibrate.setEnabled(bool(profile and connected and idle and self.panel.datum_located and self.panel.range_ready))
         trial = self.panel.dock_trial
-        self.adjust_heights.setEnabled(bool(profile and connected and idle and not trial and not self.panel.needs_control_probe))
         datum = profile.datum if profile and profile.datum and profile.datum.boot_mode else None
         located = self.panel.datum_located
         waiting = datum is not None and not located and not (trial and trial.mode)
@@ -314,7 +285,6 @@ class DeviceDialog(QtWidgets.QDialog):
                    self.panel.frame, area, profile.pen_drive if profile else None)
         if self.range_context != context:
             self.range_context = context
-            self.direction.setCurrentIndex(int(bool(profile and profile.pen_drive.positive)))
             self.z_axis.setCurrentIndex(int(bool(profile and profile.pen_drive.last_axis)))
             shown = area or (profile.area if profile and not datum else None)
             if shown is None and datum and datum.area and located:
@@ -349,7 +319,7 @@ class DeviceDialog(QtWidgets.QDialog):
         self.raise_button.setVisible(ready and not self.panel.pen_raised)
         self.datum_status.setText("停靠点已定位。" if located else "请恢复停靠点。" if datum else "设备尚未初始化。")
         if self.panel.needs_control_probe:
-            self.datum_status.setText("请先完成笔尖和点动识别。")
+            self.datum_status.setText("请在初始化向导中识别坐标单位。")
         self.datum_register.setText("重新初始化…" if datum else "开始初始化…")
         self.datum_register.setEnabled(ready and not trial)
         self.redetect.setVisible(datum is not None)
@@ -364,7 +334,6 @@ class DeviceDialog(QtWidgets.QDialog):
         self.rename_button.setEnabled(bool(profile and idle and not trial))
         self.remove_button.setEnabled(bool(profile and self.devices.isEnabled()))
         self.editor.setEnabled(idle and bool(profile) and not retained)
-        self.direction.setEnabled(not connected and not trial)
         self.z_axis.setEnabled(not connected and not trial)
         self.link.setEnabled(idle and bool(profile) and (not connected or self.panel.pen_raised))
         self.link.setText(self.panel.link_button.text())
@@ -398,21 +367,6 @@ class DeviceDialog(QtWidgets.QDialog):
         writer.finished.connect(self.error.setText)
         QtCore.QThreadPool.globalInstance().start(lambda: writer.save(path, text))
 
-    def select_pen(self, index):
-        try:
-            self.panel.save_profile(replace(self.panel.profile, active_pen=self.pen_choice.itemText(index) if index else ""))
-        except (OSError, ValueError) as error:
-            self.error.setText(str(error))
-            self.refresh()
-
-    def calibrate_pen(self):
-        from .pen_calibration import PenCalibration
-        dialog = PenCalibration(self.panel, self)
-        try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
-
     def toggle_connection(self):
         self.panel.toggle_connection()
 
@@ -427,23 +381,12 @@ class DeviceDialog(QtWidgets.QDialog):
                 spin.setValue(value)
         self.panel.capture_position(captured)
 
-    def update_default_z_feed(self, index):
-        profile = self.panel.profile
-        if profile and profile.writing_z_feed is None:
-            previous = PenDrive(not bool(index)).writing_z_feed
-            if self.writing_z_feed.value() == previous:
-                self.writing_z_feed.setValue(PenDrive(bool(index)).writing_z_feed)
-
     def save(self, *, confirm_range=False):
         try:
             old = self.panel.profile
             enabled = self.use_range.isChecked()
-            positive = bool(self.direction.currentIndex())
-            drive = old.pen_drive if old.pen_drive.positive == positive else PenDrive(positive)
-            drive = replace(drive, last_axis=bool(self.z_axis.currentIndex()))
-            speed = self.writing_z_feed.value()
-            saved_speed = None if old.writing_z_feed is None and speed == drive.writing_z_feed else speed
-            profile = replace(old, limit_area_enabled=enabled, pen_drive=drive, writing_z_feed=saved_speed)
+            drive = replace(old.pen_drive, last_axis=bool(self.z_axis.currentIndex()))
+            profile = replace(old, limit_area_enabled=enabled, pen_drive=drive)
             connected_frame = self.panel.connection_id is not None and (not old.datum or self.panel.datum_located)
             edited = tuple(spin.value() for spin in self.bounds) != self.original_bounds
             entering = enabled and not old.limit_area_enabled

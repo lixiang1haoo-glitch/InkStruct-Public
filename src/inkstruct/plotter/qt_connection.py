@@ -129,9 +129,6 @@ class N1Worker(QtCore.QThread):
         self.requests.put(("accept-control", (evidence,), None))
         self.needs_probe = False
 
-    def update_pen_drive(self, drive):
-        self.requests.put(("update-pen-drive", (drive,), None))
-
     def restore_idle_reference(self, xy):
         # Ordered ahead of any subsequent motion submitted by the GUI.
         self.requests.put(("restore-idle-reference", (xy,), None))
@@ -152,17 +149,6 @@ class N1Worker(QtCore.QThread):
                     if link and args[0] == self.measured_control:
                         self.drive = link.drive = args[0].drive
                     continue
-                if kind == "update-pen-drive":
-                    if link and not self.needs_probe and not self.retained_port:
-                        # A direction edit can put the current Z outside the new pen range.
-                        # Manual lift still checks a fresh reading against this last known position.
-                        status = link.last_status
-                        if status and status.state == "Idle" and status.position:
-                            z = status.position[2]
-                            if self.drive.accepts(z):
-                                link.last_test_z = z
-                        self.drive = link.drive = args[0]
-                    continue
                 if kind == "restore-idle-reference":
                     if link is not None and not self.retained_port:
                         link.referenced_idle_xy = args[0]
@@ -178,16 +164,10 @@ class N1Worker(QtCore.QThread):
                     drive = args[2] if len(args) > 2 else PenDrive()
                     detail = (f"{args[0]} · 115200 8N1 无流控 · Z落笔{'正向' if drive.positive else '负向'}"
                               f" · 四轴回报取第{4 if drive.last_axis else 3}轴为Z")
-                elif kind in {"height-down", "height-up", "probe-down", "probe-up"}:
-                    target, draft = args
-                    slot = "落笔" if kind.endswith("down") else "抬笔"
-                    detail = f"原地试笔 · {slot} · 目标 Z={target if kind.endswith('down') else draft.up:g} mm"
-                elif kind in {"pen", "calibrate-height"}:
-                    down = kind == "calibrate-height" or args[0]
+                elif kind == "pen":
+                    down = args[0]
                     slot = "落笔" if down else "抬笔"
-                    height = args[0] if kind == "calibrate-height" else self.drive.default
-                    if kind == "pen" and len(args) > 2:
-                        height = args[2]
+                    height = args[2] if len(args) > 2 else self.drive.default
                     detail = f"{slot} · 目标 Z={height if down else self.drive.up:g} mm"
                 self.trace.begin(kind, slot, detail)
                 try:
@@ -237,37 +217,14 @@ class N1Worker(QtCore.QThread):
                         self.retained_port = None
                     elif self.retained_port:
                         raise ValueError("请先重新读取设备状态。")
-                    elif kind in {"height-down", "height-up"}:
-                        height, draft_drive = args
-                        if self.needs_probe:
-                            raise ValueError("请先在初始化向导中识别设备。")
-                        link.drive = draft_drive
-                        try:
-                            result = link.set_pen(kind == "height-down", None, control, height=height,
-                                                  previous_drive=self.drive)
-                            if control.manual_reference_lost:
-                                raise MachineError("试笔时 XY 位置已变化，请恢复位置。")
-                        finally:
-                            link.drive = self.drive
-                    elif kind == "probe-down" or kind == "probe-up":
-                        self.measured_control = None
-                        draft_drive = args[1]
-                        link.drive = draft_drive
-                        try:
-                            result = link.probe_pen(kind == "probe-down", control, height=args[0])
-                        finally:
-                            link.drive = self.drive
                     elif kind == "probe-units":
-                        link.drive = args[1]
-                        try:
-                            result = link.probe_units(control, args[0])
-                        finally:
-                            link.drive = self.drive
+                        self.measured_control = None
+                        result = link.probe_units(control, args[0])
                         self.measured_control = ControlEvidence(link.firmware_report, link.declared_scale,
-                                                                link.mm_per_report_unit, args[1])
+                                                                link.mm_per_report_unit, self.drive)
                         self.mm_per_report_unit = link.mm_per_report_unit
                     elif (managed and self.needs_probe and kind not in {"pen", "position-read"}):
-                        raise ValueError("请在初始化向导中核对笔尖和点动。")
+                        raise ValueError("请在初始化向导中识别坐标单位。")
                     elif kind == "position-datum":
                         result = link.confirm_datum_position(control, retry_unstable=bool(args and args[0]))
                     elif kind.startswith("position"):
@@ -286,12 +243,6 @@ class N1Worker(QtCore.QThread):
                         target, area = args[:2]
                         feed = args[2] if len(args) == 3 else DEFAULT_WRITE_FEED
                         result = link.move_to(target, area, control, feed=feed)
-                    elif kind == "calibrate-height":
-                        height, area = args
-                        result = link.set_pen(True, area, control, height=height, manual=False)
-                    elif kind == "calibrate-line":
-                        page, area, feed, height = args
-                        result = link.run_page(page, area, control, feed=feed, height=height)
                     elif kind == "pen":
                         down, area = args[:2]
                         height = args[2] if len(args) >= 3 else self.drive.default
@@ -304,8 +255,13 @@ class N1Worker(QtCore.QThread):
                     elif kind == "touch":
                         result = link.touch(*args, control)
                     elif kind == "axis-trial":
-                        axes, area, feed, confirmed_area = args
-                        result = link.trial_axes(axes, area, feed, control, confirmed_area=confirmed_area)
+                        axes, area, feed, confirmed_area, height, z_feed = args
+                        writer = None
+                        if sys.platform == "win32":
+                            from .openink import write_page
+                            writer = write_page
+                        result = link.trial_axes(axes, area, feed, control, confirmed_area=confirmed_area,
+                                                 writer=writer, height=height, z_feed=z_feed)
                     elif kind in {"dry", "write"}:
                         page, area, feed, *settings = args
                         options = dict(settings[0]) if settings else {}

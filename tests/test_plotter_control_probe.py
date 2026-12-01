@@ -54,8 +54,6 @@ def test_report_scale_evidence_reconnect_and_ordinary_motion(declared, actual, p
     link.connect()
     assert not link.control_verified
     assert set(serial.commands) == {b"?", b"$$\n", b"$I\n"}
-    for down in (True, False):
-        link.probe_pen(down, control, height=drive.default)
     state = link.probe_units(control)
     assert state.position == pytest.approx((13., 24., 0.), abs=.014)
     assert link.mm_per_report_unit == actual
@@ -87,9 +85,8 @@ def test_com4_recorded_coordinates_lift_jitter_and_jog():
     serial.position[:2] = (2.581, -.081)
     link, control = GrblLink(serial), MotionControl()
     assert link.connect().position[:2] == pytest.approx((65.5574, -2.0574))
-    link.probe_pen(True, control, height=-1.6)
-    serial.jitter_on_lift = .006
-    link.probe_pen(False, control, height=-1.6)
+    serial.position[1] += .006
+    link.require_idle(control)
     assert link.native_status.position == pytest.approx((2.581, -.075, 0.))
     assert link.probe_units(control).position == pytest.approx((3.581, -.075, 0.))
     assert not any(cmd.startswith(b"G1 X") for cmd in serial.commands)
@@ -98,16 +95,14 @@ def test_com4_recorded_coordinates_lift_jitter_and_jog():
     assert serial.position[:2] == pytest.approx((3.581, -1.075), abs=.008)
 
 
-def test_ack_without_z_motion_cannot_enable_xy():
+def test_pen_down_cannot_start_unit_probe():
     serial = ProbeController(0, 1.)
-    serial.ignore_z = True
+    serial.position[2] = -1.6
     link, control = GrblLink(serial), MotionControl()
     link.connect()
-    with pytest.raises(ValueError, match="稳定坐标"):
-        link.probe_pen(True, control, height=-1.6)
-    with pytest.raises(ValueError, match="先在测试纸"):
+    with pytest.raises(ValueError, match="先抬笔"):
         link.probe_units(control)
-    assert not any(cmd.startswith(b"$J") for cmd in serial.commands)
+    assert not any(cmd.startswith((b"$J", b"G1 ")) for cmd in serial.commands)
 
 
 @pytest.mark.parametrize("failure", ["unsupported", "bad_distance", "range", "stop", "alarm"])
@@ -115,8 +110,6 @@ def test_no_absolute_fallback_on_inconclusive_or_failed_probe(failure):
     serial = ProbeController(1, 1.)
     link, control = GrblLink(serial), MotionControl()
     link.connect()
-    link.probe_pen(True, control, height=-1.6)
-    link.probe_pen(False, control, height=-1.6)
     area = None
     if failure == "unsupported":
         serial.reject_jog = True
@@ -142,8 +135,6 @@ def test_missing_unit_setting_uses_measured_unit_on_next_connect():
     link, control = GrblLink(serial), MotionControl()
     link.connect(commissioning=True)
     assert link.declared_scale is None
-    for down in (True, False):
-        link.probe_pen(down, control, height=-1.6)
     link.probe_units(control)
     proof = ControlEvidence(serial.firmware, None, 25.4, link.drive)
     serial.commands.clear()
@@ -154,7 +145,7 @@ def test_missing_unit_setting_uses_measured_unit_on_next_connect():
 
 
 @pytest.mark.parametrize("old_calibration", [False, True])
-def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_path, old_calibration):
+def test_unit_probe_cancellation_and_reopen_without_pen_calibration(tmp_path, old_calibration):
     from dataclasses import replace
     from inkstruct.plotter.profiles import DeviceDatum
     from time import monotonic, sleep
@@ -185,6 +176,8 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
     panel = make_panel()
     try:
         profile = DeviceProfile.create("笔控测试", "SIM", "test")
+        profile = replace(profile, pen_drive=PenDrive(True), pen_heights=(("old", 4.5),),
+                          active_pen="old", writing_z_feed=2340)
         if old_calibration:
             serial.unit_setting = "$13=0"
             profile = replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero"))
@@ -194,83 +187,21 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
         assert not panel.submit("device-jog", (1.,0.), None, 2500)
         wizard = InitializationDialog(panel, panel)
         wizard.show()
-        wizard.reverse.click()
-        assert not wizard.advance.isEnabled()
+        assert wizard.heading.text() == "识别坐标单位"
         assert not any(cmd.startswith((b"G1 ", b"$J=")) for cmd in serial.commands)
-        wizard.try_pen.click()
-        wait()
-        assert serial.position[2] == 4.
-        wizard.try_pen.click()
-        wait()
-        assert serial.position[2] == 0.
-        assert not any(cmd.startswith(b"$J=") for cmd in serial.commands)
-        wizard.reject()
+        wizard.cancel.click()
         assert panel.store.devices()[0].control_evidence is None
         wizard = InitializationDialog(panel, panel)
         wizard.show()
-        wizard.reverse.click()
-        wizard.up_z.setValue(.6)
-        wizard.down_z.setValue(4.5)
-        for button in (wizard.try_pen, wizard.try_pen, wizard.advance):
-            button.click()
-            wait()
-        assert wizard.probe_step == "confirm" and panel.store.devices()[0].control_evidence is None
         wizard.advance.click()
         wait()
-        assert panel.profile.pen_drive.positive and panel.profile.control_evidence.measured_scale == 1.
-        assert panel.profile.datum == profile.datum and not panel.datum_located
-        assert wizard.choice.isVisible() and not wizard.height_controls.isVisible()
-        wizard.reject()
-        # Independent tuning uses only Z and keeps the device calibration.
-        serial.commands.clear()
-        tuner = InitializationDialog(panel, panel, heights_only=True)
-        tuner.show()
-        plus = next(button for button in tuner.findChildren(QtWidgets.QPushButton)
-                    if button.accessibleName() == "增大落笔 Z 坐标")
-        plus.click()
-        assert tuner.down_z.value() == 4.6 and serial.commands == []
-        tuner.try_pen.click()
-        wait()
-        assert serial.position[2] == 4.6 and tuner.advance.isEnabled()
-        tuner.up_z.setValue(.8)
-        tuner.try_pen.click()
-        wait()
-        assert tuner.advance.isEnabled(), panel.report.text()
-        tuner.advance.click()
-        wait()
-        assert panel.profile.pen_drive.up == .8 and panel.profile.writing_height == 4.6
-        assert panel.profile.datum == profile.datum
-        assert not any(cmd.startswith((b"$J", b"G1 X")) for cmd in serial.commands)
-        # COM4 report: a valid 6/2 draft saves with no previous trial, or
-        # directly after a down trial while the toggle offers "试抬笔".
-        for test_down in (False, True):
-            tuner = InitializationDialog(panel, panel, heights_only=True)
-            tuner.show()
-            tuner.down_z.setValue(5.9)
-            tuner.up_z.setValue(2.)
-            tuner.down_z.setValue(6.)
-            serial.commands.clear()
-            if test_down:
-                tuner.try_pen.click()
-                wait()
-                assert tuner.try_pen.text() == "试抬笔" and serial.position[2] == 6.
-            saved_at = list(serial.commands)
-            assert saved_at == [] or test_down
-            assert tuner.advance.isEnabled()
-            tuner.advance.click()
-            wait()
-            assert tuner.result() == QtWidgets.QDialog.DialogCode.Accepted
-            saved = panel.store.devices()[0]
-            assert (saved.writing_height, saved.pen_drive.up) == (6., 2.)
-            assert saved.control_evidence.measured_scale == 1. and saved.datum == profile.datum
-            assert serial.commands == saved_at
-        tuner = InitializationDialog(panel, panel, heights_only=True)
-        tuner.show()
-        tuner.down_z.setValue(1.)
-        assert not tuner.advance.isEnabled()
-        assert "至少相隔" in tuner.instructions.text()
-        tuner.cancel.click()
-        assert panel.store.devices()[0].writing_height == 6.
+        saved = panel.store.devices()[0]
+        assert saved.control_evidence.measured_scale == 1.
+        assert saved.pen_drive == profile.pen_drive
+        assert (saved.active_pen, saved.writing_height, saved.job_z_feed) == ("old", 4.5, 2340)
+        assert panel.profile.datum == profile.datum and wizard.choice.isVisible()
+        assert not any(cmd.startswith(b"G1 ") for cmd in serial.commands)
+        wizard.cancel.click()
         panel.submit("disconnect")
         wait()
         panel.shutdown()
@@ -283,7 +214,7 @@ def test_cancel_missing_physical_pen_action_and_reopen_with_verified_device(tmp_
         assert set(serial.commands) == {b"?", b"$$\n", b"$I\n"}
         assert panel.submit("device-jog", (1.,0.), None, 1200)
         wait()
-        assert serial.position == [2., 0., 2.] and panel.worker.drive.positive
+        assert serial.position == [2., 0., 0.] and panel.worker.drive.positive
     finally:
         panel.shutdown()
         panel.close()

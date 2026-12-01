@@ -165,7 +165,7 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
     panel = MachinePanel(None, ports=lambda: [port],
                          worker_factory=lambda parent: N1Worker(parent, serial_factory=lambda _: serial))
     panel.set_workspace(tmp_path)
-    panel.save_profile(device())
+    panel.save_profile(replace(device(), pen_drive=PenDrive(True), writing_z_feed=2340))
     panel.confirm = lambda *_: True
     panel.show()
     def wait(predicate):
@@ -177,9 +177,9 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
     dialog = DeviceDialog(panel)
     try:
         dialog.show()
-        dialog.direction.setCurrentIndex(1)
+        labels = [button.text() for button in dialog.findChildren(QtWidgets.QPushButton)]
+        assert not any("调整升降笔" in text or "笔具试写" in text for text in labels)
         dialog.z_axis.setCurrentIndex(1)
-        dialog.writing_z_feed.setValue(2340)
         dialog.save_button.click()
         assert panel.store.devices()[0].job_z_feed == panel.profile.job_z_feed == 2340
         assert panel.profile.pen_drive == PenDrive(True, True)

@@ -18,7 +18,6 @@ def exercise(folder):
     from PySide6 import QtCore, QtTest, QtWidgets
     from inkstruct.editor.machine_alignment import AlignmentDialog
     from inkstruct.editor.machine_panel import MachinePanel
-    from inkstruct.editor.pen_calibration import PenCalibration
     from inkstruct.plotter.qt_connection import N1Worker
     from inkstruct.plotter.profiles import DeviceDatum, DeviceProfile, PageAlignment
     from inkstruct.scene.schema import LayoutSnapshot, Page, PaintOp
@@ -36,7 +35,7 @@ def exercise(folder):
                          ports=lambda: [SimpleNamespace(portName=lambda:"test")])
         p.set_workspace(folder)
         if not p.profile:
-            profile = DeviceProfile("id","N1","test")
+            profile = DeviceProfile("id","N1","test", pen_heights=(("试验笔", -.8),), active_pen="试验笔")
             p.save_profile(replace(mock.verified_profile(profile), datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")))
         p.confirm = lambda *_: True
         p.set_document(snap,0,True)
@@ -74,24 +73,6 @@ def exercise(folder):
         wait(p)
         assert p.job and p.registration.anchor == (5., 5.)
 
-        wizard = PenCalibration(p,p)
-        wizard.show()
-        wizard.name.setCurrentText("试验笔")
-        wizard.height.setValue(-.8)
-        wizard.touch.click()
-        wait(p)
-        assert mock.position[2] == -.8 and wizard.line.isEnabled()
-        wizard.line.click()
-        wait(p)
-        assert mock.position[2] == 0 and wizard.save.isEnabled()
-        wizard.save.click()
-        assert p.profile.writing_height == -.8
-        p.pen_button.click()
-        wait(p)
-        assert mock.position[2] == -.8
-        p.pen_button.click()
-        wait(p)
-        assert mock.position[2] == 0
         def accept_checked_region():
             box = app.activeModalWidget()
             assert isinstance(box, QtWidgets.QMessageBox)
