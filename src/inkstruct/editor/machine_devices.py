@@ -320,9 +320,14 @@ class DeviceDialog(QtWidgets.QDialog):
         self.range_confirm.setEnabled(ready)
         readable = ready and self.panel.pen_raised
         self.raise_button.setVisible(ready and not self.panel.pen_raised)
-        self.datum_status.setText("停靠点已定位。" if located else "请恢复停靠点。" if datum else "设备尚未初始化。")
+        status_text = "停靠点已定位。" if located else "请恢复停靠点。" if datum else "设备尚未初始化。"
         if self.panel.needs_control_probe:
-            self.datum_status.setText("请在初始化向导中识别坐标单位。")
+            status_text = "请在初始化向导中识别坐标单位。"
+        if connected and self.panel.pen_height_uncertain:
+            status_text += " · 笔高未确认"
+        elif connected and not self.panel.needs_control_probe:
+            status_text += " · 已抬笔" if self.panel.pen_raised else " · 已落笔"
+        self.datum_status.setText(status_text)
         self.datum_register.setText("重新初始化…" if datum else "开始初始化…")
         self.datum_register.setEnabled(ready and not trial)
         self.redetect.setVisible(datum is not None)
@@ -343,7 +348,7 @@ class DeviceDialog(QtWidgets.QDialog):
         self.z_axis.setEnabled(not connected and not trial)
         self.link.setEnabled(idle and bool(profile))
         self.link.setText(self.panel.link_button.text())
-        self.position.setText(self.panel.position_label.text())
+        self.position.setText(self.coordinate_text())
         self.error.setText(self.panel.report.text())
         self.stop.setVisible(self.panel.is_moving)
         self.stop.setEnabled(self.panel.stop_button.isEnabled())
@@ -351,6 +356,24 @@ class DeviceDialog(QtWidgets.QDialog):
         for button in self.record_buttons:
             button.setEnabled(ready and not waiting)
         self.save_button.setEnabled(idle and not retained and not trial)
+
+    def coordinate_text(self):
+        panel = self.panel
+        status = panel.device
+        if getattr(panel.worker, "retained_port", None):
+            return "串口已保留 · 待核对设备状态"
+        if status is None or status.position is None:
+            return "设备尚未连接" if status is None else "等待设备坐标"
+        x, y, z = status.native_position or status.position
+        if panel.needs_control_probe:
+            unit = "单位待核对"
+        else:
+            unit = "英寸" if status.native_position is not None else "mm"
+        lines = [f"设备上报坐标（{unit}）  X {x:.3f}    Y {y:.3f}    Z {z:.3f}"]
+        if panel.datum_located and not panel.needs_control_probe:
+            vx, vy = panel.profile.datum.to_body(status.position[:2], panel.frame)
+            lines.append(f"虚拟坐标（停靠点为零，mm）  X {vx:.3f}    Y {vy:.3f}")
+        return "\n".join(lines)
 
     def choose_log(self):
         chooser = QtWidgets.QFileDialog(self, "导出写字机通信日志")

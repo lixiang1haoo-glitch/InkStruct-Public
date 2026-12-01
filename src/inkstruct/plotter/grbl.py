@@ -137,6 +137,8 @@ class Status:
     position: tuple[float, float, float] | None
     offset: tuple[float, float, float] | None
     limits: str
+    # Preserve the controller's work coordinates when its report is converted to mm.
+    native_position: tuple[float, float, float] | None = field(default=None, compare=False, repr=False)
 
     def in_millimetres(self, scale):
         if scale is None or scale == 1.0:
@@ -148,7 +150,7 @@ class Status:
             if not all(math.isfinite(value) for value in result):
                 raise MachineError("设备坐标换算为毫米后不是有限数值。")
             return result
-        return Status(self.state, convert(self.position), convert(self.offset), self.limits)
+        return Status(self.state, convert(self.position), convert(self.offset), self.limits, self.position)
 
 
 def position_vector(value: str, last_axis=False):
