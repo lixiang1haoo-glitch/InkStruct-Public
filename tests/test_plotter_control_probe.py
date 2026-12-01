@@ -219,7 +219,8 @@ def test_unit_probe_cancellation_and_reopen_without_pen_calibration(tmp_path, ol
         panel.close()
 
 
-@pytest.mark.parametrize("drive", [PenDrive(up=-.3, down=-1.3), PenDrive(True, up=.7, down=4.2)])
+@pytest.mark.parametrize("drive", [PenDrive(up=-.3, down=-1.3), PenDrive(True, up=.7, down=4.2),
+                                   PenDrive(up=-1.57, down=-1.67), PenDrive(True, up=12., down=12.4)])
 def test_saved_height_across_write_travel_pause_and_parking(drive):
     from inkstruct.plotter.physical import PaperRegistration, WorkArea, position_page
     from test_plotter_machine import page_fixture

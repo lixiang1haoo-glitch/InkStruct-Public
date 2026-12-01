@@ -341,7 +341,7 @@ class DeviceDialog(QtWidgets.QDialog):
         self.remove_button.setEnabled(bool(profile and self.devices.isEnabled()))
         self.editor.setEnabled(idle and bool(profile) and not retained)
         self.z_axis.setEnabled(not connected and not trial)
-        self.link.setEnabled(idle and bool(profile) and (not connected or self.panel.pen_raised))
+        self.link.setEnabled(idle and bool(profile))
         self.link.setText(self.panel.link_button.text())
         self.position.setText(self.panel.position_label.text())
         self.error.setText(self.panel.report.text())

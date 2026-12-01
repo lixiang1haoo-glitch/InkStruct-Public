@@ -674,10 +674,9 @@ def test_preflight_rejects_out_of_bounds_before_any_motion():
     assert all(command in {b"?", b"$$\n", b"$I\n"} for command in serial.commands)
     with pytest.raises(ValueError, match="点动终点"):
         link.jog((-1, 0), WorkArea(0, 0, 15, 15), MotionControl())
-    serial.position[2] = -5
-    with pytest.raises(MachineError, match="升降笔范围"):
-        link.touch(WorkArea(0, 0, 15, 15), MotionControl())
     assert all(command in {b"?", b"$$\n", b"$I\n"} for command in serial.commands)
+    serial.position[2] = -5
+    assert link.touch(WorkArea(0, 0, 15, 15), MotionControl()).position == (0., 0., link.drive.up)
 
 
 def test_connect_reads_intermittent_work_offset_before_alignment():
@@ -936,7 +935,7 @@ try:
     assert p.nudge.isEnabled() and p.confirmed_area is None and not p.write_button.isEnabled()
 
     p.confirm = lambda *_: True
-    assert p.pen_button.isVisible() and not p.pen_raised and not p.link_button.isEnabled()
+    assert p.pen_button.isVisible() and not p.pen_raised and p.link_button.isEnabled()
     p.pen_button.click()
     wait_for(lambda: p.pen_raised and p.busy is None)
     assert p.pen_button.isVisible() and p.pen_button.text() == "落笔"

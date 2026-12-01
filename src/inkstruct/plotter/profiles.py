@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..resource_catalog import atomic_json, catalog_write
-from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, PEN_DOWN, ControlEvidence, PenDrive
+from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, ControlEvidence, PenDrive
 from .physical import PaperRegistration, WorkArea, machine_point
 
 
@@ -208,7 +208,7 @@ class DeviceProfile:
         if not isinstance(self.pen_drive, PenDrive):
             raise ValueError("笔控设置无效")
         heights = tuple((name, float(value)) for name, value in self.pen_heights)
-        if (any(not isinstance(name, str) or not name.strip() or not (PEN_DOWN <= value <= -.1 or .1 <= value <= 10.)
+        if (any(not isinstance(name, str) or not name.strip() or not math.isfinite(value)
                 for name, value in heights) or len(dict(heights)) != len(heights)
                 or (self.active_pen and self.active_pen not in dict(heights))):
             raise ValueError("笔具名称或标定高度无效。")

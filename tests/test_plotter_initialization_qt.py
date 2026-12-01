@@ -200,17 +200,23 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, mode, unstable
             assert "调整落笔和抬笔" in w.heading.text()
             assert w.lower_pen.isEnabled() and w.raise_pen.isEnabled()
             w.numeric.click()
-            w.value_z.setValue(.8 if w.positive else -.8)
+            w.value_z.setText("10.50" if w.positive else "-1.570")
             assert abs(controller.position[2]) < .01
             w.numeric_box.findChild(QtWidgets.QPushButton).click()
             wait()
+            w.z_down.click()
+            wait()
+            assert controller.position[2] == (10.6 if w.positive else -1.67)
             w.remember_down.click()
             wait()
+            w.line.click()
+            wait()
+            assert not w.fault and controller.position[2] == w.up
             w.raise_pen.click()
             wait()
             w.advance.click()
         visit(adjust_height, button=manager.adjust_height)
-        assert panel.store.devices()[0].datum == datum and abs(panel.profile.writing_height) == .8
+        assert panel.store.devices()[0].datum == datum and panel.profile.writing_height == (10.6 if panel.profile.pen_drive.positive else -1.67)
         def check_directions(w):
             assert w.direction_box.isVisible() and not w.choice.isVisible()
             w.nudge.buttons[(1, 0)].click()

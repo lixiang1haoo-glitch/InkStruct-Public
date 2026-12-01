@@ -78,7 +78,7 @@ class PenDrive:
         if type(self.positive) is not bool or type(self.last_axis) is not bool:
             raise ValueError("笔控设置无效")
 
-        if not self.accepts(self.up) or not self.accepts_down(self.default):
+        if not math.isfinite(self.up) or not self.accepts_down(self.default):
             raise ValueError("请核对升降笔坐标和方向，两点至少相隔 0.1 mm。")
 
     @property
@@ -91,11 +91,7 @@ class PenDrive:
 
     def accepts_down(self, height):
         gap = (height - self.up) if self.positive else (self.up - height)
-        return self.accepts(height) and gap >= .1 - 1e-9
-
-    def accepts(self, height, margin=0.):
-        low, high = PEN_DOWN, 10.
-        return low - margin <= height <= high + margin
+        return math.isfinite(height) and gap >= .1 - 1e-9
 
 
 @dataclass(frozen=True)
@@ -208,7 +204,7 @@ class MotionControl:
             if not self.accepting_manual or self.stop_requested.is_set():
                 return False
             if height is not None:
-                if not self.drive.accepts(height) or self.requested_height is not None:
+                if not math.isfinite(height) or self.requested_height is not None:
                     return False
                 self.requested_height = height
             self.pause_at_idle.set()
@@ -291,7 +287,6 @@ class GrblLink:
         self.paused_seconds = 0.0
         self.serial = serial
         self.drive = drive
-        self.last_test_z = None
         self.trace = trace
         self.phase = phase
         self.progress = progress
@@ -573,8 +568,8 @@ class GrblLink:
         if (check_reference and self.referenced_idle_xy is not None
                 and math.dist(status.position[:2], self.referenced_idle_xy) > XY_TOLERANCE_MM):
             raise MachineError("设备待机期间的笔位读数已变化，请重新连接并对准机身基准。")
-        if for_motion and not self.drive.accepts(status.position[2], Z_TOLERANCE_MM):
-            raise MachineError("Z 工作坐标超出升降笔范围，请在设备侧核对笔尖位置。")
+        if for_motion and not math.isfinite(status.position[2]):
+            raise MachineError("设备未报告有效的 Z 工作坐标。")
         return status
 
     def confirm_datum_position(self, control, *, retry_unstable=False):
@@ -816,12 +811,8 @@ class GrblLink:
         return fresh
 
     def change_height(self, state, target, control, *, manual=False, previous_drive=None):
-        if not self.drive.accepts(target):
-            raise ValueError("笔尖高度超出设备支持的范围。")
-        if not (self.drive.accepts(state.position[2], Z_TOLERANCE_MM)
-                or manual and previous_drive and previous_drive.accepts(state.position[2], Z_TOLERANCE_MM)
-                or manual and self.last_test_z is not None and abs(state.position[2] - self.last_test_z) <= Z_TOLERANCE_MM):
-            raise MachineError("当前 Z 坐标超出升降笔范围。")
+        if not math.isfinite(target):
+            raise ValueError("请输入有效的 Z 坐标。")
         self.pen(target, control)
         if manual:
             try:
@@ -851,7 +842,7 @@ class GrblLink:
         if not control.pause_at_idle.is_set():
             return state
         anchor = state.position[:2]
-        original_z = max(PEN_DOWN, min(10., state.position[2]))
+        original_z = state.position[2]
         state = self.verify_rest(control, state)
         self.phase("paused")
         self.pen_state(state)
@@ -903,7 +894,7 @@ class GrblLink:
             z_feed = self.drive.writing_z_feed
         validate_feed(z_feed)
         height = self.drive.default if height is None else height
-        if not self.drive.accepts(height) or not self.drive.accepts_down(height) or not 0 <= start <= len(page.strokes):
+        if not self.drive.accepts_down(height) or not 0 <= start <= len(page.strokes):
             raise ValueError('笔高或续写笔序无效。')
         segment_travel = segment_travel and not commissioning
         if state is None:
@@ -979,8 +970,8 @@ class GrblLink:
 
     def set_pen(self, down: bool, area: WorkArea | None, control: MotionControl, *, height=None, manual=True, previous_drive=None):
         height = self.drive.default if height is None else height
-        if not self.drive.accepts(height):
-            raise ValueError('笔尖高度超出设备支持的范围。')
+        if not math.isfinite(height):
+            raise ValueError('请输入有效的 Z 坐标。')
         state = self.require_idle(control, for_motion=not manual, check_reference=not manual)
         if manual:
             self.manual_xy(state, state, control)
@@ -991,7 +982,6 @@ class GrblLink:
         height = height if down else self.drive.up
         self.command("G21 G90 G94", control)
         result = self.change_height(state, height, control, manual=manual, previous_drive=previous_drive)
-        self.last_test_z = height if previous_drive is not None else None
         return result
 
     def touch(self, area: WorkArea | None, control: MotionControl):

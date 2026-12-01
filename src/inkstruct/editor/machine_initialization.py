@@ -1,7 +1,7 @@
 """Guided commissioning of one connected plotter."""
 from dataclasses import replace
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..plotter.grbl import PenDrive, Z_TOLERANCE_MM
 from .position_nudge import PositionNudge
@@ -91,10 +91,16 @@ class InitializationDialog(QtWidgets.QDialog):
         heights.addWidget(self.numeric)
         self.numeric_box = QtWidgets.QWidget()
         numeric = QtWidgets.QHBoxLayout(self.numeric_box)
-        self.value_z = field(panel.profile.pen_drive.up, low=-1.6, high=10)
-        self.value_z.setSuffix(" mm")
+        self.value_z = QtWidgets.QLineEdit()
+        self.value_z.setAccessibleName("目标 Z 坐标（mm）")
+        validator = QtGui.QDoubleValidator(self.value_z)
+        validator.setDecimals(3)
+        validator.setNotation(QtGui.QDoubleValidator.Notation.StandardNotation)
+        validator.setLocale(QtCore.QLocale.c())
+        self.value_z.setValidator(validator)
         numeric.addWidget(self.value_z)
-        numeric.addWidget(panel.button("移到此 Z", lambda: self.go_z(self.value_z.value())))
+        numeric.addWidget(label("mm"))
+        numeric.addWidget(panel.button("移到此 Z", self.move_to_input))
         heights.addWidget(self.numeric_box)
         self.numeric_box.hide()
         self.numeric.toggled.connect(self.numeric_box.setVisible)
@@ -226,6 +232,14 @@ class InitializationDialog(QtWidgets.QDialog):
         step = .1 if self.stage == "directions" else self.z_step.currentData()
         self.run("setup-z", (step if lift else -step) * sign, True, self.panel.control_profile.job_z_feed,
                  observe=self.stage == "directions" and lift and self.axis == 2)
+
+    def move_to_input(self):
+        if self.value_z.hasAcceptableInput():
+            target, ok = self.value_z.validator().locale().toDouble(self.value_z.text())
+            if ok:
+                self.go_z(target)
+                return
+        self.show_error("请输入有效的 Z 坐标，最多三位小数。")
 
     def go_z(self, target):
         if target is not None:
@@ -472,7 +486,7 @@ class InitializationDialog(QtWidgets.QDialog):
         self.direction_box.setEnabled(idle and connected)
         self.height_box.setEnabled(idle and connected)
         if connected and not self.value_z.hasFocus() and not self.numeric.isChecked():
-            self.value_z.setValue(panel.device.position[2])
+            self.value_z.setText(f"{panel.device.position[2]:.3f}")
         self.choice.setVisible(dock and not trial and not probing)
         self.calibration.setVisible(dock and calibrating)
         self.calibration.setEnabled(readable)

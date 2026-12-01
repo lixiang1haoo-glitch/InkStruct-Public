@@ -1,7 +1,7 @@
 """Exclusive plotter serial access, isolated from the GUI thread."""
 
 from datetime import datetime, timezone
-from math import dist
+from math import dist, isfinite
 from queue import Queue
 import sys
 from time import monotonic
@@ -263,8 +263,8 @@ class N1Worker(QtCore.QThread):
                         value, relative, feed = args
                         start = link.require_idle(control, check_reference=False)
                         target = round(start.position[2] + value, 3) if relative else value
-                        if not self.drive.accepts(target):
-                            raise ValueError("笔尖坐标超出可调范围。")
+                        if not isfinite(target):
+                            raise ValueError("请输入有效的 Z 坐标。")
                         result = (manual_pen(link, control, target, feed) if sys.platform == "win32" else
                                   link.set_pen(True, None, control, height=target))
                     elif kind == "setup-line":

@@ -1249,7 +1249,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.release_port_button.setEnabled(not busy)
         self.link_button.setText("清除旧队列并读取状态" if retained and getattr(self.worker, "queue_needs_clear", False) else "重新读取状态" if retained else "断开" if connected else "连接")
         self.link_button.setEnabled(not busy and
-                                    (retained or (self.pen_raised if connected else self.available_port() is not None)))
+                                    (retained or connected or self.available_port() is not None))
         needs_datum = connected and not self.datum_located
         self.confirm_range_button.setVisible(bool(connected and (needs_datum or not self.range_ready)))
         self.confirm_range_button.setText("初始化或恢复停靠点…" if needs_datum else "确认工作范围…")
@@ -1365,7 +1365,7 @@ class MachinePanel(QtWidgets.QWidget):
                 self.message(str(error), error=True)
                 return False
         if kind == "disconnect":
-            self.datum_located_before_disconnect = self.datum_located
+            self.datum_located_before_disconnect = self.datum_located and self.pen_raised
         area = self.confirmed_area
         if kind in {"device-jog", "jog"}:
             if self.profile is None or self.device is None:
@@ -1953,12 +1953,10 @@ class MachinePanel(QtWidgets.QWidget):
             return "请先完成或停止当前写字机作业。"
         if self.busy is not None:
             return "请等待写字机完成设备操作。"
-        if self.device is not None and not self.pen_raised:
-            return "请先抬起笔尖，再关闭应用。"
         return ""
 
     def shutdown(self):
-        closing_profile, closing_frame = self.profile, self.frame if self.datum_located and not self.busy else None
+        closing_profile, closing_frame = self.profile, self.frame if self.datum_located and self.pen_raised and not self.busy else None
         self.closing = True
         self.shutting_down.emit()
         for work in (self.estimate_work, self.session_work, self.placement_work):
