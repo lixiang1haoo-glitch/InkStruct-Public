@@ -776,6 +776,10 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             self.update_actions()
             self.choose_exchange_subset(result)
             return
+        if isinstance(result, dict) and "gfont_export" in result:
+            self.update_actions()
+            self.choose_gfont_destination(result["gfont_export"])
+            return
         target = result.get("path") if isinstance(result, dict) else None
         if isinstance(result, dict) and result.get('default_ready'):
             try:
@@ -1079,14 +1083,19 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         except ValueError:
             return
         summary = self.metadata_for(source)
+        gfont = 'GFont 笔迹字体（.gfont）'
         if summary and summary["manifest"]["package_kind"] == "exchange":
-            kind = "统一字库 v1"
+            options = ['统一字库 v1', gfont]
         else:
-            options = ['用户版', '完整副本（保留原包类型）', '通用 v1 副本（选择候选）']
-            kind, ok = QtWidgets.QInputDialog.getItem(self, '导出字体包', '用户版用于排版与分享；完整副本保留原包的全部来源资料。',
-                                                     options, 0, False)
-            if not ok:
-                return
+            options = ['用户版', '完整副本（保留原包类型）', '通用 v1 副本（选择候选）', gfont]
+        kind, ok = QtWidgets.QInputDialog.getItem(self, '导出字体包', '选择导出格式',
+                                                 options, 0, False)
+        if not ok:
+            return
+        if kind == gfont:
+            from .gfont_export import plan_export
+            self.submit(lambda _: {"gfont_export": plan_export(source)})
+            return
         if kind == '通用 v1 副本（选择候选）':
             from .subset_ui import subset_choices
             self.submit(lambda _: subset_choices(source))
@@ -1111,6 +1120,43 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             self.submit(
                 export
             )
+
+    def choose_gfont_destination(self, plan):
+        from .gfont_export import export_gfonts
+
+        if not plan.eligible:
+            self.failed("此字体没有能写入 GFont 的字符。")
+            return
+        if plan.skipped:
+            confirm = QtWidgets.QMessageBox(self)
+            confirm.setWindowTitle("确认跳过 GFont 不支持的字符")
+            confirm.setText(f"有 {len(plan.skipped)} 个字符无法写入 GFont。是否跳过并继续导出？")
+            confirm.setDetailedText("\n".join(f"{char}  U+{ord(char):04X}" for char in plan.skipped))
+            confirm.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel)
+            confirm.button(QtWidgets.QMessageBox.StandardButton.Yes).setText("跳过并继续")
+            confirm.setDefaultButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+            if confirm.exec() != QtWidgets.QMessageBox.StandardButton.Yes:
+                self.set_progress("已取消导出。")
+                return
+        name = "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in plan.name)
+        stem = (name[:70].strip(" .") or "InkStruct") + "-GFont"
+        if plan.count == 1:
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "导出 GFont", stem + ".gfont", "GFont 笔迹字体 (*.gfont)")
+            target = Path(path) if path else None
+            if target and target.suffix.lower() != ".gfont":
+                target = target.with_name(target.name + ".gfont")
+        else:
+            path = QtWidgets.QFileDialog.getExistingDirectory(self, f"选择 {plan.count} 套 GFont 字体的输出目录")
+            target = Path(path) / stem if path else None
+        if not target:
+            self.set_progress("已取消导出。")
+            return
+
+        def export(progress):
+            count, characters = export_gfonts(plan, target, progress)
+            skipped = f" · 已跳过 {len(plan.skipped)} 字" if plan.skipped else ""
+            return f"已导出 GFont · {count} 套 · 每套 {characters} 字{skipped}\n{target}"
+        self.submit(export)
 
     def choose_exchange_subset(self, result):
         from .subset_ui import SubsetDialog

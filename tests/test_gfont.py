@@ -11,7 +11,8 @@ from inkstruct.document.editing import SourceSession
 from inkstruct.document.markdown import parse_markdown
 from inkstruct.fonts import exchange_codec as codec
 from inkstruct.fonts.core import FontPackage
-from inkstruct.fonts.gfont import import_gfonts
+from inkstruct.fonts.gfont import decode_strokes, import_gfonts, read_glyphs
+from inkstruct.fonts.gfont_export import export_gfonts, plan_export, write_gfont
 from inkstruct.layout.blocks import layout_markdown
 from inkstruct.plotter.adapters import plan_from_snapshot
 from inkstruct.plotter.svg import page_svg
@@ -82,6 +83,108 @@ def test_union_order_boundaries_and_distinct_coordinates(tmp_path):
     merged = load([a, a, b], tmp_path / "merged", True)
     font = FontPackage(merged["path"])
     assert {ch: len(ids) for ch, ids in font.pools.items()} == {"一": 2, "。": 2, "g": 2, "A": 1}
+
+
+def test_gfont_export_preserves_coordinates_and_strokes(tmp_path):
+    dot = glyph("。", [(10, -5)], [0])
+    original = source(tmp_path / "original.gfont", changes={"。": dot})
+    font = FontPackage(load([original], tmp_path / "library")["path"])
+    destination = tmp_path / "export.gfont"
+    write_gfont(destination, "笔迹 🎨", font.glyphs())
+    size, count, records = read_glyphs(destination)
+    assert (size, count) == (650, 3)
+    assert records == read_glyphs(original)[2]
+    output = destination.read_bytes()
+    with pytest.raises(FileExistsError):
+        write_gfont(destination, "其他名称", font.glyphs())
+    assert destination.read_bytes() == output
+
+
+def test_gfont_export_rejects_two_shapes_of_the_same_character(tmp_path):
+    original = source(tmp_path / "original.gfont")
+    font = FontPackage(load([original], tmp_path / "library")["path"])
+    first = next(font.glyphs())
+    destination = tmp_path / "export.gfont"
+    with pytest.raises(ValueError, match="只能保存"):
+        write_gfont(destination, "笔迹", [first, first])
+    assert not destination.exists()
+
+
+def test_gfont_export_splits_and_lists_unsupported_characters(tmp_path):
+    first = source(tmp_path / "first.gfont")
+    other = glyph("g", [(-10, -150), (20, 50)], [0, 1])
+    second = source(tmp_path / "second.gfont", changes={"g": other})
+    original = load([first, second], tmp_path / "library", True)["path"]
+    extended = tmp_path / "source.inkfont"
+    with ZipFile(original) as archive, ZipFile(extended, "x") as edited:
+        manifest = codec.decode(archive.read("manifest.json"))
+        index = codec.decode(archive.read("index.json"))
+        member = "glyphs/" + "a" * 48 + ".json"
+        index["𠮷"] = ["a" * 48]
+        for info in archive.infolist():
+            if info.filename not in {"index.json", "manifest.json"}:
+                edited.writestr(info, archive.read(info))
+        for name, data in (("index.json", index), (member, {"strokes": [[[0, 0]]]})):
+            raw = codec.encode(data)
+            manifest["members"][name] = {"bytes": len(raw), "sha256": codec.digest(raw)}
+            edited.writestr(name, raw)
+        edited.writestr("manifest.json", codec.encode(manifest))
+
+    plan = plan_export(extended)
+    assert plan.count == 2 and plan.skipped == ("𠮷",)
+    target = tmp_path / "exported"
+    assert export_gfonts(plan, target, lambda _: None) == (2, 3)
+    outputs = sorted(target.glob("*.gfont"))
+    assert [p.name for p in outputs] == ["exported-01.gfont", "exported-02.gfont"]
+    for actual, expected in zip(outputs, (first, second), strict=True):
+        assert read_glyphs(actual)[2] == read_glyphs(expected)[2]
+    with pytest.raises(FileExistsError):
+        export_gfonts(plan, target, lambda _: None)
+
+
+def test_gfont_export_from_font_library(tmp_path, monkeypatch):
+    from PySide6 import QtCore, QtTest, QtWidgets
+    from inkstruct.fonts.ui import FontLibrary
+
+    original = source(tmp_path / "original.gfont")
+    root = tmp_path / "fonts"
+    loaded = Path(load([original], root)["path"])
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = FontLibrary(root)
+    target = tmp_path / "export"
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getItem", lambda *args: (args[3][-1], True))
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *args: (str(target), ""))
+    timeout = QtCore.QDeadlineTimer(5000)
+    while window.metadata_for(loaded) is None and not timeout.hasExpired():
+        QtTest.QTest.qWait(10)
+    window.list.setCurrentRow(0)
+    assert window.selected() == loaded and window.export_button.isEnabled()
+    window.export_button.click()
+    timeout = QtCore.QDeadlineTimer(5000)
+    while window.job is not None and not timeout.hasExpired():
+        QtTest.QTest.qWait(10)
+    assert window.job is None and "已导出 GFont" in window.last_result
+    assert read_glyphs(target.with_suffix(".gfont"))[2] == read_glyphs(original)[2]
+    window.close()
+
+
+def test_gfont_export_uses_legacy_baseline(tmp_path):
+    from inkstruct.fonts.importer import build_font
+    from test_font_packages import recorded
+
+    original = tmp_path / "legacy.inkfont"
+    build_font(original, writer="fixture", name="笔迹", symbols=recorded(tmp_path))
+    plan = plan_export(original)
+    legacy = next(plan.font.glyphs("A"))
+    assert legacy.metrics.baseline != 0
+    target = tmp_path / "variants"
+    assert export_gfonts(plan, target, lambda _: None) == (2, 1)
+    raw = read_glyphs(target / "variants-01.gfont")[2]["A"]
+    strokes = decode_strokes(*raw, 470)
+    assert len(strokes) == len(legacy.strokes)
+    for actual, expected in zip(strokes, legacy.strokes, strict=True):
+        assert [value for point in actual for value in point] == pytest.approx(
+            [value for x, y in expected for value in (x, y - legacy.metrics.baseline)])
 
 
 def test_corrupt_batch_preserves_library(tmp_path):

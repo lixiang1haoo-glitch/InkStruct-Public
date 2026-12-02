@@ -1282,6 +1282,8 @@ def verify_plotter_controls(panel, out):
 
 def verify_exchange_import(library, source, wait):
     original_picker = QtWidgets.QFileDialog.getOpenFileNames
+    original_save = QtWidgets.QFileDialog.getSaveFileName
+    original_format = QtWidgets.QInputDialog.getItem
 
     def import_via_button(path):
         QtWidgets.QFileDialog.getOpenFileNames = lambda *args, **kwargs: ([str(path)], "")
@@ -1295,6 +1297,7 @@ def verify_exchange_import(library, source, wait):
     try:
         from struct import pack
         from tempfile import TemporaryDirectory
+        from inkstruct.fonts.gfont import read_glyphs
 
         with TemporaryDirectory() as temp:
             gfont = Path(temp) / "synthetic.gfont"
@@ -1304,6 +1307,13 @@ def verify_exchange_import(library, source, wait):
             imported = import_via_button(gfont)
             horizontal, = FontPackage(imported["path"]).glyphs()
             assert horizontal.character == "一" and horizontal.strokes == (((0., -.5), (1., -.5)),)
+            exported = Path(temp) / "exported.gfont"
+            QtWidgets.QInputDialog.getItem = lambda *args: (args[3][-1], True)
+            QtWidgets.QFileDialog.getSaveFileName = lambda *args: (str(exported), "")
+            library.export_button.click()
+            assert library.job is not None
+            wait(lambda: library.job is None)
+            assert read_glyphs(exported) == read_glyphs(gfont)
         result = import_via_button(source)
         active = Path(result["path"])
         if result["migration"]:
@@ -1335,9 +1345,11 @@ def verify_exchange_import(library, source, wait):
             finally:
                 timer.stop()
         return {"migrated": bool(result["migration"]), "candidates": len(package.records),
-                "native_reimport": True, "gfont_import": True, "local_import": bool(confirmed)}
+                "native_reimport": True, "gfont_import": True, "gfont_export": True, "local_import": bool(confirmed)}
     finally:
         QtWidgets.QFileDialog.getOpenFileNames = original_picker
+        QtWidgets.QFileDialog.getSaveFileName = original_save
+        QtWidgets.QInputDialog.getItem = original_format
 
 
 def verify_windows_style(window, app, out, wait, font_path=None):

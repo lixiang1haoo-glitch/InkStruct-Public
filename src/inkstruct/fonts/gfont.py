@@ -10,6 +10,10 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 from . import exchange_codec as codec
 
 
+REFERENCE_SIZE = 650
+UNITS_PER_EM = 470.0
+
+
 def checked(condition, reason):
     if not condition:
         raise ValueError(reason)
@@ -139,7 +143,7 @@ def convert(paths, destination, progress):
                     notices.append(f"{path.name} 声明 {declared} 字，实际字形目录有 {len(glyphs)} 字")
                 # GFont's origin is at the baseline, horizontally centered.
                 # Our GFont exporter uses 470 stroke units at reference size 650.
-                units = size * (470 / 650)
+                units = size * (UNITS_PER_EM / REFERENCE_SIZE)
                 usable = False
                 for number, (char, (coords, ops)) in enumerate(glyphs.items()):
                     if number % 500 == 0:
