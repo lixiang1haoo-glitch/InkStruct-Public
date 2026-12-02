@@ -1310,6 +1310,12 @@ def verify_exchange_import(library, source, wait):
             exported = Path(temp) / "exported.gfont"
             QtWidgets.QInputDialog.getItem = lambda *args: (args[3][-1], True)
             QtWidgets.QFileDialog.getSaveFileName = lambda *args: (str(exported), "")
+            imported_path = Path(imported["path"])
+            wait(lambda: library.metadata_for(imported_path) is not None)
+            row = next(i for i in range(library.list.count())
+                       if library.list.item(i).data(QtCore.Qt.ItemDataRole.UserRole) == str(imported_path))
+            library.list.setCurrentRow(row)
+            assert library.selected() == imported_path and library.export_button.isEnabled()
             library.export_button.click()
             assert library.job is not None
             wait(lambda: library.job is None)
