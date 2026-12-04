@@ -16,7 +16,9 @@ from ..document.limits import validate_snapshot
 from ..scene.schema import LayoutSnapshot
 from .preview_paths import simplify_stroke, tolerance_squared
 
-PREVIEW_VERSION = "page-svg-preview-v1"
+PREVIEW_VERSION = "page-svg-preview-v2"
+DEBUG_NOTICE = "调试预览 · 尚不可正式导出"
+RASTER_NOTICE = "位图参考页 · 暂不可用于写字机"
 
 
 @dataclass(frozen=True)
@@ -43,7 +45,7 @@ def preview_key(snapshot, page_index, *, debug=False):
 def _export_gate(snapshot: LayoutSnapshot, debug: bool, *, cancelled=None) -> None:
     validate_snapshot(snapshot, cancelled=cancelled)
     if not snapshot.exportable and not debug:
-        raise ValueError("Unresolved document errors block finished export")
+        raise ValueError("文档还有待处理的问题，暂不可正式导出。")
 
 
 def page_svg(snapshot: LayoutSnapshot, page_index: int, *, debug: bool = False) -> str:
@@ -116,7 +118,7 @@ def _draw_svg(page, *, tolerance_sq=None, cancelled=None, reference_notice=True)
             )
     if page.images and reference_notice:
         lines.append(
-            '<text x="2" y="4" font-size="2.3" fill="#9a3412">RASTER REFERENCE PAGE - NOT PLOTTER READY</text>'
+            f'<text x="2" y="4" font-size="2.3" fill="#9a3412">{RASTER_NOTICE}</text>'
         )
     for op in page.strokes:
         check_cancel(cancelled)
@@ -139,7 +141,7 @@ def _draw_svg(page, *, tolerance_sq=None, cancelled=None, reference_notice=True)
     if page.debug:
         lines.append(
             '<text x="2" y="4" font-size="3" fill="#dc2626">'
-            "DEBUG PREVIEW - NOT A FINISHED EXPORT</text>"
+            f"{DEBUG_NOTICE}</text>"
         )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -191,11 +193,25 @@ def page_png(snapshot: LayoutSnapshot, page_index: int, *, dpi: float = 144, deb
         radius = stroke_width / 2
         for x, y in points:
             draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=op.color)
-    if debug:
-        draw.text((8, 8), "DEBUG PREVIEW - NOT A FINISHED EXPORT", fill="#dc2626")
-    elif page.images and reference_notice:
-        draw.text((8, 8), "RASTER REFERENCE PAGE - NOT PLOTTER READY", fill="#9a3412")
+    if debug or (page.images and reference_notice):
+        _draw_png_notice(draw, DEBUG_NOTICE if debug else RASTER_NOTICE,
+                         "#dc2626" if debug else "#9a3412", dpi)
     return image
+
+
+def _draw_png_notice(draw, text, color, dpi):
+    from PIL import ImageFont
+
+    size = max(12, round(dpi * 2.8 / 25.4))
+    for name in ("msyh.ttc", "simsun.ttc", "/System/Library/Fonts/PingFang.ttc",
+                 "NotoSansCJK-Regular.ttc", "wqy-zenhei.ttc"):
+        try:
+            font = ImageFont.truetype(name, size)
+        except OSError:
+            continue
+        draw.text((8, 8), text, font=font, fill=color)
+        return
+    raise ValueError("缺少可绘制中文提示的系统字体，无法导出预览图。")
 
 
 def export_pages(

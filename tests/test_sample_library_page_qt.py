@@ -42,7 +42,7 @@ def test_capture_shortcut_and_sample_page_exchange(tmp_path):
         resources = window.shell_sidebar.layout()
         assert [item.widget().text() for n in range(resources.count())
                 if isinstance((item := resources.itemAt(n)).widget(), QtWidgets.QToolButton)] == [
-                    '采集', '生成', '排版', '样本库', '字体库', '模板库', '设置']
+                    '采集', '生成', '排版', '绘图', '样本库', '字体库', '模板库', '设置']
 
         def wait(condition):
             deadline = monotonic() + 15

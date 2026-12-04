@@ -18,7 +18,6 @@ def exercise(folder):
     from PySide6 import QtCore, QtTest, QtWidgets
     from inkstruct.editor.machine_alignment import AlignmentDialog
     from inkstruct.editor.machine_panel import MachinePanel
-    from inkstruct.editor.pen_calibration import PenCalibration
     from inkstruct.plotter.qt_connection import N1Worker
     from inkstruct.plotter.profiles import DeviceDatum, DeviceProfile, PageAlignment
     from inkstruct.scene.schema import LayoutSnapshot, Page, PaintOp
@@ -36,14 +35,15 @@ def exercise(folder):
                          ports=lambda: [SimpleNamespace(portName=lambda:"test")])
         p.set_workspace(folder)
         if not p.profile:
-            profile = DeviceProfile("id","N1","test")
-            p.save_profile(replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")))
+            profile = DeviceProfile("id","N1","test", pen_heights=(("试验笔", -.8),), active_pen="试验笔")
+            p.save_profile(replace(mock.verified_profile(profile), datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")))
         p.confirm = lambda *_: True
         p.set_document(snap,0,True)
         p.show()
         p.refresh_ports()
         p.link_button.click()
         wait(p)
+        p.confirm_physical_dock()
         wait(p)
         return p
     def wait(p):
@@ -74,24 +74,6 @@ def exercise(folder):
         wait(p)
         assert p.job and p.registration.anchor == (5., 5.)
 
-        wizard = PenCalibration(p,p)
-        wizard.show()
-        wizard.name.setCurrentText("试验笔")
-        wizard.height.setValue(-.8)
-        wizard.touch.click()
-        wait(p)
-        assert mock.position[2] == -.8 and wizard.line.isEnabled()
-        wizard.line.click()
-        wait(p)
-        assert mock.position[2] == 0 and wizard.save.isEnabled()
-        wizard.save.click()
-        assert p.profile.writing_height == -.8
-        p.pen_button.click()
-        wait(p)
-        assert mock.position[2] == -.8
-        p.pen_button.click()
-        wait(p)
-        assert mock.position[2] == 0
         def accept_checked_region():
             box = app.activeModalWidget()
             assert isinstance(box, QtWidgets.QMessageBox)
@@ -113,10 +95,16 @@ def exercise(folder):
         p.worker.submit = capture_area
         del p.confirm
         QtCore.QTimer.singleShot(0, accept_checked_region)
-        def stop_mid(done,total):
-            if done == total//2 - 1:
-                p.finish_stroke.click()
-        p.worker.progress.connect(stop_mid)
+        # A controller can buffer this entire tiny page before its first status poll.
+        # Click while stroke three is being submitted, independently of confirmed progress.
+        lowerings = []
+        def stop_mid(command):
+            if command.startswith(b"G1 G90 Z-"):
+                lowerings.append(command)
+                if len(lowerings) == 3:
+                    QtCore.QMetaObject.invokeMethod(p.finish_stroke, "click", QtCore.Qt.ConnectionType.QueuedConnection)
+                    sleep(.02)
+        mock.on_write = stop_mid
         p.preview_button.click()
         assert p.preview_enabled
         p.write_button.click()
@@ -141,12 +129,16 @@ def exercise(folder):
         assert p.write_button.isEnabled() and p.job.registration.origin == (0., 0.)
         p.confirm=lambda *_:True
         def estimated():
-            return p.estimate_label.text().startswith("本页预计剩余")
+            return "预计剩余时间" in p.estimate_label.text()
         end = monotonic() + 5
         while not estimated() and monotonic() < end:
             app.processEvents()
             sleep(.003)
-        assert estimated() and f"剩余抬笔 {8-done} 次" in p.route_stats.text()
+        from inkstruct.plotter.write_session import lengths
+        assert estimated() and p.route_stats.text().endswith(
+            f"剩余书写距离 {lengths(p.paper_page.strokes[done:])[1]:.1f} mm")
+        previous_seconds = p.journal.elapsed()
+        assert previous_seconds > 0
         seen = []
         p.worker.progress.connect(lambda current, total: seen.append((current, p.base_estimate)))
         p.write_button.click()
@@ -154,8 +146,11 @@ def exercise(folder):
         assert [current for current, _ in seen] == list(range(done+1, 9))
         values = [seconds for _, seconds in seen]
         assert all(a > b for a,b in zip(values, values[1:])) and values[-1] == 0
-        assert p.estimate_label.text() == "本页预计剩余 0 分 0 秒"
-        assert mock.commands.count(b"G1 Z-0.8 F5000\n") == 8-done
+        assert p.estimate_label.text().endswith("预计剩余时间 0 分 0 秒")
+        assert p.route_stats.text().endswith("剩余书写距离 0.0 mm")
+        import json
+        assert json.loads(p.journal.path.read_bytes())["elapsed_seconds"] >= previous_seconds
+        assert mock.commands.count(b"G1 G90 Z-0.800 F5000\n") == 8-done
         assert p.journal.read() == (8, False) and p.timing_path.exists()
         assert mock.position == [0., 0., 0.] and "可以取纸" in p.report.text()
 

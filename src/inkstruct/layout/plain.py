@@ -59,7 +59,7 @@ def _measure(document: Document, provider: GlyphProvider):
             diagnostics.append(
                 Diagnostic(
                     "unsupported-cluster",
-                    f"This text cluster/script is not supported: {o.text!r}",
+                    f"不支持这种字符组合或文字系统：{o.text!r}",
                     o.span,
                 )
             )
@@ -73,7 +73,7 @@ def _measure(document: Document, provider: GlyphProvider):
             diagnostics.append(
                 Diagnostic(
                     "asset-" + status,
-                    provider.failures.get(o.text, f"No trajectory asset for {o.text!r}"),
+                    provider.failures.get(o.text, f"缺少笔迹资源：{o.text!r}"),
                     o.span,
                 )
             )
@@ -121,7 +121,7 @@ def layout_document(
     margin, radius = profile.margin_mm, style.stroke_width_mm / 2
     width = profile.width_mm - 2 * margin - 2 * radius
     if width <= 0:
-        raise ValueError("The brush leaves no usable page width")
+        raise ValueError("笔宽过大，页面没有可用宽度")
     page_fragments: list[list[Fragment]] = [[]]
     page_ops: list[list[PaintOp]] = [[]]
     y, line_index, lines_on_page = margin, 0, 0
@@ -143,13 +143,13 @@ def layout_document(
             if height > profile.height_mm - 2 * margin + 1e-9:
                 diagnostics.append(
                     Diagnostic(
-                        "line-height-overflow", "The line is taller than an empty page", span
+                        "line-height-overflow", "整行超出空白页面的可用高度", span
                     )
                 )
             if sum(m.advance for m in line) > width + 1e-9:
                 diagnostics.append(
                     Diagnostic(
-                        "line-width-overflow", "An unbreakable run exceeds the content width", span
+                        "line-width-overflow", "无法拆分的内容超出正文宽度", span
                     )
                 )
             visible = [m for m in line if m.occurrence.text not in BREAKS + SPACES]
@@ -186,7 +186,7 @@ def layout_document(
                     ):
                         diagnostics.append(
                             Diagnostic(
-                                "ink-overflow", "Ink extends outside the page content area", o.span
+                                "ink-overflow", "笔迹超出页面正文区域", o.span
                             )
                         )
                     for stroke in asset.strokes:

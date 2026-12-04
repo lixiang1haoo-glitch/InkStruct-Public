@@ -155,7 +155,7 @@ def measure_runs(
         elif run.kind == "unsupported":
             status = "unsupported"
             diagnostics.append(
-                Diagnostic("unsupported-inline", "Inline layout is not implemented", o.span)
+                Diagnostic("unsupported-inline", "暂不支持这种行内内容", o.span)
             )
         else:
             try:

@@ -17,14 +17,15 @@ app=QtWidgets.QApplication([])
 root=Path(sys.argv[1])
 source=root/'original.inkfont'
 build_font(source,writer='fixture',name='test',symbols=recorded(root))
+source_bytes=source.read_bytes()
 w=ui.FontLibrary(root/'library');w.show();app.processEvents()
-QtWidgets.QFileDialog.getOpenFileName=lambda *a,**k:(str(source),'')
+QtWidgets.QFileDialog.getOpenFileNames=lambda *a,**k:([str(source)],'')
 errors=[]
 QtWidgets.QMessageBox.warning=lambda *a:errors.append(str(a[-1]))
 original=ui.FontPackage
 def forbidden(*a,**k):raise AssertionError('Main thread re-read imported metadata')
 ui.FontPackage=forbidden
-w.import_font()
+w.import_button.click()
 def wait():
     end=time.monotonic()+15
     while w.job is not None and time.monotonic()<end:
@@ -34,21 +35,30 @@ def wait():
 wait()
 assert not errors,errors
 assert w.list.count()==1 and '字体已导入' in w.progress.text()
-assert w.selected().read_bytes()==source.read_bytes()
+destination=w.selected()
+assert destination==Path(w.last_result['path']) and destination.parent==w.root
+assert Path(w.last_result['original_path']).read_bytes()==source_bytes==source.read_bytes()
+from inkstruct.fonts.core import exchange_manifest
+converted=original(destination)
+assert exchange_manifest(converted.manifest)
+assert {g.character for g in converted.glyphs()}=={'A'}
+assert converted.verify()['candidates']==2
 assert len(w.font_entries)==1
 assert '斜体 1/52' in w.detail.text()
 for _ in range(3):w.refresh();w.describe()
 ui.FontPackage=original
-destination=w.selected()
+w.details_tabs.setCurrentIndex(3)
+w.file_verify.click();wait()
+assert not errors and w.last_result['verified'] and '完整验证通过' in w.progress.text()
 with zipfile.ZipFile(destination) as z:
     members={name:z.read(name) for name in z.namelist()}
 name=next(n for n in members if n.startswith('glyphs/'))
-members[name]+=b' '
+members[name]=b' '+members[name][1:]
 with zipfile.ZipFile(destination,'w') as z:
-    for name,raw in members.items():z.writestr(name,raw)
+    for member,raw in members.items():z.writestr(member,raw)
 damaged=destination.read_bytes()
-w.verify();wait()
-assert len(errors)==1 and '成员损坏' in errors[0],errors
+w.file_verify.click();wait()
+assert len(errors)==1 and '成员字节校验失败' in errors[0] and name in errors[0],errors
 assert destination.read_bytes()==damaged
 w.close();QtCore.QThreadPool.globalInstance().waitForDone()
 """

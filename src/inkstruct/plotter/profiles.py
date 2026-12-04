@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..resource_catalog import atomic_json, catalog_write
-from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, PEN_DOWN
+from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, ControlEvidence, PenDrive, validate_z_feed
 from .physical import PaperRegistration, WorkArea, machine_point
 
 
@@ -91,7 +91,7 @@ class DeviceDatum:
         return cls(uuid4().hex, profile.id, profile.axes, label.strip())
 
     def __post_init__(self):
-        if self.boot_mode not in ("", "zero", "retained") or len(self.restart_positions) not in (0, 4):
+        if self.boot_mode not in ("", "zero", "retained", "moving", "manual") or len(self.restart_positions) not in (0, 4):
             raise ValueError("停靠点初始化记录无效。")
         object.__setattr__(self, "restart_positions", tuple(machine_point(p) for p in self.restart_positions))
         if not self.id or not self.device_id or not self.label.strip():
@@ -152,6 +152,13 @@ class DeviceProfile:
     active_pen: str = ""
     pen_heights: tuple = ()
     stop_generation: str = ""
+    pen_drive: PenDrive = PenDrive()
+    control_evidence: ControlEvidence | None = None
+    writing_z_feed: int | None = None
+
+    @property
+    def job_z_feed(self):
+        return self.pen_drive.writing_z_feed if self.writing_z_feed is None else self.writing_z_feed
 
     def accepts_sheet(self, record):
         return bool(self.datum and self.datum.boot_mode and record and record.get("generation") == self.datum.id
@@ -159,7 +166,8 @@ class DeviceProfile:
 
     @property
     def writing_height(self):
-        return dict(self.pen_heights).get(self.active_pen, PEN_DOWN)
+        height = dict(self.pen_heights).get(self.active_pen, self.pen_drive.default)
+        return height if self.pen_drive.accepts_down(height) else self.pen_drive.default
 
     @classmethod
     def create(cls, name, port, serial=""):
@@ -186,10 +194,20 @@ class DeviceProfile:
             object.__setattr__(self, "datum", None)
         if self.offset is not None:
             object.__setattr__(self, "offset", machine_point(self.offset))
+        if self.writing_z_feed is not None:
+            validate_z_feed(self.writing_z_feed)
         if type(self.feed) is not int or not 60 <= self.feed <= MAX_WRITE_FEED:
             raise ValueError(f"XY 运动速度应在 60–{MAX_WRITE_FEED} mm/min 内。")
+        if isinstance(self.control_evidence, dict):
+            object.__setattr__(self, "control_evidence", ControlEvidence(**self.control_evidence))
+        if self.control_evidence is not None and not isinstance(self.control_evidence, ControlEvidence):
+            raise ValueError("写字机识别记录无效。")
+        if isinstance(self.pen_drive, dict):
+            object.__setattr__(self, "pen_drive", PenDrive(**self.pen_drive))
+        if not isinstance(self.pen_drive, PenDrive):
+            raise ValueError("笔控设置无效")
         heights = tuple((name, float(value)) for name, value in self.pen_heights)
-        if (any(not isinstance(name, str) or not name.strip() or not PEN_DOWN <= value <= -.1
+        if (any(not isinstance(name, str) or not name.strip() or not math.isfinite(value)
                 for name, value in heights) or len(dict(heights)) != len(heights)
                 or (self.active_pen and self.active_pen not in dict(heights))):
             raise ValueError("笔具名称或标定高度无效。")
@@ -223,11 +241,12 @@ class PlotterProfiles:
         return [DeviceProfile.from_storage(profile) for profile in self.read()["devices"].values()]
 
     @catalog_write
-    def save(self, profile):
+    def save(self, profile, *, select=True):
         data = self.read()
         device = asdict(profile)
         data["devices"][profile.id] = device
-        data["selected"] = profile.id
+        if select:
+            data["selected"] = profile.id
         atomic_json(self.path, data)
 
     @catalog_write

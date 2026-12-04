@@ -6,9 +6,9 @@ from math import dist
 
 from PySide6 import QtCore
 
-from ..plotter.export import route_page as svg_route_page
+from ..plotter.export import route_page
 from ..plotter.physical import PaperRegistration, position_page
-from ..plotter.write_session import ProgressFile, route_page as legacy_route_page
+from ..plotter.write_session import ProgressFile
 
 
 class PageWork:
@@ -76,46 +76,27 @@ class PageWork:
 def prepare_page(folder, document_id, page, background_id, device_id):
     journal = (ProgressFile.for_page(folder, document_id, page, background_id, device_id)
                if device_id and page.strokes else None)
-    routed = svg_route_page(page, optimize=True).page if page.strokes else page
-    legacy = legacy_route_page(page) if any(s.independent for s in page.strokes) else page
-    return journal, routed, legacy
-
-
-def travel_distance(endpoints, start):
-    distance = 0.
-    for first, last in endpoints:
-        if start is not None:
-            distance += dist(start, first)
-        start = last
-    return distance
+    routed = route_page(page, optimize=True).page if page.strokes else page
+    return journal, routed
 
 
 @dataclass(frozen=True)
 class PageTiming:
-    # From each stroke's first point to the final endpoint, excluding its approach.
+    # Command distance for ETA, excluding the approach to the first remaining stroke.
     remaining: tuple[float, ...]
-    remaining_travel: tuple[float, ...]
-    before: float
-    after: float
-    original_start: tuple[float, float]
-    routed_start: tuple[float, float]
+    # Length of pen-down ink in paper millimetres, in the chosen stroke order.
+    remaining_ink: tuple[float, ...]
 
 
-def measure_page(raw, routed, job):
+def measure_page(routed, job):
     page = job or position_page(routed, PaperRegistration((0, 0)))
     remaining = [0.] * (len(page.strokes) + 1)
-    travel = [0.] * len(remaining)
+    paper_ink = [0.] * len(remaining)
     for i in reversed(range(len(page.strokes))):
         points = page.strokes[i].points
         gap = dist(points[-1], page.strokes[i + 1].points[0]) if i + 1 < len(page.strokes) else 0.
         ink = sum(dist(a, b) for a, b in zip(points, points[1:]))
         remaining[i] = ink + gap + remaining[i + 1]
-        travel[i] = gap + travel[i + 1]
-    after = travel[0]
-    before = after
-    original_start = routed_start = page.strokes[0].points[0]
-    if routed is not raw:
-        place = page.registration.place
-        original_start = place(raw.strokes[0].points[0])
-        before = travel_distance(((place(s.points[0]), place(s.points[-1])) for s in raw.strokes), None)
-    return PageTiming(tuple(remaining), tuple(travel), before, after, original_start, routed_start)
+        path = routed.strokes[i].points
+        paper_ink[i] = paper_ink[i + 1] + sum(dist(a, b) for a, b in zip(path, path[1:]))
+    return PageTiming(tuple(remaining), tuple(paper_ink))

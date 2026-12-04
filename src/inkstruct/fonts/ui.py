@@ -7,9 +7,8 @@ from pathlib import Path
 from PySide6 import QtCore, QtWidgets
 
 from ..settings_pages import section
-from ..symbol_catalog import SYMBOL_GROUPS, character_preview
+from ..symbol_catalog import SYMBOL_GROUPS
 from ..theme import set_tone
-from ..ui_behavior import compact_field
 from ..writer_links import WriterLinkRequired, WriterLinks
 from . import capacity, exchange_codec
 from .core import FontPackage, to_user
@@ -23,7 +22,7 @@ from .publication_rules import PublicationRules
 class Signals(QtCore.QObject):
     completed = QtCore.Signal(object)
     failed = QtCore.Signal(str)
-    progress = QtCore.Signal(str)
+    progress = QtCore.Signal(object)
 
 
 class Job(QtCore.QRunnable):
@@ -103,128 +102,17 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.detail = QtWidgets.QLabel("还没有字体。可导入字体包，或从已完成的生成结果制作字体。")
         self.detail.setWordWrap(True)
         layout.addWidget(self.detail)
-        actions = QtWidgets.QHBoxLayout()
-        self.actions = actions
-        layout.addLayout(actions)
-        self.buttons = [self.import_button, self.create_button]
-        self.selection_buttons = []
-        for name, fn in [
-            ("用于当前文档…", self.use),
-            ("导出字体包…", self.export_user),
-            ("完整验证", self.verify),
-        ]:
-            b = QtWidgets.QPushButton(name)
-            b.clicked.connect(fn)
-            actions.addWidget(b)
-            self.buttons.append(b)
-            self.selection_buttons.append(b)
-        self.use_button = self.selection_buttons[0]
+        self.use_button = QtWidgets.QPushButton("用于当前文档…")
         self.use_button.setObjectName("font_use_document")
-        self.use_button.setToolTip("先检查对当前文档的影响，再确认应用；不会自动重选旧文档的字形。")
-        actions.addStretch()
+        self.use_button.setMinimumWidth(self.use_button.fontMetrics().horizontalAdvance(self.use_button.text()) + 36)
+        self.use_button.setToolTip("先检查对当前文档的影响，再确认应用。")
+        self.use_button.clicked.connect(self.use)
+        self.selection_buttons = [self.use_button]
+        self.buttons = [self.import_button, self.create_button, self.use_button]
         self.publication = QtWidgets.QDialog(self)
         self.publication.setWindowTitle("制作字体包")
         self.publication.setModal(True)
-        self.publication.resize(940, 700)
-        publication_layout = QtWidgets.QVBoxLayout(self.publication)
-        hint = QtWidgets.QLabel("选择来源后自动核对。请勾选要入包的类别，并展开查看缺字。")
-        hint.setWordWrap(True)
-        publication_layout.addWidget(hint)
-        group = QtWidgets.QWidget()
-        self.source_toggle = section(publication_layout, "字体来源与包设置", group, expanded=True)
-        self.source_toggle.setAccessibleName("展开或收起字体来源与包设置")
-        self.publication_fields = group
-        form = QtWidgets.QFormLayout(group)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setRowWrapPolicy(QtWidgets.QFormLayout.RowWrapPolicy.WrapLongRows)
-        self.author = QtWidgets.QComboBox()
-        self.author.setEditable(True)
-        self.author.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
-        self.writer = self.author.lineEdit()
-        self.writer.setPlaceholderText("选择采集书写者，或输入外部样本的作者 ID")
-        self.publication_author = ""
-        self.name = QtWidgets.QLineEdit("我的手写体")
-        self.run = QtWidgets.QLineEdit()
-        self.symbols = QtWidgets.QLineEdit()
-        form.addRow("书写者 ID", compact_field(self.author, maximum=340))
-        form.addRow("字体名称", compact_field(self.name, maximum=340))
-        self.batches = QtWidgets.QComboBox()
-        self.batches.activated.connect(lambda: self.run.setText(self.batches.currentData() or ""))
-        self.run.textChanged.connect(self.sync_publication_batch)
-        form.addRow("本地汉字批次", self.batches)
-        self.batch_summary = QtWidgets.QLabel()
-        self.batch_summary.setWordWrap(True)
-        form.addRow(self.batch_summary)
-        self.batch_summary.hide()
-        for label, field, kind in [
-            ("汉字生成目录", self.run, "dir"),
-            ("标点与扩展来源", self.symbols, "symbol"),
-        ]:
-            row = QtWidgets.QHBoxLayout()
-            row.addWidget(field)
-            b = QtWidgets.QPushButton("添加标点与扩展样本…" if kind == "symbol" else "选择外部批次…")
-            row.addWidget(b)
-            b.clicked.connect(lambda checked=False, f=field, k=kind: self.choose(f, k))
-            form.addRow(label, row)
-        self.kind = QtWidgets.QComboBox()
-        self.kind.addItem("用户版 · 用于排版与分享", "user")
-        self.kind.addItem("开发者版 · 附来源详情", "developer")
-        form.addRow("包类型", compact_field(self.kind))
-        self.local_capacity = QtWidgets.QCheckBox("使用本机大容量模式")
-        self.local_capacity.setToolTip("保留全部候选，可单独导出符合通用 v1 规格的副本。")
-        form.addRow("", self.local_capacity)
-        table_title = QtWidgets.QLabel("待制包清单")
-        table_title.setProperty("inkRole", "sectionTitle")
-        publication_layout.addWidget(table_title)
-        self.contents = QtWidgets.QTreeWidget()
-        self.contents.setProperty("inkDataTable", True)
-        self.contents.setAccessibleName("待制包清单")
-        self.contents.setHeaderLabels(["加入 / 类别与字符", "独立录制", "同形共用", "规则合成", "未通过校验"])
-        self.contents.setMinimumHeight(140)
-        self.contents.header().setStretchLastSection(False)
-        self.contents.header().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        for column in range(1, self.contents.columnCount()):
-            self.contents.header().setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.contents.itemChanged.connect(self.publication_groups_changed)
-        publication_layout.addWidget(self.contents, 1)
-        self.coverage_summary = QtWidgets.QLabel("列中数字为字符数 / 候选份数。展开类别查看字符与诊断。")
-        self.coverage_summary.setWordWrap(True)
-        coverage_row = QtWidgets.QHBoxLayout()
-        coverage_row.addWidget(self.coverage_summary, 1)
-        self.rules_button = QtWidgets.QPushButton("复用与合成规则…")
-        self.rules_button.setAutoDefault(False)
-        self.rules_button.clicked.connect(self.show_publication_rules)
-        coverage_row.addWidget(self.rules_button)
-        publication_layout.addLayout(coverage_row)
-        note = QtWidgets.QLabel(
-            "来源不完整的有效字形仍可使用。开发者版包含供体信息。"
-        )
-        note.setWordWrap(True)
-        note.setProperty("inkRole", "hint")
-        publication_layout.addWidget(note)
-        self.publication_progress = QtWidgets.QLabel()
-        self.publication_progress.setWordWrap(True)
-        self.publication_progress.setProperty("inkRole", "status")
-        publication_layout.addWidget(self.publication_progress)
-        self.writer_links = WriterLinks(self.root.parent)
-        self.writer_link = None
-        self.confirm_writer_button = QtWidgets.QPushButton('核对并关联书写者…')
-        self.confirm_writer_button.clicked.connect(self.confirm_writer_link)
-        self.confirm_writer_button.hide()
-        publication_layout.addWidget(self.confirm_writer_button)
-        footer = QtWidgets.QHBoxLayout()
-        footer.addStretch()
-        close = QtWidgets.QPushButton("返回字体库")
-        close.setAutoDefault(False)
-        close.clicked.connect(self.publication.reject)
-        footer.addWidget(close)
-        self.build_button = QtWidgets.QPushButton("制作并加入字体库")
-        self.build_button.setProperty("inkRole", "primary")
-        self.build_button.setAutoDefault(False)
-        self.build_button.clicked.connect(self.build)
-        footer.addWidget(self.build_button)
-        publication_layout.addLayout(footer)
-        self.buttons.append(self.build_button)
+        self.setup_publication()
         self.progress = QtWidgets.QLabel("")
         layout.addWidget(self.progress)
         self.progress.setWordWrap(True)
@@ -242,6 +130,154 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.setup_management()
         self.refresh()
 
+    def setup_publication(self):
+        self.publication.resize(800, 650)
+        layout = QtWidgets.QVBoxLayout(self.publication)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(10)
+        title = QtWidgets.QLabel("制作字体包")
+        title.setProperty("inkRole", "title")
+        layout.addWidget(title)
+        self.publication_fields = QtWidgets.QWidget()
+        fields = QtWidgets.QGridLayout(self.publication_fields)
+        fields.setContentsMargins(0, 0, 0, 0)
+        self.author = QtWidgets.QComboBox()
+        self.author.setEditable(True)
+        self.author.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self.writer = self.author.lineEdit()
+        self.writer.setPlaceholderText("选择或输入书写者 ID")
+        self.publication_author = ""
+        self.name = QtWidgets.QLineEdit("我的手写体")
+        for column, (label, field) in enumerate((("书写者", self.author), ("字体名称", self.name))):
+            caption = QtWidgets.QLabel(label)
+            caption.setBuddy(field)
+            fields.addWidget(caption, 0, column)
+            fields.addWidget(field, 1, column)
+        fields.setColumnStretch(1, 2)
+        fields.setColumnStretch(0, 1)
+        layout.addWidget(self.publication_fields)
+
+        def heading(text):
+            label = QtWidgets.QLabel(text)
+            label.setProperty("inkRole", "sectionTitle")
+            layout.addWidget(label)
+
+        heading("字体素材")
+        self.materials = QtWidgets.QWidget()
+        sources = QtWidgets.QGridLayout(self.materials)
+        sources.setContentsMargins(0, 0, 0, 0)
+        sources.setColumnStretch(1, 1)
+        self.run = QtWidgets.QLineEdit(self.publication)
+        self.symbols = QtWidgets.QLineEdit(self.publication)
+        self.run.hide()
+        self.symbols.hide()
+        self.batch_summary = QtWidgets.QLabel()
+        self.samples_summary = QtWidgets.QLabel()
+        self.change_batch = QtWidgets.QPushButton("更换批次")
+        self.batch_menu = QtWidgets.QMenu(self.change_batch)
+        self.change_batch.setMenu(self.batch_menu)
+        self.batch_menu.aboutToShow.connect(self.refresh_publication_batches)
+        self.add_samples = QtWidgets.QPushButton("添加样本")
+        self.add_samples.clicked.connect(lambda: self.choose(self.symbols, "symbol"))
+        for i, (text, summary, button) in enumerate((
+                ("汉字", self.batch_summary, self.change_batch),
+                ("标点与扩展", self.samples_summary, self.add_samples))):
+            summary.setTextFormat(QtCore.Qt.PlainText)
+            summary.setWordWrap(True)
+            sources.addWidget(QtWidgets.QLabel(text), i, 0)
+            sources.addWidget(summary, i, 1)
+            sources.addWidget(button, i, 2)
+        layout.addWidget(self.materials)
+
+        heading("加入字体的内容")
+        self.inventory = QtWidgets.QStackedWidget()
+        layout.addWidget(self.inventory, 1)
+        check = QtWidgets.QWidget()
+        checking = QtWidgets.QVBoxLayout(check)
+        self.coverage_summary = QtWidgets.QLabel()
+        self.coverage_summary.setTextFormat(QtCore.Qt.PlainText)
+        self.coverage_summary.setWordWrap(True)
+        checking.addWidget(self.coverage_summary)
+        self.check_progress = QtWidgets.QProgressBar()
+        self.check_progress.setRange(0, 1)
+        self.check_progress.setTextVisible(False)
+        checking.addWidget(self.check_progress)
+        checking.addStretch()
+        self.inventory.addWidget(check)
+        self.group_rows = {}
+        self.more_expanded = False
+        self.contents = QtWidgets.QTreeWidget()
+        self.contents.setAccessibleName("加入字体的内容")
+        self.contents.setColumnCount(2)
+        self.contents.setHeaderHidden(True)
+        self.contents.setColumnWidth(0, 210)
+        self.contents.setWordWrap(True)
+        self.contents.setTextElideMode(QtCore.Qt.ElideNone)
+        self.contents.setMinimumHeight(130)
+        self.contents.setStyleSheet("QTreeView::item { padding: 4px 0; }")
+        self.contents.itemChanged.connect(self.publication_groups_changed)
+        self.contents.itemExpanded.connect(self.remember_expansion)
+        self.contents.itemCollapsed.connect(self.remember_expansion)
+        self.inventory.addWidget(self.contents)
+
+        self.generation_choices = {}
+        self.generation_filter = QtWidgets.QWidget()
+        category_row = QtWidgets.QHBoxLayout(self.generation_filter)
+        category_row.setContentsMargins(0, 0, 0, 0)
+        category_row.addWidget(QtWidgets.QLabel("入包字形"))
+        for code, label in (("R", "整字回放"), ("P", "纯部件"), ("A","原录含单笔"), ("M", "混合"), ("S", "仅参考字形")):
+            choice = QtWidgets.QCheckBox(label)
+            choice.setChecked(code in {"R", "P", "A"})
+            self.generation_choices[code] = choice
+            category_row.addWidget(choice)
+            choice.toggled.connect(self.invalidate_publication)
+        category_row.addStretch()
+        layout.addWidget(self.generation_filter)
+        self.options = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(self.options)
+        self.options_toggle = section(layout, "更多制作选项", self.options)
+        self.kind = QtWidgets.QComboBox()
+        self.kind.addItem("用户版 · 用于排版与分享", "user")
+        self.kind.addItem("开发者版 · 附来源详情", "developer")
+        form.addRow("包类型", self.kind)
+        self.local_capacity = QtWidgets.QCheckBox("使用本机大容量模式")
+        self.local_capacity.setToolTip("保留全部候选，可单独导出符合通用 v1 规格的副本。")
+        form.addRow(self.local_capacity)
+        self.rules_button = QtWidgets.QPushButton("复用与合成规则…")
+        self.rules_button.clicked.connect(self.show_publication_rules)
+        form.addRow(self.rules_button)
+        self.writer_links = WriterLinks(self.root.parent)
+        self.writer_link = None
+        self.confirm_writer_button = QtWidgets.QPushButton("核对并关联书写者…")
+        self.confirm_writer_button.clicked.connect(self.confirm_writer_link)
+        self.confirm_writer_button.hide()
+        layout.addWidget(self.confirm_writer_button)
+        footer = QtWidgets.QHBoxLayout()
+        self.publication_progress = QtWidgets.QLabel()
+        self.publication_progress.setWordWrap(True)
+        self.publication_progress.setTextFormat(QtCore.Qt.PlainText)
+        footer.addWidget(self.publication_progress, 1)
+        close = QtWidgets.QPushButton("取消")
+        close.clicked.connect(self.publication.reject)
+        self.build_button = QtWidgets.QPushButton("制作并加入字体库")
+        self.build_button.setProperty("inkRole", "primary")
+        self.build_button.clicked.connect(self.build)
+        for button in (close, self.build_button):
+            button.setAutoDefault(False)
+            footer.addWidget(button)
+        layout.addLayout(footer)
+        self.buttons.append(self.build_button)
+
+    def remember_expansion(self, item):
+        if item is self.more_categories:
+            self.more_expanded = item.isExpanded()
+
+    def show_check(self, message):
+        self.inventory.setCurrentIndex(0)
+        self.coverage_summary.setText(message)
+        self.check_progress.setValue(0)
+        self.check_progress.setVisible(False)
+
     def open_publication(self):
         if self.job:
             return
@@ -257,8 +293,8 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
                     self.set_progress(str(error))
             self.author.setEditText(current)
         self.author_chosen()
-        self.refresh_publication_batches()
-        self.source_toggle.setChecked(True)
+        self.more_expanded = False
+        self.options_toggle.setChecked(False)
         self.local_capacity.setChecked(False)
         self.publication.show()
         self.publication.raise_()
@@ -286,7 +322,6 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.group_choices.clear()
         self.run.clear()
         self.symbols.clear()
-        self.refresh_publication_batches()
         if valid_writer(writer):
             if self.capture_root_provider:
                 root = Path(self.capture_root_provider()) / "symbol_collection"
@@ -298,17 +333,21 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         from ..capture_management import valid_writer
 
         writer = self.writer.text().strip()
-        with QtCore.QSignalBlocker(self.batches):
-            self.batches.clear()
-            self.batches.addItem("未选本地批次", "")
-            if valid_writer(writer):
-                for label, path in generated_batches(self.root.parent / "generation" / "outputs", writer):
-                    self.batches.addItem(label, str(path))
-        self.sync_publication_batch(self.run.text())
+        menu = self.batch_menu
+        menu.clear()
+        if valid_writer(writer):
+            for label, path in generated_batches(self.root.parent / "generation" / "outputs", writer):
+                action = menu.addAction(label)
+                action.setToolTip(str(path))
+                action.triggered.connect(lambda checked=False, p=path: self.run.setText(str(p)))
+        menu.addAction("选择外部批次…", lambda: self.choose(self.run, "dir"))
+        if self.run.text():
+            menu.addAction("不加入汉字批次", self.run.clear)
 
-    def sync_publication_batch(self, path):
-        with QtCore.QSignalBlocker(self.batches):
-            self.batches.setCurrentIndex(max(0, self.batches.findData(path)))
+    def selected_rules(self):
+        from dataclasses import replace
+        return replace(self.rule_settings, generation_categories=frozenset(
+            key for key, box in self.generation_choices.items() if box.isChecked()))
 
     def publication_inputs(self):
         return tuple(field.text().strip() for field in (self.writer, self.run, self.symbols, self.name))
@@ -331,15 +370,28 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.review = self.review_stamp = self.review_result = self.review_groups = None
         with QtCore.QSignalBlocker(self.contents):
             self.contents.clear()
-        self.batch_summary.clear()
-        self.batch_summary.hide()
+        self.group_rows.clear()
+        writer, run, symbols, _ = self.publication_inputs()
+        self.batch_summary.setText(Path(run).name if run else "未选择汉字批次")
+        self.batch_summary.setToolTip(run)
+        source_name = Path(symbols).name if symbols else "未添加采集样本"
+        if symbols and self.capture_root_provider and Path(symbols) == Path(self.capture_root_provider()) / "symbol_collection":
+            source_name = f"{writer} 的采集样本"
+        self.samples_summary.setText(source_name)
+        self.samples_summary.setToolTip(symbols)
         self.review_timer.stop()
         if self.publication.isVisible():
             ready = self.publication_ready()
-            self.publication_progress.setText("等待核对当前来源…" if ready else "制作前请选择书写者和至少一项可用来源。")
+            self.publication_progress.clear()
             set_tone(self.publication_progress, "")
-            self.coverage_summary.setText("等待核对当前来源…" if ready
-                                          else "选择书写者和可用的汉字批次或扩展来源。")
+            if ready:
+                self.show_check("正在检查汉字批次与采集样本…")
+            elif run and not Path(run).is_dir():
+                self.show_check("找不到汉字批次目录，请点击「更换批次」。")
+            elif symbols and not Path(symbols).exists():
+                self.show_check("找不到采集样本，请点击「添加样本」重新选择。")
+            else:
+                self.show_check("请选择有效的书写者，并通过「更换批次」或「添加样本」选择素材。")
             self.review_timer.start()
         self.update_actions()
 
@@ -352,24 +404,42 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         revision = self.attempted_review = self.review_revision
         reviewed_stamp = self.review_stamp
         groups = self.selected_publication_groups() if self.review is not None else None
-        rules = self.rule_settings
+        rules = self.selected_rules()
 
-        def work(_):
+        def work(emit):
+            def progress(label, done, total):
+                if revision != self.review_revision:
+                    raise PublicationInputsChanged()
+                emit((label, done, total))
+
             stamp = reviewed_stamp
             try:
                 if stamp is None:
-                    stamp = publication_stamp(writer, run, symbols)
-                require_publication_stamp(writer, run, symbols, stamp)
-                result = review_selection(writer, run, symbols, name, groups, rules=rules, writer_links=self.writer_links)
-                require_publication_stamp(writer, run, symbols, stamp)
+                    stamp = publication_stamp(writer, run, symbols, progress=progress)
+                else:
+                    require_publication_stamp(writer, run, symbols, stamp, progress=progress)
+                result = review_selection(writer, run, symbols, name, groups, rules=rules,
+                                          writer_links=self.writer_links, progress=progress)
+                require_publication_stamp(writer, run, symbols, stamp, progress=progress)
                 return revision, inputs, stamp, groups, result, None
             except Exception as error:  # Carry the request identity with failures too.
                 return revision, inputs, stamp, groups, None, error
 
         job = self.review_job = Job(work)
+        def display_progress(value):
+            if revision != self.review_revision or self.review_job is not job:
+                return
+            label, done, total = value
+            self.coverage_summary.setText(f"{label} · {done:,} / {total:,}" if total else label)
+            self.check_progress.setVisible(total > 0)
+            if total:
+                self.check_progress.setRange(0, total)
+                self.check_progress.setValue(done)
+
+        job.signals.progress.connect(display_progress)
         job.signals.completed.connect(self.publication_reviewed)
-        self.coverage_summary.setText("正在按勾选计算覆盖…" if groups is not None else "正在核对作者、来源与可用字符…")
-        self.publication_progress.setText("正在核对，完成后可制作。")
+        self.show_check("正在检查汉字批次与采集样本…")
+        self.publication_progress.clear()
         set_tone(self.publication_progress, "")
         self.update_actions()
         QtCore.QThreadPool.globalInstance().start(job)
@@ -386,8 +456,8 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             return
         self.review_stamp = stamp
         if result is None:
-            self.coverage_summary.setText("清单核对失败：" + str(error))
-            self.publication_progress.setText("制作前请处理清单中的核对错误。")
+            self.show_check("检查失败：" + str(error))
+            self.publication_progress.setText("请核对书写者，或重新选择批次、样本。")
             if isinstance(error, WriterLinkRequired):
                 self.writer_link = error.link
                 self.confirm_writer_button.show()
@@ -407,13 +477,14 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
                 self.recalculate_publication()
                 return
         self.review_groups, self.review_result = groups, result
-        self.show_publication_coverage(result)
+        partial = self.show_publication_coverage(result)
+        self.inventory.setCurrentWidget(self.contents)
         if not self.name.text().strip():
             self.publication_progress.setText("请填写字体名称。")
         elif not result["coverage"]:
-            self.publication_progress.setText("当前勾选没有可入包字形。")
+            self.publication_progress.setText("请勾选有可用字形的类别，或添加样本。")
         else:
-            self.publication_progress.setText("已核对当前勾选。制包时验证汉字来源与包完整性。")
+            self.publication_progress.setText("可使用现有字符制作" if partial else "所选类别已就绪")
         set_tone(self.publication_progress, "")
         self.update_actions()
 
@@ -450,8 +521,12 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         invalid = {item["group"] for item in result["issues"] if item.get("invalid")}
         with QtCore.QSignalBlocker(self.contents):
             self.contents.clear()
-            for key, label in {"han": "汉字", **GROUPS}.items():
-                row = QtWidgets.QTreeWidgetItem(self.contents, [label])
+            self.group_rows.clear()
+            primary = {"han": "汉字", "latin_upright": GROUPS["latin_upright"], "digits": GROUPS["digits"]}
+            self.more_categories = QtWidgets.QTreeWidgetItem(["更多字符类别"])
+            for key, label in (primary | GROUPS).items():
+                row = QtWidgets.QTreeWidgetItem(self.contents if key in primary else self.more_categories, [label])
+                self.group_rows[key] = row
                 row.setData(0, QtCore.Qt.ItemDataRole.UserRole, key)
                 if key in available or key in invalid or (key in SYMBOL_GROUPS and self.symbols.text().strip()):
                     checked = self.group_choices.get(key, key in available and key not in invalid)
@@ -462,10 +537,12 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
                     row.setToolTip(0, self.run.text())
                 else:
                     row.setToolTip(0, self.symbols.text())
+            self.contents.addTopLevelItem(self.more_categories)
+            self.more_categories.setExpanded(self.more_expanded)
         batch = result["batch"]
-        external = batch is not None and self.batches.currentIndex() == 0
-        self.batch_summary.setText(batch_label(batch) if external else "")
-        self.batch_summary.setVisible(external)
+        if batch:
+            self.batch_summary.setText(f"{batch['date']:%Y-%m-%d %H:%M} 生成 · {len(batch['characters']):,} 字")
+            self.batch_summary.setToolTip(batch_label(batch) + "\n" + self.run.text())
 
     def show_publication_coverage(self, result):
         from collections import Counter, defaultdict
@@ -485,19 +562,18 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
                 child.setToolTip(0, text)
 
         with QtCore.QSignalBlocker(self.contents):
-            for i in range(self.contents.topLevelItemCount()):
-                row = self.contents.topLevelItem(i)
-                key = row.data(0, QtCore.Qt.ItemDataRole.UserRole)
+            partial = False
+            for key, row in self.group_rows.items():
                 row.takeChildren()
                 checked = key in self.review_groups
                 available = by_group[key]
                 if key == "han":
                     row.setText(0, "汉字")
-                    row.setText(4, "制包时核验" if checked else "—")
+                    row.setText(1, "未选择批次")
                     batch = result["batch"]
                     if batch:
-                        if checked:
-                            row.setText(0, f"汉字 · 生成 {len(available)} 字 / {sum(v['generated'] for v in available.values())} 份")
+                        row.setText(1, f"{len(batch['characters']):,} 字已生成")
+                        details(row, "核验", ["制包时核验汉字来源与包完整性"])
                         details(row, "已完成范围", batch["characters"])
                         details(row, "失败", [item["character"] for item in batch["failed"]])
                         details(row, "未完成", batch["pending"])
@@ -509,13 +585,13 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
                 catalog = SYMBOL_GROUPS[key][1] if key in SYMBOL_GROUPS else ""
                 known = self.available_members.get(key, set()) | set(available) | set(by_char)
                 members = tuple(dict.fromkeys((*catalog, *sorted(known))))
-                row.setText(0, GROUPS[key] + (" · " + character_preview(key, members) if members else ""))
-                row.setToolTip(0, " ".join(members))
-                for col, kind in enumerate(origins, 1):
-                    counts = [v[kind] for v in available.values() if v[kind]]
-                    row.setText(col, f"{len(counts)} / {sum(counts)}" if checked else "—")
-                invalid = [item for item in group_issues if item.get("invalid")]
-                row.setText(4, f"{len({item['target'] for item in invalid})} / {len(invalid)}" if invalid else "—")
+                usable = set(available) if checked else self.available_members.get(key, set())
+                missing = [char for char in members if char not in usable]
+                summary = f"{len(usable)} / {len(members)} 个可用" if members else "暂无样本"
+                if checked and missing:
+                    summary += "\n缺少 " + "、".join(missing)
+                    partial = True
+                row.setText(1, summary)
                 for char in members:
                     counts = available.get(char, Counter())
                     problems = by_char[char]
@@ -523,14 +599,16 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
                     selectable = row.flags() & QtCore.Qt.ItemFlag.ItemIsUserCheckable
                     status = ("未勾选" if not checked and selectable else f"可入包 · {sum(counts.values())} 份"
                               if counts else "未通过校验" if failed else "缺失")
-                    child = QtWidgets.QTreeWidgetItem(row, [f"{char} · U+{ord(char):04X} · {status}",
-                        *(str(counts[k]) if counts[k] else "—" for k in origins), str(failed) if failed else "—"])
+                    counts_text = " · ".join(f"{COVERAGE[k]} {counts[k]} 份" for k in origins if counts[k])
+                    text = " · ".join(filter(None, (f"{char} · U+{ord(char):04X}", status, counts_text)))
+                    if failed:
+                        text += f" · 未通过校验 {failed} 份"
+                    child = QtWidgets.QTreeWidgetItem(row, [text])
+                    child.setFirstColumnSpanned(True)
                     if problems:
                         child.setToolTip(0, "\n".join(item["reason"] +
                             (f" · {item['source']}" if item.get("source") else "") for item in problems))
-        chars = len({key[2] for key in coverage})
-        self.coverage_summary.setText(f"预计入包 {chars} 个字符 · {sum(coverage.values())} 份候选。"
-                                      "类别行显示字符数 / 候选份数，展开可查看每个字符。")
+        return partial
 
     def show_publication_rules(self):
         if not self.review_result:
@@ -556,13 +634,14 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             self.invalidate_publication()
 
     def publication_groups_changed(self, item, column):
-        if column != 0 or item.parent() is not None:
+        if column != 0 or item.data(0, QtCore.Qt.UserRole) not in self.group_rows:
             return
         key = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
         self.group_choices[key] = item.checkState(0) == QtCore.Qt.Checked
         self.review_revision += 1
         self.review_result = None
-        self.coverage_summary.setText("正在按勾选重新计算字符数与候选份数…")
+        self.show_check("正在检查所选类别…")
+        self.publication_progress.clear()
         self.update_actions()
         self.review_timer.start()
 
@@ -593,9 +672,7 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             self.publication_progress.setText("来源已变化，正在重新核对清单…")
 
     def selected_publication_groups(self):
-        return {row.data(0, QtCore.Qt.ItemDataRole.UserRole)
-                for i in range(self.contents.topLevelItemCount())
-                if (row := self.contents.topLevelItem(i)).checkState(0) == QtCore.Qt.Checked}
+        return {key for key, row in self.group_rows.items() if row.checkState(0) == QtCore.Qt.Checked}
 
     def update_actions(self):
         for button in self.buttons:
@@ -605,11 +682,13 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             button.setEnabled(self.job is None and selected)
         if selected and hasattr(self, 'catalog'):
             data = self.catalog.get(self.selected().name, {})
-            if data.get('archived') or data.get('error') or not self.selected().is_file():
+            if data.get('archived') or data.get('error') or not self.metadata_for(self.selected()):
                 for button in self.selection_buttons:
                     button.setEnabled(False)
         if hasattr(self, 'more_button'):
             self.more_button.setEnabled(self.job is None)
+            self.refresh_button.setEnabled(self.job is None)
+            self.retry_button.setEnabled(self.job is None)
             self.folder_action.setEnabled(self.job is None and selected)
             self.rename_action.setEnabled(self.job is None and selected)
             self.archive_action.setEnabled(self.job is None and selected)
@@ -628,7 +707,12 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.build_button.setEnabled(idle and self.review_result is not None and bool(self.name.text().strip())
                                      and bool(self.review_result["coverage"]))
         self.rules_button.setEnabled(idle and self.review_result is not None)
-        self.publication_fields.setEnabled(self.job is None)
+        batch = (self.review_result or {}).get("batch") or {}
+        if self.review_result is not None or not self.run.text():
+            self.generation_filter.setVisible(batch.get("categories") is not None)
+        self.generation_filter.setEnabled(self.job is None)
+        for fields in (self.publication_fields, self.materials, self.options):
+            fields.setEnabled(self.job is None)
         self.contents.setEnabled(self.review is not None and self.job is None)
 
     def set_progress(self, message):
@@ -643,19 +727,24 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
 
     def choose(self, field, kind):
         if kind == "dir":
-            path = QtWidgets.QFileDialog.getExistingDirectory(self, "选择生成结果目录")
+            path = QtWidgets.QFileDialog.getExistingDirectory(self.publication, "选择生成结果目录")
         else:
-            box = QtWidgets.QMessageBox(self)
+            box = QtWidgets.QMessageBox(self.publication)
             box.setWindowTitle("符号样本")
             box.setText("选择 ZIP 包或采集目录")
             z = box.addButton("ZIP 包", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
             d = box.addButton("采集目录", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+            remove = (box.addButton("移除此来源", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+                      if field.text() else None)
             box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
             box.exec()
             if box.clickedButton() == z:
-                path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "符号样本", "", "ZIP (*.zip)")
+                path, _ = QtWidgets.QFileDialog.getOpenFileName(self.publication, "符号样本", "", "ZIP (*.zip)")
             elif box.clickedButton() == d:
-                path = QtWidgets.QFileDialog.getExistingDirectory(self, "符号采集目录")
+                path = QtWidgets.QFileDialog.getExistingDirectory(self.publication, "符号采集目录")
+            elif remove is not None and box.clickedButton() == remove:
+                field.clear()
+                return
             else:
                 return
         if path:
@@ -703,12 +792,17 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             except (ValueError, OSError) as error:
                 self.failed(str(error))
                 return
+        if isinstance(result, dict) and "import_entries" in result:
+            self.font_entries.update(result["import_entries"])
         if target and 'entry' in result:
             self.font_entries[str(Path(target))] = result['entry']
         if target and ('verification' in result or result.get('published') or result.get('verified')):
             try:
-                self.management.update(Path(target).name, verified_stamp=list(fingerprint(target)))
-                self.catalog.setdefault(Path(target).name, {})['verified_stamp'] = list(fingerprint(target))
+                for verified in result.get("import_entries", (target,)):
+                    name = Path(verified).name
+                    stamp = list(fingerprint(verified))
+                    self.management.update(name, verified_stamp=stamp)
+                    self.catalog.setdefault(name, {})['verified_stamp'] = stamp
             except (OSError, ValueError) as error:
                 self.catalog_error = str(error)
         self.refresh(target)
@@ -858,19 +952,30 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         except (ValueError, OSError, KeyError) as error:
             self.clear_font_details()
             if self.list.currentItem():
-                self.show_font_message('字体暂不可读取', str(error) + '\n原文件和管理记录保留，可从“更多操作”刷新列表后重试。')
+                self.font_title.setText(self.catalog.get(path.name, {}).get('alias') or path.stem)
+                self.font_header.show()
+                self.show_font_message('字体暂不可读取', '无法读取字体文件或索引，请检查文件后刷新。')
+                self.empty_text.setToolTip(str(error))
+                self.retry_button.show()
             else:
                 self.show_unselected_font()
         self.update_actions()
 
     def import_font(self, *, include_dynamics=False):
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+        if include_dynamics:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "导入字体", "", "InkStruct 字体 (*.inkfont)")
+            if path:
+                self.import_path(path, include_dynamics=True)
+            return
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self, "导入字体", "", "InkStruct 字体 (*.inkfont)"
         )
-        if not path:
+        if not paths:
             return
-
-        self.import_path(path, include_dynamics=include_dynamics)
+        if len(paths) == 1:
+            self.import_path(paths[0])
+        else:
+            QtWidgets.QMessageBox.information(self, "导入字体", "请选择一个 .inkfont 文件。")
 
     def import_path(self, path, *, include_dynamics=False, approved_hash=None):
         def work(progress):
@@ -906,7 +1011,7 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         writer, run, symbols, name = inputs
         kind, stamp = self.kind.currentData(), self.review_stamp
         groups, expected = self.review_groups, self.review_result["coverage"]
-        rules = self.rule_settings
+        rules = self.selected_rules()
         count = sum(expected.values())
         local = self.local_capacity.isChecked() or count > exchange_codec.MAX_CANDIDATES
         if local and not self.confirm_local(count):
@@ -959,13 +1064,13 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
             return
         summary = self.metadata_for(source)
         if summary and summary["manifest"]["package_kind"] == "exchange":
-            kind = "统一字库 v1"
+            options = ['统一字库 v1']
         else:
             options = ['用户版', '完整副本（保留原包类型）', '通用 v1 副本（选择候选）']
-            kind, ok = QtWidgets.QInputDialog.getItem(self, '导出字体包', '用户版用于排版与分享；完整副本保留原包的全部来源资料。',
-                                                     options, 0, False)
-            if not ok:
-                return
+        kind, ok = QtWidgets.QInputDialog.getItem(self, '导出字体包', '选择导出格式',
+                                                 options, 0, False)
+        if not ok:
+            return
         if kind == '通用 v1 副本（选择候选）':
             from .subset_ui import subset_choices
             self.submit(lambda _: subset_choices(source))

@@ -46,7 +46,7 @@ def test_transitive_rowspan_connectivity_not_just_each_cell_span():
     assert span.startswith('<td rowspan="2">1') and span.endswith("<td>5</td>")
     assert "<th>" not in span and "<td>6" not in span
     assert (
-        "rowspan" in issue.message and "40.000 mm" in issue.message and "30.000 mm" in issue.message
+        "跨行合并" in issue.message and "40.000 mm" in issue.message and "30.000 mm" in issue.message
     )
     assert Counter(r for c in chunks for r in c.rows if r > 0) == Counter(range(1, 6))
 
@@ -63,7 +63,7 @@ def test_body_overflow_points_to_group_and_blocks_both_exporters(tmp_path, notes
     )
     assert not s.plotter_exportable and not s.exportable and len(s.pages) <= 4
     issues = [d for d in s.diagnostics if d.code == "table-group-height-overflow"]
-    assert len(issues) == 1 and "Cell contents are not split" in issues[0].message
+    assert len(issues) == 1 and "单元格内容不能跨页拆分" in issues[0].message
     assert source[issues[0].span.start : issues[0].span.end].startswith('<td rowspan="2">1')
     coverage(doc, s)
     with pytest.raises(ValueError):
@@ -77,13 +77,13 @@ def test_header_only_and_tall_unmerged_cell_have_specific_spans():
     header = "<table><thead><tr><th>1</th></tr><tr><th>2</th></tr></thead></table>"
     m = measure(header, TableStyle(width_mm=40, min_row_height_mm=12))
     chunks, issues = paginate_table(m, 15, 15)
-    assert len(chunks) == len(issues) == 1 and "Header rows 1–2" in issues[0].message
+    assert len(chunks) == len(issues) == 1 and "表头第 1–2 行" in issues[0].message
     assert header[issues[0].span.start : issues[0].span.end].startswith("<th>1")
     source = "<table><tr><td>" + "<br>".join("1" * 15) + "</td><td>2</td></tr></table>"
     m = measure(source, TableStyle(width_mm=40))
     chunks, issues = paginate_table(m, 40, 40)
-    assert len(chunks) == len(issues) == 1 and "Atomic rows 1–1" in issues[0].message
-    assert "linked by rowspan" not in issues[0].message
+    assert len(chunks) == len(issues) == 1 and "连续行第 1–1 行" in issues[0].message
+    assert "跨行合并" not in issues[0].message
     assert len(m.cells[0].lines) == 15
 
 

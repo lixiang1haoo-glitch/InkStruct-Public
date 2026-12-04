@@ -26,7 +26,7 @@ def snapshot(ops=None):
 
 
 @pytest.mark.parametrize("name", ["numeric", "merged"])
-def test_frozen_table_output_and_routing_are_identical(name):
+def test_table_geometry_and_current_route_are_stable(name):
     fixture = Path(__file__).parent / "fixtures" / "table_output" / name
     drawing, svg = compile_html(fixture.with_suffix(".html").read_text())
     assert svg == fixture.with_suffix(".svg").read_text()
@@ -45,7 +45,7 @@ def test_unwriteable_strokes_are_blocked(points):
 
 
 def test_adapter_blocks_errors_unknown_ops_and_colour():
-    with pytest.raises(ValueError, match="document errors"):
+    with pytest.raises(ValueError, match="文档还有待处理的问题"):
         plan_from_snapshot(
             replace(
                 snapshot(),

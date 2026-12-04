@@ -137,7 +137,8 @@ elif case=='template-library':
     template=FlowTemplate(name='模板一')
     path=root/'template.json';path.write_text(template_json(template),'utf-8');remember_template(path)
     library=TemplateLibrary(w);library.show()
-    library.recent.setChecked(True);assert library.list.count()==1
+    library.recent.setChecked(True);assert library.list.count()==2
+    library.list.setCurrentRow(1)
     library.add_selected();assert len(library.store.entries())==1
     path.rename(root/'moved.json')
     library.recent.setChecked(False);library.refresh()
@@ -149,22 +150,24 @@ elif case=='template-library':
     assert any('库内' in picker.list.item(i).text() for i in range(picker.list.count()))
     picker.list.setCurrentRow(2);assert picker.template==template
     picker.reject()
-    library.archive();assert not library.list.count()
-    library.archived.setChecked(True);assert library.list.count()==1
+    library.archive();assert library.list.count()==1 and library.selected()['builtin']
+    library.archived.setChecked(True);assert library.list.count()==2
+    library.list.setCurrentRow(1)
     library.archive();library.archived.setChecked(False)
-    assert library.list.count()==1
+    assert library.list.count()==2
     assert w.source_session.source==raw and w.resolver.selection_records()==initial
     library.close()
 elif case=='template-apply':
+    original_template=w.flow.template
     t=FlowTemplate(name='具名字段',kind='custom',layouts=(PageLayout('p','循环页',(
         TextFrame('body','正文',Region('body',15,30,180,220)),
         TextFrame('field','姓名',Region('name',15,10,60,15),role='field',field_id='name'),)),),loop_pages=('p',),fields=(NamedField('name','姓名',True),))
     check=TemplateApplyDialog(w,t);check.show();wait(lambda:check.result is not None)
     assert any(d.code=='template-field-required' for d in check.result['snapshot'].diagnostics)
-    assert w.flow.template is None
+    assert w.flow.template==original_template
     check.acknowledge.setChecked(True);check.accept();settle(w)
     assert w.flow.template==t and w.source_session.source==raw and w.resolver.selection_records()==initial
-    w.source_history('undo');settle(w);assert w.flow.template is None
+    w.source_history('undo');settle(w);assert w.flow.template==original_template
     assert w.resolver.selection_records()==initial
     w.source_history('redo');settle(w);assert w.flow.template==t
 elif case=='template-revision':
@@ -193,7 +196,7 @@ elif case=='template-revision':
     assert w.flow.template==first and w.resolver.selection_records()==original_choices
     assert not panel.newer_template_button.isHidden()
     assert store.newer(w.flow.template)==(files[1],)
-    browser=TemplateLibrary(w);browser.show()
+    browser=TemplateLibrary(w);browser.show();browser.select_entry(files[1])
     assert browser.layouts.currentData()=='p' and '循环' in browser.layouts.currentText()
     assert '备用版式（未加入页组）' in browser.layouts.itemText(1)
     wait(lambda:not browser.preview_jobs)
@@ -235,6 +238,16 @@ elif case=='font-release':
     frozen=AssetResolver(embedded=tuple(font.glyphs('A')),selections=w.resolver.selections.values())
     saved=root/'legacy-font.inkdoc';save_package(saved,w.source_session,frozen,w.page,w.style,flow=w.flow)
     w.load_project_path(saved);settle(w)
+    assert w.run_path==str(prior) and w.resolver.font_identity==identity
+    assert w.resolver.selection_records()==initial
+    old_choices=dict(w.resolver.selections)
+    from PySide6.QtGui import QTextCursor
+    w.editor.moveCursor(QTextCursor.End);w.editor.insertPlainText(' A B');settle(w)
+    assert w.snapshot.plotter_exportable,w.snapshot.diagnostics
+    assert all(w.resolver.selections.get(k)==v for k,v in old_choices.items())
+    # A different release with the same font_id must still require explicit approval.
+    held=root/'held.inkfont';prior.rename(held)
+    w.load_project_path(saved);settle(w)
     assert not w.run_path and w.resolver.font_identity==identity
     w.template_content_panel.refresh();assert not w.template_content_panel.connect_font_button.isHidden()
     w.replace_text(raw+' B');settle(w)
@@ -243,6 +256,7 @@ elif case=='font-release':
     check=ResourceApplyDialog(w,font=newer,exact_identity=identity);check.show()
     wait(lambda:check.summary.text().startswith('未应用'))
     assert '核心哈希' in check.summary.text();check.reject()
+    held.rename(prior)
     check=ResourceApplyDialog(w,font=prior,exact_identity=identity);check.show();wait(lambda:check.result is not None)
     assert all(check.result['resolver'].selections[key]==value for key,value in old_choices.items())
     assert not any(d.code=='asset-missing' for d in check.result['snapshot'].diagnostics)
@@ -276,7 +290,8 @@ elif case=='template-workflow':
     wait(lambda:not library.preview_jobs and not library.metadata_jobs)
     assert library.preview.renderer().defaultSize().height()>1800
     assert library.height()==460
-    for button in (library.use_button,library.edit_button,library.default_button,library.more_button):
+    assert not library.default_button.isVisible()
+    for button in (library.use_button,library.edit_button,library.more_button):
         assert button.isVisible() and library.rect().contains(button.mapTo(library,button.rect().center()))
     library.search.setText('零匹配')
     assert library.selected() is None and library.template is None and '没有匹配' in library.preview_status.text()
@@ -284,6 +299,7 @@ elif case=='template-workflow':
     library.import_path(group_path)
     assert library.template==grouped and library.layouts.currentData()=='p1'
     library.kind.setCurrentText('简单模板')
+    library.search.setText('高窄测试')
     wait(lambda:library.template==tall)
     library.kind.setCurrentIndex(0);library.search.setText('四页')
     assert library.template==grouped
@@ -322,9 +338,9 @@ elif case=='template-workflow':
     QtWidgets.QFileDialog.getSaveFileName=chooser
     assert checks and library.template.name=='四页新版' and library.template.revision.number==2
     assert len(library.store.entries())==3 and library.store.read(old_entry)==tall
-    assert library.list.count()==2 and not any('四页 · 修订 1' == library.list.item(i).text()
+    assert library.list.count()==3 and not any('四页 · 修订 1' == library.list.item(i).text()
                                                for i in range(library.list.count()))
-    library.history.setChecked(True);assert library.list.count()==3
+    library.history.setChecked(True);assert library.list.count()==4
     library.history.setChecked(False)
     assert document_token(w)==document_before and GlobalDefaultsStore().load()[0]==default_before
     picker=TemplatePicker(grouped,library)

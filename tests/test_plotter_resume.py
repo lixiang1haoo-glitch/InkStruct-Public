@@ -3,21 +3,22 @@
 import pytest
 
 from inkstruct.plotter.grbl import GrblLink, MotionControl
+from inkstruct.plotter.export import route_page
 from inkstruct.plotter.physical import PaperRegistration, position_page
 from inkstruct.plotter.schema import PlotPage, PlotStroke
-from inkstruct.plotter.write_session import ProgressFile, lengths, route_page
+from inkstruct.plotter.write_session import ProgressFile, lengths
 from test_plotter_machine import SimulatedGrbl
 
 
 def sample():
     return PlotPage(0, 70, 60, tuple(
-        PlotStroke(str(i), ((x, y), (x + 1, y)), independent=0 < i < 5)
+        PlotStroke(str(i), ((x, y), (x + 1, y)), execution_domain="drawing" if 0 < i < 5 else str(i))
         for i, (x, y) in enumerate(((5, 5), (40, 5), (7, 6), (39, 6), (8, 6), (45, 5)))))
 
 
 def test_routing_preserves_text_and_segments():
     page = sample()
-    result = route_page(page)
+    result = route_page(page, optimize=True).page
     assert lengths(result.strokes)[0] < lengths(page.strokes)[0]
     assert (result.strokes[0], result.strokes[-1]) == (page.strokes[0], page.strokes[-1])
     geometry = lambda p: {s.stroke_id: frozenset(s.points) for s in p.strokes}
@@ -27,7 +28,7 @@ def test_routing_preserves_text_and_segments():
 @pytest.mark.parametrize("already_complete", [False, True])
 def test_dropped_connection_reopen_and_resume(tmp_path, already_complete):
     page = sample()
-    machine = position_page(page, PaperRegistration((0, 0)))
+    machine = position_page(route_page(page, optimize=True).page, PaperRegistration((0, 0)))
     args = tmp_path, "document", page, "pdf", "device"
     first = ProgressFile.for_page(*args)
     transport = SimulatedGrbl()

@@ -90,7 +90,7 @@ def measure_image(block, resolver, style, flow, width, cancelled):
             issues.append(
                 Diagnostic(
                     "image-caption-forbidden-boundary",
-                    "Caption has a forbidden punctuation line boundary",
+                    "图题标点出现在不允许的换行位置",
                     block.node.span,
                 )
             )
@@ -101,7 +101,7 @@ def measure_image(block, resolver, style, flow, width, cancelled):
             issues.append(
                 Diagnostic(
                     "image-caption-width-overflow",
-                    "Image caption exceeds figure width",
+                    "图题超出插图宽度",
                     block.node.span,
                 )
             )
@@ -109,7 +109,7 @@ def measure_image(block, resolver, style, flow, width, cancelled):
         issues.append(
             Diagnostic(
                 "image-width-overflow",
-                "Image exceeds content width; adjust image dimensions",
+                "图片超出正文宽度，请调整图片尺寸",
                 block.node.span,
             )
         )
@@ -135,7 +135,7 @@ def measure_image(block, resolver, style, flow, width, cancelled):
             issues.append(
                 Diagnostic(
                     "svg-centreline-pen",
-                    f"Single-line SVG uses document pen; final-size tolerance {image_style.svg_tolerance_mm:g} mm",
+                    f"单线 SVG 使用文档笔宽，成品尺寸下的曲线误差上限为 {image_style.svg_tolerance_mm:g} mm",
                     block.node.span,
                     "warning",
                 )
@@ -146,7 +146,7 @@ def measure_image(block, resolver, style, flow, width, cancelled):
         issues.append(
             Diagnostic(
                 "image-resource-missing",
-                f"Image resource is not embedded: {source}",
+                f"图片资源尚未嵌入：{source}",
                 block.node.span,
             )
         )
@@ -154,7 +154,7 @@ def measure_image(block, resolver, style, flow, width, cancelled):
         issues.append(
             Diagnostic(
                 "image-reference-only",
-                "Raster reference image will be omitted from machine SVG after confirmation; layout and caption are preserved",
+                "确认后，写字机 SVG 会跳过位图，并保留原排版与图题",
                 block.node.span,
                 "warning",
             )

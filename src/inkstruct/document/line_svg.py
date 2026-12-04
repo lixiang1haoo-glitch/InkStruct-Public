@@ -54,7 +54,7 @@ def length(value):
     return n
 
 
-def root_data(raw):
+def root_data(raw, *, intrinsic_viewbox=False):
     if len(raw) > MAX_BYTES:
         raise ValueError("SVG exceeds the 1 MB resource limit")
     try:
@@ -71,7 +71,19 @@ def root_data(raw):
         raise ValueError("Expected SVG root")
     if len(list(root.iter())) > 5000:
         raise ValueError("SVG element budget exceeded")
-    width, height = length(root.get("width", "")), length(root.get("height", ""))
+    if intrinsic_viewbox and root.get("viewBox") and ("width" not in root.attrib or "height" not in root.attrib):
+        values = numbers(root.get("viewBox"))
+        if len(values)!=4 or min(values[2:])<=0:
+            raise ValueError("Invalid SVG viewBox")
+        a,b = values[2:]
+        width = length(root.get("width",str(a)))
+        height = length(root.get("height",str(b)))
+        if "width" in root.attrib:
+            height = width*b/a
+        elif "height" in root.attrib:
+            width = height*a/b
+    else:
+        width, height = length(root.get("width", "")), length(root.get("height", ""))
     view = numbers(root.get("viewBox", f"0 0 {width * 96 / 25.4} {height * 96 / 25.4}"))
     if len(view) != 4 or view[2] <= 0 or view[3] <= 0:
         raise ValueError("Invalid SVG viewBox")

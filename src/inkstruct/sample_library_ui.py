@@ -890,7 +890,7 @@ class SampleLibraryPage(QtWidgets.QWidget):
         box.setText(f'来源书写者 {bundle.name}（{bundle.writer}）\n原始样本书写者 {origins}\n'
                     f'目标书写者 {target}\n\n新增 {len(review.new)} · 重复 {len(review.duplicates)}'
                     f' · 冲突 {len(review.conflicts)}\n\n确认新增样本均由目标书写者录制。重复和冲突项会跳过。'
-                    f'{legacy_hint}')
+                    f'{legacy_hint}' + ''.join('\n' + notice for notice in bundle.notices))
         headings = (('新增', (item.row for item in review.new)), ('重复', review.duplicates), ('冲突', review.conflicts))
         box.setDetailedText('\n'.join(f'{label} · {row.character} · {row.writer} · {row.sample_id}'
                                       for label, rows in headings for row in rows))

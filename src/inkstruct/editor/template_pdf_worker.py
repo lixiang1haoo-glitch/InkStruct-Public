@@ -1,5 +1,7 @@
 """Private newline-JSON PDF service; PDF parsing never runs in the GUI process."""
 
+import base64
+from io import BytesIO
 import json
 import sys
 from dataclasses import asdict
@@ -24,7 +26,7 @@ def main():
                     raise ValueError("PDF 导入请求超过限制")
                 request = json.loads(raw)
                 action = request["action"]
-                if action in {"open", "import"}:
+                if action in {"open", "import", "read_page", "preview_page"}:
                     if pdf is not None:
                         pdf.close()
                         pdf = None
@@ -34,6 +36,25 @@ def main():
                         "page_count": pdf.page_count,
                         "source_sha256": pdf.source_sha256,
                     }
+                    if action == "preview_page":
+                        if pdf.source_sha256 != request["sha256"]:
+                            raise ValueError("PDF 已更改")
+                        w, h = request["size"]
+                        if (type(w) is not int or type(h) is not int or not 1 <= min(w,h)
+                                or max(w,h) > 8192 or w*h > 16_000_000):
+                            raise ValueError("预览尺寸超出范围")
+                        index = request["index"]
+                        pdf.page_size_mm(index)
+                        image = pdf.document.render(index, w, h)
+                        out = BytesIO()
+                        image.save(out, "PNG")
+                        if out.tell() > 2_000_000:
+                            out = BytesIO()
+                            image.convert("RGB").save(out, "JPEG", quality=92)
+                        result["preview"] = base64.b64encode(out.getvalue()).decode("ascii")
+                    if action == "read_page":
+                        index = request["index"]
+                        result.update(background=asdict(pdf.background(index)), size_mm=pdf.page_size_mm(index))
                     if action == "import":
                         index = request["index"]
                         template = pdf.apply(
@@ -51,12 +72,20 @@ def main():
                     background = pdf.background(index)
                     size = pdf.page_size_mm(index)
                     target = request.get("frame_size") or size
+                    if request.get("form_fields"):
+                        from ..document.form_recognition import recognize
+                        from .paper_ocr import printed_words
+                        frames, fields = recognize(background, *target, printed_words)
+                    else:
+                        frames, fields = body_candidates(background, *target), ()
                     result = {
                         "action": action,
                         "index": index,
                         "size_mm": size,
                         "background": asdict(background),
-                        "body_frames": [asdict(f) for f in body_candidates(background, *target)],
+                        "body_frames": [asdict(f) for f in frames if f.role == "body"],
+                        "field_frames": [asdict(f) for f in frames if f.role == "field"],
+                        "fields": [asdict(f) for f in fields],
                     }
                 else:
                     raise ValueError("PDF 请求无效或文件未打开")

@@ -532,7 +532,7 @@ class ReviewWindow(QtWidgets.QMainWindow):
         if self.closed:
             return
         if result["revision"] != self.revision or result["key"] != self.current_key:
-            if not self.editor.composing:
+            if not self.editor.composing and not self.timer.isActive():
                 self.timer.start(0)
             return
         if "error" in result:
@@ -630,11 +630,14 @@ class ReviewWindow(QtWidgets.QMainWindow):
         if not self.canvas.isEnabled():
             return
         self.selected_fragment = fragment
-        self.canvas.selected_id = fragment.occurrence_id
+        if isinstance(self.canvas, ContinuousPageCanvas):
+            self.canvas.set_selected_id(fragment.occurrence_id)
+        else:
+            self.canvas.selected_id = fragment.occurrence_id
+            self.canvas.update()
         with QtCore.QSignalBlocker(self.page_picker):
             self.page_picker.setValue(fragment.page_index + 1)
         self.canvas.page_index = fragment.page_index
-        self.canvas.update()
         rect = self.canvas.rect_for(fragment)
         self.scroll.ensureVisible(round(rect.center().x()), round(rect.center().y()), 40, 40)
         record = self.book.records.get(fragment.asset_id)
@@ -808,7 +811,15 @@ class ReviewWindow(QtWidgets.QMainWindow):
         self.status.setText("当前正文中的可用字形已全部评价。")
 
     def message_error(self, error):
-        QtWidgets.QMessageBox.critical(self, "操作未完成", str(error))
+        if isinstance(error, OSError):
+            message = QtWidgets.QMessageBox(self)
+            message.setIcon(QtWidgets.QMessageBox.Icon.Critical)
+            message.setWindowTitle("文件操作未完成")
+            message.setText("无法访问所选文件或目录，请检查位置、访问权限及文件是否被占用。")
+            message.setDetailedText(str(error))
+            message.exec()
+        else:
+            QtWidgets.QMessageBox.critical(self, "操作未完成", str(error))
 
     def replace_text(self, source):
         self.buffer = SourceBuffer(source)
@@ -1010,6 +1021,8 @@ def main(argv=None):
     if len(source) > 100_000:
         parser.error("正文超过十万字符限制")
     application = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from ..qt_locale import install_zh_cn
+    install_zh_cn(application)
     from ..theme import use_light_theme
     use_light_theme(application)
     from .mixed import MixedWindow

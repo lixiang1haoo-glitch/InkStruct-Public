@@ -1,0 +1,11 @@
+{
+  "resource": "component634.csv",
+  "sha256_lf": "4a1d99a9d6c631db48f84fc0f1472a5dbac68828d8a10e4a3316cb4b321e85b3",
+  "target": "6866 structure-supported characters in the 2013 general standard Chinese character table",
+  "frequency_source": "BCC multi-domain total single-character frequency",
+  "frequency_download": "https://bcc.blcu.edu.cn/api/datasets/multi_domain_total_char_freq.txt/download",
+  "frequency_download_sha256": "8f2722797092966771b452e919b7af7e94d6903d24d760b6a84b9cbf1d726fde",
+  "structure_source": "packaging/public-resources.lock.json, nested component view depth 2",
+  "recording_order": "6.3.4 mix15 component-priority order, cumulative 150 / 450 / 950",
+  "columns": "Target character, BCC count, recording rank (blank after the first 950), extractable structural signatures, signatures available from whole-character donors, alternative complete plans. Plans join required signatures with +."
+}

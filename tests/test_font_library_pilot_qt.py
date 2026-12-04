@@ -85,6 +85,9 @@ elif case=='keyboard-and-picker':
     QtTest.QTest.keyClick(b.create_button,QtCore.Qt.Key_Tab)
     assert app.focusWidget() is b.search
     QtTest.QTest.keyClick(b.search,QtCore.Qt.Key_Tab)
+    assert app.focusWidget() is b.filter_toggle
+    QtTest.QTest.keyClick(b.filter_toggle,QtCore.Qt.Key_Space)
+    QtTest.QTest.keyClick(b.filter_toggle,QtCore.Qt.Key_Tab)
     assert app.focusWidget() is b.writer_filter
     assert b.search.accessibleName()=='搜索字体'
     assert b.list.accessibleName()=='字体列表'
@@ -125,16 +128,11 @@ elif case=='visual-hierarchy':
     assert b.preview_text.toPlainText()=='A A A'
     b.preview_mode.setCurrentIndex(1);settle()
     assert not b.preview_text.isVisible() and 'missing' in b.preview_state.toolTip()
+    assert not b.resource_state.isVisible()
+    b.preview_details_button.click();app.processEvents()
     assert b.resource_state.isVisible() and '来源提示' in b.resource_state.text()
-    contents=[]
-    def inspect_dialog():
-        d=app.activeModalWidget()
-        assert isinstance(d,QtWidgets.QDialog)
-        contents.append(d.findChild(QtWidgets.QPlainTextEdit).toPlainText())
-        d.reject()
-    QtCore.QTimer.singleShot(0,inspect_dialog)
-    b.preview_details_button.click()
-    assert contents and 'missing' in contents[0] and 'fixture' in contents[0]
+    hints=b.preview_details_text.toPlainText()
+    assert 'missing' in hints and 'fixture' in hints
     path=b.selected();summary=b.catalog[path.name]['summary']
     original_detail=summary['detail'];summary['detail']=''
     b.update_management(path)
@@ -142,7 +140,7 @@ elif case=='visual-hierarchy':
     summary['detail']=original_detail
     original_stamp=summary['stamp'];summary['stamp']=[]
     b.update_management(path)
-    assert not b.font_title.text() and not b.font_meta.text() and not b.font_header.isVisible()
+    assert b.font_header.isVisible() and '正在读取' in b.font_meta.text()
     summary['stamp']=original_stamp;b.update_management(path);settle()
     b.search.setText('not-found');app.processEvents()
     assert not b.font_header.isVisible() and not b.font_title.text()

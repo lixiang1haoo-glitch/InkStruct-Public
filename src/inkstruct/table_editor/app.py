@@ -462,6 +462,8 @@ def main(argv=None):
     from PySide6 import QtWidgets
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from ..qt_locale import install_zh_cn
+    install_zh_cn(app)
     window = create_window(sample_bank=bank, sample_seed=args.sample_seed)
     window.optimize_checkbox.setChecked(args.optimize_paths)
     if args.input:

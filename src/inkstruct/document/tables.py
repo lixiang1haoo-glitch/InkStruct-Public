@@ -68,13 +68,13 @@ class TableModel:
 
 def table_model(node: SemanticNode) -> TableModel:
     if node.kind != "table":
-        raise ValueError("Expected table node")
+        raise ValueError("此处需要表格")
     rows, explicit_headers = [], 0
     for child in node.children:
         if child.kind in GROUPS:
             if child.kind == "thead":
                 if rows or explicit_headers:
-                    raise TableSourceError("Table headers must form one leading group", child.span)
+                    raise TableSourceError("表头必须连续放在表格开头", child.span)
                 explicit_headers = len(child.children)
             rows.extend(child.children)
         else:
@@ -92,7 +92,7 @@ def table_model(node: SemanticNode) -> TableModel:
         column = 0
         for cell in row.children:
             if cell.kind not in CELLS:
-                raise TableSourceError("Rows may contain only cells", cell.span)
+                raise TableSourceError("表格行只能包含单元格", cell.span)
             attrs = dict(cell.attributes)
             rowspan, colspan = int(attrs.get("rowspan", 1)), int(attrs.get("colspan", 1))
             while (r, column) in occupied:
@@ -102,7 +102,7 @@ def table_model(node: SemanticNode) -> TableModel:
                 or r + rowspan > len(rows)
                 or column + colspan > 50
             ):
-                raise TableSourceError("Merged cell exceeds table or 50 columns", cell.span)
+                raise TableSourceError("合并单元格超出表格或 50 列限制", cell.span)
             if r < header_rows < r + rowspan:
                 raise TableSourceError(
                     "A rowspan cannot cross the repeated-header boundary", cell.span
@@ -111,24 +111,24 @@ def table_model(node: SemanticNode) -> TableModel:
             if "style" in attrs:  # markdown-it's pipe-table alignment only
                 match = re.fullmatch(r"text-align:(left|center|right)", attrs["style"])
                 if not match:
-                    raise TableSourceError("Unsupported cell style", cell.span)
+                    raise TableSourceError("不支持这个单元格样式", cell.span)
                 align = match[1]
             valign = attrs.get("valign", "auto")
             if align not in ALIGNMENTS or valign not in {"auto", "top", "middle", "bottom"}:
-                raise TableSourceError("Unknown cell alignment", cell.span)
+                raise TableSourceError("不支持该单元格对齐方式", cell.span)
             item = TableCell(cell, r, column, rowspan, colspan, align, valign)
             for rr in range(r, r + rowspan):
                 for cc in range(column, column + colspan):
                     if (rr, cc) in occupied:
-                        raise TableSourceError("Merged cells overlap", cell.span)
+                        raise TableSourceError("合并单元格互相重叠", cell.span)
                     occupied[rr, cc] = item
             cells.append(item)
             column += colspan
     if not occupied:
-        raise TableSourceError("Table has no cells", node.span)
+        raise TableSourceError("表格没有单元格", node.span)
     columns = max(c for _, c in occupied) + 1
     if len(occupied) != len(rows) * columns:
-        raise TableSourceError("Ragged table grid; add explicit empty cells", node.span)
+        raise TableSourceError("表格各行的列数不一致，请补上空单元格", node.span)
     return TableModel(node, tuple(cells), len(rows), columns, header_rows)
 
 
@@ -166,7 +166,7 @@ class _TableHTML(HTMLParser):
     def append(self, node):
         self.tokens += 1
         if self.tokens > 25_000:
-            self.fail("HTML table exceeds node budget")
+            self.fail("HTML 表格节点过多")
         (self.stack[-1]["children"] if self.stack else self.roots).append(node)
 
     def node(self, tag, start, end, *, children=(), attrs=(), occurrences=(), raw=""):
@@ -184,7 +184,7 @@ class _TableHTML(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         if tag not in {"table", "tr", *GROUPS, *CELLS, *INLINE}:
-            self.fail(f"Unsupported HTML table tag <{tag}>")
+            self.fail(f"不支持的 HTML 表格标签 <{tag}>")
         parent = self.stack[-1]["tag"] if self.stack else None
         valid = (
             (tag == "table" and parent is None)
@@ -194,11 +194,11 @@ class _TableHTML(HTMLParser):
             or (tag in INLINE and parent in {*CELLS, *INLINE} and parent not in {"br", "code"})
         )
         if not valid or len(self.stack) >= 32:
-            self.fail("Invalid HTML table nesting; explicit closing tags are required")
+            self.fail("HTML 表格标签嵌套无效，请写明结束标签")
         values = {}
         for key, value in attrs:
             if key in values:
-                self.fail("Duplicate HTML attribute")
+                self.fail("HTML 属性重复")
             values[key] = value
         normalized = []
         for key, value in values.items():
@@ -210,7 +210,7 @@ class _TableHTML(HTMLParser):
                     or not re.fullmatch(r"[0-9]{1,3}", value)
                     or not 1 <= int(value) <= 100
                 ):
-                    self.fail("Rowspan/colspan must be positive bounded integers")
+                    self.fail("rowspan 和 colspan 须为允许范围内的正整数")
                 normalized.append((key, value))
             elif tag in CELLS and (
                 (key == "align" and value in ALIGNMENTS)
@@ -229,28 +229,28 @@ class _TableHTML(HTMLParser):
                 and value
                 and re.fullmatch(r"[0-9]{1,3}", value)
             ):
-                self.warning("HTML cellpadding ignored; document millimetre padding applies")
+                self.warning("单元格内边距采用文档中的毫米设置")
             elif key == "style" and tag in {"table", *CELLS}:
                 for declaration in (value or "").split(";"):
                     if not declaration.strip():
                         continue
                     pair = [p.strip().lower() for p in declaration.split(":", 1)]
                     if len(pair) != 2:
-                        self.fail("Invalid style declaration")
+                        self.fail("样式声明格式无效")
                     k, v = pair
                     if k == "text-align" and v in {"left", "center", "right"}:
                         if tag in CELLS:
                             normalized.append(("align", v))
                         else:
                             self.warning(
-                                "Table text-align ignored; document/cell alignment applies"
+                                "表格文字按文档或单元格设置对齐"
                             )
                     elif tag == "table" and k == "border-collapse" and v == "collapse":
                         pass
                     else:
-                        self.fail("Unsupported CSS; use the document's table settings")
+                        self.fail("不支持这项 CSS，请使用文档的表格设置")
             else:
-                self.fail(f"Unsupported <{tag}> attribute {key}")
+                self.fail(f"标签 <{tag}> 不支持属性 {key}")
         start = self.position()
         end = self.token_end(len(self.get_starttag_text()))
         if tag == "br":
@@ -281,16 +281,16 @@ class _TableHTML(HTMLParser):
 
     def handle_startendtag(self, tag, attrs):
         if tag != "br":
-            self.fail("Only br may be self-closing")
+            self.fail("只有 br 标签可以自闭合")
         self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
         if not self.stack or self.stack[-1]["tag"] != tag:
-            self.fail("Mismatched HTML table closing tag")
+            self.fail("HTML 表格结束标签不匹配")
         frame = self.stack.pop()
         close = self.raw.find(">", self.local_position())
         if close < 0:
-            self.fail("Incomplete closing tag")
+            self.fail("结束标签不完整")
         node = self.node(
             tag,
             frame["start"],
@@ -316,11 +316,11 @@ class _TableHTML(HTMLParser):
     def text(self, value, spans):
         if not any(f["tag"] in CELLS for f in self.stack):
             if value.strip():
-                self.fail("Text must be inside a table cell")
+                self.fail("文字须放在表格单元格中")
             return
         self.cell_scalars += len(value)
         if self.cell_scalars > 4096:
-            self.fail("Cell exceeds 4096 scalars")
+            self.fail("单元格内容超过 4096 个字符")
         kept, mapped = [], []
         code = any(f["tag"] == "code" for f in self.stack)
         for i, c in enumerate(value):
@@ -364,13 +364,13 @@ class _TableHTML(HTMLParser):
         self.entity("#" + name)
 
     def handle_comment(self, data):
-        self.fail("Comments are outside the supported table subset")
+        self.fail("表格中不支持 HTML 注释")
 
     def handle_decl(self, decl):
-        self.fail("Document declarations are not table content")
+        self.fail("表格中不能包含文档声明")
 
     def handle_pi(self, data):
-        self.fail("Processing instructions are not supported")
+        self.fail("表格中不支持处理指令")
 
 
 def _trim_cell_end(node):
@@ -393,7 +393,7 @@ def parse_html_tables(session: SourceSession, span: SourceSpan, mapped=None):
     parser.feed(parser.raw)
     parser.close()
     if parser.stack or not parser.roots or any(n.kind != "table" for n in parser.roots):
-        raise TableSourceError("Expected complete closed HTML tables", span)
+        raise TableSourceError("HTML 表格须完整闭合", span)
     roots = html_math(tuple(parser.roots), session, parser.diagnostics)
     from .break_commands import html_break_commands
 

@@ -47,7 +47,7 @@ def test_image_alt_mapping_and_reference_capabilities_are_distinct(tmp_path):
     assert doc.source[amp.span.start : amp.span.end] == "&amp;"
     assert result.pages[0].images[0].original_sha256 == sha256(p.read_bytes()).hexdigest()
     assert "data:image/png;base64," in page_svg(result, 0)
-    assert "NOT PLOTTER READY" in page_svg(result, 0)
+    assert "暂不可用于写字机" in page_svg(result, 0)
     with pytest.raises(ValueError, match="Raster"):
         plan_from_snapshot(result)
     # Removing warnings cannot bypass the actual scene capability gate.
@@ -207,9 +207,9 @@ def test_jpeg_exif_orientation_and_resource_limits(tmp_path):
     resource = RasterResource.from_file(p, "rotated.jpg")
     assert (resource.width_px, resource.height_px) == (10, 20)
     p = raster(tmp_path, "large.png", (2001, 1000))
-    with pytest.raises(ValueError, match="2 million"):
+    with pytest.raises(ValueError, match="200 万"):
         RasterResource.from_file(p, "large.png")
     p = tmp_path / "animated.png"
     im.save(p, save_all=True, append_images=[Image.new("RGB", (20, 10), "blue")])
-    with pytest.raises(ValueError, match="single frame"):
+    with pytest.raises(ValueError, match="须为单帧"):
         RasterResource.from_file(p, "animated.png")

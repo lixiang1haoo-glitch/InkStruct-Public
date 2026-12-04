@@ -245,11 +245,11 @@ class FlowTemplate:
         else:
             ids = {p.layout_id for p in self.layouts}
             if (
-                not self.loop_pages
+                not (self.loop_pages or self.start_pages)
                 or len(self.start_pages) + len(self.loop_pages) > 128
                 or any(v not in ids for v in (*self.start_pages, *self.loop_pages))
             ):
-                raise ValueError("Custom templates require a valid ordered loop page group")
+                raise ValueError("模板至少需要一张起始页或循环页，并引用有效的版式")
         layouts = {p.layout_id for p in self.effective_layouts}
         if not isinstance(self.paper_origins, (tuple, list)) or len(self.paper_origins) > 64:
             raise ValueError("无效的纸面原点列表。")
@@ -286,7 +286,8 @@ class FlowTemplate:
 
     def inside(self, x, y, radius=0):
         x, y = x + self.offset_x_mm, y + self.offset_y_mm
-        if not radius <= x <= self.width_mm - radius or not radius <= y <= self.height_mm - radius:
+        if not (radius - 1e-9 <= x <= self.width_mm - radius + 1e-9
+                and radius - 1e-9 <= y <= self.height_mm - radius + 1e-9):
             raise ValueError("Template geometry including calibration lies outside paper")
 
     @property
@@ -314,6 +315,8 @@ class FlowTemplate:
         return dict(self.paper_origins).get(layout.layout_id, layout.plotter_alignment)
 
     def layout(self, index):
+        if index < 0 or (not self.effective_loop and index >= len(self.start_pages)):
+            raise IndexError("页面超出固定页序")
         key = (
             self.start_pages[index]
             if index < len(self.start_pages)

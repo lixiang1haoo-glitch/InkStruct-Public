@@ -36,9 +36,12 @@ def source_snapshot():
     files = [
         *sorted((ROOT / "artifacts/external/data_collection/handwriting_collector").rglob("*.py")),
         ROOT / "artifacts/structures/characters.sqlite3",
+        ROOT / "artifacts/structures/generation-v2.sqlite3",
         *sorted((ROOT / "src/inkstruct").rglob("*.py")),
         *sorted((ROOT / "src/inkstruct/editor/resources").glob("*.*")),
         ROOT / "pyproject.toml",
+        *sorted((ROOT / "native/openink-control/src").glob("*.rs")),
+        *(ROOT / "native/openink-control" / n for n in ("Cargo.lock", "Cargo.toml", "LICENSE", "rust-toolchain.toml")),
         ROOT / "third_party/makemeahanzi/graphics.txt",
         ROOT / "third_party/makemeahanzi/dictionary.txt",
         ROOT / "third_party/makemeahanzi/COPYING",
@@ -100,6 +103,11 @@ def main():
     before = source_snapshot()
     if sys.platform == "win32":
         versions["delvewheel"] = importlib.metadata.version("delvewheel")
+        native = ROOT / "native/openink-control"
+        subprocess.run(["cargo", "build", "--release", "--locked"], cwd=native, check=True)
+        versions["rustc"] = subprocess.check_output(["rustc", "--version"], cwd=native, text=True).strip()
+        versions["openink_dll_sha256"] = hashlib.sha256(
+            (native / "target/release/inkstruct_openink.dll").read_bytes()).hexdigest()
     output.mkdir(parents=True, exist_ok=False)
     (output / "source-before.json").write_text(json.dumps(before, indent=2), encoding="utf-8")
     env = {**os.environ, "PYINSTALLER_CONFIG_DIR": str(output / "cache"),

@@ -162,8 +162,9 @@ def test_add_and_refresh_unidentified_port_only_opens_explicit_selection(tmp_pat
         ok.click()
         return dialog.result()
     try:
-        monkeypatch.setattr(QtWidgets.QDialog, "exec", choose)
+        from inkstruct.editor.machine_devices import AddDeviceDialog
         settings.add_button.click()
+        choose(settings.findChild(AddDeviceDialog))
         assert panel.profile.port == "COM9" and not opened
         panel.confirm = lambda title, *_: confirmed.append(title) or True
         settings.link.click()
@@ -200,11 +201,13 @@ def test_serial_port_groups_and_refresh_preserve_explicit_choice(tmp_path):
         groups = [dialog.ports.topLevelItem(i) for i in range(3)]
         assert [g.text(0) for g in groups] == ["已识别的写字机", "待识别设备", "其他串口"]
         assert dialog.profile().name == "炽写 N1" and dialog.profile().port == "COM3"
+        assert (dialog.profile().writing_height, dialog.profile().job_z_feed) == (-1.6, 5000)
         assert not groups[2].child(0).flags() & QtCore.Qt.ItemFlag.ItemIsEnabled
         dialog.ports.setCurrentItem(groups[1].child(0))
         dialog.name.setText("备用机")
         dialog.refresh_ports()
         assert dialog.profile().port == "COM9" and dialog.profile().name == "备用机"
+        assert (dialog.profile().writing_height, dialog.profile().job_z_feed) == (4., 3000)
         ports[:] = ports[:1]
         dialog.refresh_ports()
         assert not dialog.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).isEnabled()

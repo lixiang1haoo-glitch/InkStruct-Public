@@ -393,9 +393,15 @@ class GenerationHistoryDialog(QtWidgets.QDialog):
             self.writers.setCurrentIndex(max(0, self.writers.findData(self.default_writer)))
         self.filter_batches()
 
+    def focus_batch(self,path):
+        self.requested_batch = path
+        self.writers.setCurrentIndex(0)
+        self.default_writer = ""
+        self.filter_batches()
+
     def filter_batches(self, *_):
         writer = self.writers.currentData()
-        selected = self.batch["path"] if self.batch else None
+        selected = getattr(self,"requested_batch",None) or (self.batch["path"] if self.batch else None)
         self.visible = [item for item in self.batches if not writer or item["writer"] == writer]
         row = next((i for i, batch in enumerate(self.visible) if batch["path"] == selected),
                    0 if self.visible else -1)
@@ -412,6 +418,8 @@ class GenerationHistoryDialog(QtWidgets.QDialog):
                 self.batch_list.addItem(item)
             self.batch_list.setCurrentRow(row)
         self.batch_changed(row)
+        if self.batch and self.batch["path"]==getattr(self,"requested_batch",None):
+            self.requested_batch = None
         if not self.visible:
             self.message.setText("此书写者暂无生成记录" if writer else "暂无历史生成记录")
 

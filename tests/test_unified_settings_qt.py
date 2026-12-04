@@ -220,7 +220,8 @@ def inspect():
     d=app.activeModalWidget();assert isinstance(d,SettingsDialog)
     navigation_checks.append((
         ('capture' in d.pages)==(w.tabs.currentIndex()==0),
-        set(d.categories['app'])=={'appearance','preview','about','capture'},
+        set(d.categories['app']) == ({'appearance','preview','resources','about','capture'}
+                                     | ({'position_markers'} if sys.platform == 'win32' else set())),
         d.scope == ('document' if w.tabs.currentWidget() is w.editor else 'app'),
     ))
     d.reject()
@@ -233,6 +234,17 @@ for i in range(w.tabs.count()):
     else:QtTest.QTest.mouseClick(w.settings_button,QtCore.Qt.LeftButton)
 assert all(p==positions[0] for p in positions)
 assert navigation_checks==[(True,True,True)]*w.tabs.count()
+if sys.platform == 'win32':
+    destination = []
+    def inspect_markers():
+        dlg = app.activeModalWidget()
+        destination.append((dlg.parent() is w, dlg.scope, dlg.current))
+        dlg.reject()
+    w.tabs.setCurrentWidget(w.editor)
+    QtCore.QTimer.singleShot(0, inspect_markers)
+    w.editor.canvas.position_markers.menu.actions()[-1].trigger()
+    assert destination == [(True, 'app', 'position_markers')]
+
 def inspect_about():
     d=app.activeModalWidget()
     assert isinstance(d,SettingsDialog) and d.current=='about'

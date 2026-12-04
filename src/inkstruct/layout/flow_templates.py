@@ -11,7 +11,7 @@ from ..scene.schema import LayoutSnapshot, Page, PaintOp
 from .flow_regions import NoRegionProgress, RegionCursor
 from .inline import check_cancel
 
-VERSION = "template-single-flow-v3/named-fields-v1/partial-preview-v1/paper-grid-v3"
+VERSION = "template-single-flow-v3/named-fields-v1/partial-preview-v1/paper-grid-v3/fixed-pages-v1"
 
 
 def layout_flow_template(document, resolver, *, page, style, flow, cancelled=None):
@@ -34,7 +34,7 @@ def layout_flow_template(document, resolver, *, page, style, flow, cancelled=Non
             )
         )
     inner = replace(flow, template=None, template_bindings=(), glyph_corrections=())
-    cursor = RegionCursor(template)
+    cursor = RegionCursor(template, flow.body_margins, style.stroke_width_mm)
     try:
         if body.nodes:
             cursor.bounds()
@@ -61,8 +61,8 @@ def layout_flow_template(document, resolver, *, page, style, flow, cancelled=Non
     # A nonempty body ends on its last used page, including inside the start
     # group. An empty/fields-only document emits the configured start group
     # once, or the first loop layout when there is no start group.
-    count = max(len(pages), len(template.start_pages) if not body.nodes else 1)
-    if template.finish_cycle and count > len(template.start_pages):
+    count = max(len(pages), len(template.start_pages) if not body.nodes or not template.effective_loop else 1)
+    if template.effective_loop and template.finish_cycle and count > len(template.start_pages):
         cycles = (count - len(template.start_pages) + len(template.effective_loop) - 1) // len(
             template.effective_loop
         )

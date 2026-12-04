@@ -42,6 +42,7 @@ from .build_cache import (
     source_key,
 )
 from .review import RATINGS, Review, ReviewBook, SourceBuffer, atomic_write, file_hash, load_session
+from .punctuation_preview import terminal_stop
 from .wrapping import WrappingLayout
 
 
@@ -59,8 +60,31 @@ def recovery_directory():
 
 def build_markdown(
     session, revision, resolver, run, symbols, page, style, flow, cancelled, cache=None,
-    first_page=None,
+    first_page=None, font_library=None,
 ):
+    if font_library and not run and resolver.font_identity:
+        # Probe local manifests on the layout worker. The ordinary font loader checks
+        # the release again, verifies the ink and gives precedence to frozen choices.
+        from zipfile import BadZipFile
+        from ..fonts.library import find_font_release
+
+        try:
+            match = find_font_release(font_library, resolver.font_identity)
+            if match is not None:
+                built = _layout_markdown(session, revision, resolver, str(match), symbols, page, style,
+                                         flow, cancelled, cache, first_page)
+                return dict(built, reconnected_font=str(match))
+        except (LayoutCancelled, DocumentLimitError):
+            raise
+        except (OSError, KeyError, ValueError, TypeError, BadZipFile):
+            # An unreadable local copy must not prevent opening the embedded document.
+            pass
+    return _layout_markdown(session, revision, resolver, run, symbols, page, style,
+                            flow, cancelled, cache, first_page)
+
+
+def _layout_markdown(session, revision, resolver, run, symbols, page, style, flow,
+                     cancelled, cache, first_page):
     check_cancel(cancelled)
     source = source_key(session, flow.source_dialect)
     if flow.named_fields:
@@ -375,6 +399,7 @@ class MixedWindow(ReviewWindow):
         self.document_started = bool(source)
         self.imported_image_edits = {}
         self.build_cache = MarkdownBuildCache()
+        self.reopen_font_session = self.reopen_font_library = None
         self.resolver = AssetResolver()
         self.asset_lookup = {}
         self.partial_revision = None
@@ -407,6 +432,7 @@ class MixedWindow(ReviewWindow):
         self.recovery_timer.timeout.connect(self.start_recovery)
         self.integrated = True
         self.canvas.task_activated.connect(self.toggle_task)
+        self.canvas.period_preview_updated.connect(self.period_preview_updated)
         self.editor.setUndoRedoEnabled(False)
         self.editor.history_handler = self.source_history
         self.editor.document().contentsChange.connect(self.source_contents_changed)
@@ -478,7 +504,6 @@ class MixedWindow(ReviewWindow):
         self.mode_picker.addItem("纯文本", "plain-text")
         self.mode_picker.setCurrentIndex(self.mode_picker.findData(self.mode))
         self.mode_picker.currentIndexChanged.connect(self.mode_changed)
-        row.add_group(QtWidgets.QLabel("内容模式"), self.mode_picker)
         self.button("撤销正文", lambda: self.source_history("undo"), row)
         self.button("重做正文", lambda: self.source_history("redo"), row)
         self.optimize = QtWidgets.QCheckBox("优化路径（自动允许反转）")
@@ -556,8 +581,8 @@ class MixedWindow(ReviewWindow):
 
     def update_mode_controls(self):
         markdown = self.mode == "markdown"
-        if hasattr(self, "source_heading"):
-            self.source_heading.setText("Markdown 源码" if markdown else "正文")
+        if hasattr(self, "source_toolbar"):
+            self.source_toolbar.invalidate()
         self.editor.setPlaceholderText("输入或粘贴 Markdown" if markdown else "输入或粘贴文字")
         for control in (
             *self.flow_controls.values(),
@@ -610,11 +635,12 @@ class MixedWindow(ReviewWindow):
             )
             if SourceBuffer(candidate).display != new:
                 raise ValueError("编辑区间无法与源码对应，已停止更新和导出")
-            self.source_session.apply(offsets[start], offsets[end], inserted)
+            edit = self.source_session.apply(offsets[start], offsets[end], inserted)
             if hasattr(self, 'template_content_panel'):
                 self.template_content_panel.source_edited()
             self.buffer = SourceBuffer(self.source_session.source)
             self.source_error = None
+            self._preview_source_edit(edit)
         except (ValueError, IndexError) as error:
             self.source_error = str(error)
 
@@ -642,11 +668,12 @@ class MixedWindow(ReviewWindow):
             newline = (
                 "\r\n" if "\r\n" in self.buffer.raw else "\r" if "\r" in self.buffer.raw else "\n"
             )
-            self.source_session.apply(offsets[start], offsets[end], inserted.replace("\n", newline))
+            edit = self.source_session.apply(offsets[start], offsets[end], inserted.replace("\n", newline))
             if hasattr(self, 'template_content_panel'):
                 self.template_content_panel.source_edited()
             self.buffer = SourceBuffer(self.source_session.source)
             self.source_error = None
+            self._preview_source_edit(edit)
         except (ValueError, IndexError) as error:
             self.source_error = str(error)
         self.mark_dirty()
@@ -687,8 +714,61 @@ class MixedWindow(ReviewWindow):
             )
             self.editor.setTextCursor(cursor)
             self.source_error = None
+            if not transaction:
+                self._preview_source_edit(edit, undo=direction == "undo")
             self.mark_dirty()
             self.schedule_layout()
+
+    def _preview_source_edit(self, edit, *, undo=False):
+        removed, inserted = (edit.inserted, edit.removed) if undo else (edit.removed, edit.inserted)
+        position = edit.start
+        patch = self.canvas.period_patch
+        if patch and inserted == "。" and not removed and self.markdown_document:
+            # Undo restores the original occurrence. A fresh input can reuse
+            # the old pixels while pending when there is just one glyph choice.
+            saved = self.resolver.selections.get(patch.occurrence_id)
+            choices = self.resolver.candidate_index("。")
+            same_glyph = bool(saved and len(choices) == 1 and choices[0].sample_id == saved.sample_id)
+            if self.buffer.raw == self.markdown_document.source and (undo or same_glyph):
+                self.canvas.clear_period_preview()
+                return
+        if (undo and inserted == "。" and not removed and self.snapshot is self.canvas.snapshot
+                and self.snapshot is not None and self.snapshot.revision == self.revision):
+            role = "literal" if self.mode == "plain-text" else "text:0"
+            occurrence_id = self.source_session.occurrence_id(SourceSpan(position, position + 1),
+                                                               role=role, text="。")
+            self.canvas.preview_period_restore(occurrence_id, self.revision + 1)
+            return
+        if (removed != "。" or inserted or self.mode not in {"markdown", "plain-text"}
+                or self.legacy_review or not self.markdown_document
+                or self.snapshot is None or self.canvas.snapshot is not self.snapshot
+                or not self.snapshot.exportable
+                or self.snapshot.document_id != self.source_session.document_id):
+            return
+        # No grid assumptions: the shortcut only covers natural left-to-right
+        # placement. A free-body template can still supply the page background.
+        base = self.markdown_document.source
+        if (base[position:position + 1] != "。"
+                or self.buffer.raw != base[:position] + base[position + 1:]):
+            return
+        if self.snapshot.revision != self.revision and (not patch or patch.revision != self.revision):
+            return
+        visible = self.canvas.viewport_rect()
+        template = self.flow.template
+        for index in self.canvas.pages_in_rect(visible):
+            target = terminal_stop(self.markdown_document, self.snapshot.pages[index], base,
+                                   position, self.flow.paragraph_align)
+            if target is None or not self.canvas.rect_for(target).intersects(visible):
+                continue
+            if hasattr(template, "layout") and any(f.paper_grid for f in template.layout(index).body_frames):
+                continue
+            self.canvas.preview_period_removal(index, target.occurrence_id, self.revision + 1)
+            break
+
+    @QtCore.Slot(int)
+    def period_preview_updated(self, revision):
+        if revision == self.revision:
+            self.status.setText("页面已局部更新，正在确认完整排版…")
 
     def _display_session(self):
         syncing_selection = self._syncing
@@ -861,12 +941,20 @@ class MixedWindow(ReviewWindow):
                 self.canvas.clear_document()
             self.page_picker.setEnabled(True)
         super().schedule_layout()
+        preview_revision = self.canvas.period_preview_revision()
+        if preview_revision is not None:
+            if preview_revision == self.revision and self.timer.isActive():
+                self.timer.start(120)
+            else:
+                self.canvas.clear_period_preview()
         if keep_startup:
             self.partial_revision = self.revision
             self.canvas.load_page(replace(self.canvas.snapshot, revision=self.revision), 0)
         if self.integrated and not self.legacy_review:
             if not keep_startup:
                 self.status.setText("正在更新分页预览…旧快照暂不可标记或导出")
+            if self.canvas.period_patch is not None:
+                self.period_preview_updated(self.canvas.period_patch.revision)
             self.run_label.setText(
                 "汉字："
                 + (self.run_path or "项目内嵌资源")
@@ -913,12 +1001,19 @@ class MixedWindow(ReviewWindow):
             "flow": self.flow,
             "cancelled": threading.Event(),
             "cache": self.build_cache,
+            "font_library": (self.reopen_font_library if self.source_session is self.reopen_font_session else None),
         }
 
     def launch_layout(self):
         if not self.integrated or self.legacy_review:
             return super().launch_layout()
         if self.closed or self.editor.composing or self.worker or self.source_error:
+            return
+        # Let an on-demand crop paint before full layout competes for the GIL.
+        # The deadline keeps authoritative layout moving if the crop fails.
+        period_wait = self.canvas.period_preview_wait_ms(self.revision)
+        if period_wait:
+            self.timer.start(period_wait)
             return
         args = self.build_arguments()
         key = digest([self.revision, self.mode, self.source_session.document_id])
@@ -933,6 +1028,9 @@ class MixedWindow(ReviewWindow):
     def publish_first_page(self, result):
         key, revision, snapshot, *kind = result
         if self.closed or key != self.current_key or revision != self.revision or not self.worker:
+            return
+        if self.snapshot and self.snapshot.document_id == snapshot.document_id:
+            # Keep the visible pages and their scroll position during edits.
             return
         self.show_partial_page(snapshot, *kind)
 
@@ -954,6 +1052,8 @@ class MixedWindow(ReviewWindow):
 
     def publish(self, result):
         accepted = result["revision"] == self.revision and result["key"] == self.current_key
+        if accepted and "snapshot" not in result:
+            self.canvas.clear_period_preview()
         if accepted and "resolver" in result:
             if self.startup_preview_key is not None and self.partial_revision == self.revision:
                 early = self.canvas.snapshot.pages[0]
@@ -964,6 +1064,10 @@ class MixedWindow(ReviewWindow):
             self.partial_revision = None
             self.partial_kind = ""
             self.page_picker.setEnabled(True)
+            if self.source_session is self.reopen_font_session:
+                if result.get("reconnected_font") and not self.run_path:
+                    self.run_path = result["reconnected_font"]
+                self.reopen_font_session = self.reopen_font_library = None
             self.resolver = result["resolver"]
             self.asset_lookup = result["asset_lookup"]
             self.markdown_document = result["document"]
@@ -1614,6 +1718,10 @@ class MixedWindow(ReviewWindow):
             self.page, style, self.flow = loaded.page, loaded.style, loaded.flow
             self.book = ReviewBook(reviews)
             self.run_path = self.symbol_path = ""
+            if loaded.resolver.font_identity:
+                from ..resource_catalog import workspace_for
+                self.reopen_font_session = self.source_session
+                self.reopen_font_library = workspace_for(self) / "fonts"
             self.mode = loaded.flow.content_mode
             self.optimize.setChecked(loaded.optimize)
             self.session_hash = loaded.file_hash

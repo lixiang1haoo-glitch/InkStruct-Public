@@ -1,13 +1,15 @@
 """Exclusive plotter serial access, isolated from the GUI thread."""
 
 from datetime import datetime, timezone
-from math import dist
-from queue import Queue
-from time import monotonic
+from math import dist, isfinite
+from queue import Empty, Queue
+import sys
+from time import monotonic, sleep
 
 from PySide6 import QtCore, QtSerialPort
 
-from .grbl import DEFAULT_WRITE_FEED, PEN_DOWN, STATIONARY_TOLERANCE_MM, ExternalHold, GrblLink, MachineError, MotionControl, PageInterrupted, Stopped
+from .communication import CommunicationLog
+from .grbl import Z_TOLERANCE_MM, ControlEvidence, PenDrive, PenHeightUnconfirmed, DEFAULT_WRITE_FEED, STATIONARY_TOLERANCE_MM, ExternalHold, GrblLink, MachineError, MotionControl, PageInterrupted, PageStopped, Stopped
 
 
 def serial_ports():
@@ -28,11 +30,18 @@ def port_category(info):
 
 
 class N1Serial:
+    trace_raw = True
+    trace = None
+
     def __init__(self, name):
         info = next((port for port in serial_ports() if port.portName() == name), None)
         if info is None:
             raise OSError(f"找不到所选串口 {name}。请刷新串口列表。")
         self.usb_serial = info.serialNumber()
+        description = getattr(info, "description", lambda: "")()
+        vendor = getattr(info, "vendorIdentifier", lambda: 0)()
+        product = getattr(info, "productIdentifier", lambda: 0)()
+        self.description = f"{description} · VID/PID {vendor:04X}/{product:04X}"
         self.port = QtSerialPort.QSerialPort(info)
         self.buffer = bytearray()
         port = self.port
@@ -50,7 +59,7 @@ class N1Serial:
 
     def write(self, data):
         if self.port.write(data) != len(data):
-            raise OSError(self.port.errorString())
+            raise OSError(f"无法向写字机发送指令。串口详情：{self.port.errorString()}")
         while self.port.bytesToWrite():
             if not self.port.waitForBytesWritten(200):
                 raise OSError("串口发送超时或设备已断开。")
@@ -65,9 +74,12 @@ class N1Serial:
                 if not self.port.waitForReadyRead(max(1, int(remaining * 1000))):
                     if self.port.error() not in (self.port.SerialPortError.NoError,
                                                 self.port.SerialPortError.TimeoutError):
-                        raise OSError(self.port.errorString())
+                        raise OSError(f"无法读取写字机回包。串口详情：{self.port.errorString()}")
                     return None
-            self.buffer.extend(bytes(self.port.readAll()))
+            raw = bytes(self.port.readAll())
+            if self.trace:
+                self.trace.record("RX", raw)
+            self.buffer.extend(raw)
             if len(self.buffer) > 65536:
                 raise OSError("设备响应超过串口缓冲上限。")
         line, _, rest = self.buffer.partition(b"\n")
@@ -84,6 +96,8 @@ class N1Serial:
 
 
 class N1Worker(QtCore.QThread):
+    startup_changed = QtCore.Signal(object, str)
+    idle_fault = QtCore.Signal(str)
     succeeded = QtCore.Signal(str, object)
     failed = QtCore.Signal(str, str, bool)
     pen_state = QtCore.Signal(object, object)
@@ -93,19 +107,32 @@ class N1Worker(QtCore.QThread):
     def __init__(self, parent=None, *, serial_factory=N1Serial):
         super().__init__(parent)
         self.serial_factory = serial_factory
+        self.trace = CommunicationLog()
+        self.drive = PenDrive()
+        self.needs_probe = False
+        self.measured_control = None
+        self.pen_observed = None
         self.requests = Queue()
         self.jog_fault_path = None
+        self.startup_guarded = False
+        self.startup_anchor = None
+        self.observe_first_idle = False
         self.stopped_at = self.closed_idle = None
         self.control = None
         self.closing = False
         self.retained_port = None
+        self.queue_needs_clear = False
 
     def submit(self, kind, *arguments):
         if self.closing:
             return False
-        self.control = MotionControl()
+        self.control = MotionControl(drive=self.drive)
         self.requests.put((kind, arguments, self.control))
         return True
+
+    def accept_control(self, evidence):
+        self.requests.put(("accept-control", (evidence,), None))
+        self.needs_probe = False
 
     def restore_idle_reference(self, xy):
         # Ordered ahead of any subsequent motion submitted by the GUI.
@@ -118,47 +145,164 @@ class N1Worker(QtCore.QThread):
                 self.control.stop_requested.set()
             self.requests.put(None)
 
+    def check_startup_anchor(self, link, control=None):
+        expected = self.startup_anchor
+        state = link.status(control)
+        if state.state not in {"Idle", "Run", "Jog", "Home"} or not state.position:
+            raise MachineError(f"设备状态无法确认：{state.state}。")
+        if state.offset != expected.offset and expected.offset is not None:
+            raise MachineError("设备工作坐标偏置已变化。")
+        if state.state != "Idle" or dist(state.position, expected.position) > STATIONARY_TOLERANCE_MM:
+            self.startup_anchor = link.referenced_idle_xy = None
+            self.observe_first_idle = False
+            self.startup_guarded = True
+            detail = "设备在没有下发运动指令时报告了移动。"
+            self.trace.record("开机位置复核", detail)
+            self.startup_changed.emit(state, detail)
+            raise ValueError(detail)
+
     def run(self):
         link = None
         try:
-            while (request := self.requests.get()) is not None:
+            while True:
+                watching = link and not self.retained_port and self.startup_anchor is not None
+                try:
+                    request = self.requests.get(timeout=.4 if watching else None)
+                except Empty:
+                    try:
+                        self.check_startup_anchor(link)
+                    except ValueError:
+                        pass  # The operator must confirm where the carriage actually stopped.
+                    except (MachineError, OSError) as error:
+                        self.startup_anchor = None
+                        self.retained_port = port_name
+                        self.trace.record("静止复核失败", str(error))
+                        self.idle_fault.emit(str(error))
+                    continue
+                if request is None:
+                    break
                 kind, args, control = request
+                if kind == "setup-drive":
+                    if link:
+                        self.drive = link.drive = args[0]
+                    continue
+                if kind == "accept-control":
+                    if link and args[0] == self.measured_control:
+                        self.drive = link.drive = args[0].drive
+                    continue
                 if kind == "restore-idle-reference":
                     if link is not None and not self.retained_port:
                         link.referenced_idle_xy = args[0]
                     continue
+                control.drive = self.drive
                 self.page_failure = None
                 self.stopped_at = None
+                self.pen_observed = None
+                slot = ""
+                detail = ""
+                if kind == "connect":
+                    slot = "连接"
+                    drive = args[2] if len(args) > 2 else PenDrive()
+                    detail = (f"{args[0]} · 115200 8N1 无流控 · Z落笔{'正向' if drive.positive else '负向'}"
+                              f" · 四轴回报取第{4 if drive.last_axis else 3}轴为Z")
+                elif kind == "pen":
+                    down = args[0]
+                    slot = "落笔" if down else "抬笔"
+                    height = args[2] if len(args) > 2 else self.drive.default
+                    detail = f"{slot} · 目标 Z={height if down else self.drive.up:g} mm"
+                self.trace.begin(kind, slot, detail)
+                if link is not None:
+                    link.preview_observer = control.observe_for_preview
                 try:
+                    if self.observe_first_idle and kind not in {"connect", "disconnect", "startup-rest"} and not kind.startswith("position"):
+                        self.observe_first_idle = False
+                        self.startup_anchor = None
+                    if (link and self.startup_guarded and not self.retained_port
+                            and kind not in {"connect", "disconnect", "startup-rest"}):
+                        if self.startup_anchor is None:
+                            raise ValueError("请先确认开机自检和移动已结束。")
+                        self.check_startup_anchor(link, control)
                     if kind == "connect":
                         if link is not None and self.retained_port != args[0]:
                             raise ValueError("请先断开当前串口。")
                         recovering = link is not None
                         port_name = args[0]
+                        if recovering and self.queue_needs_clear and getattr(link, "openink_queue_unresolved", False):
+                            from .openink import clear_retained_queue
+                            clear_retained_queue(link, control)
+                            self.queue_needs_clear = False
                         serial = link.serial if recovering else self.serial_factory(port_name)
+                        if isinstance(serial, N1Serial):
+                            serial.trace = self.trace
+                            self.trace.record("串口", serial.description)
+                        self.drive = drive
+                        control.drive = drive
                         expected_serial = args[1] if len(args) > 1 else ""
-                        link = GrblLink(serial, phase=self.phase.emit,
+                        link = GrblLink(serial, drive=drive, trace=self.trace, phase=self.phase.emit,
                                         progress=self.progress.emit,
                                         pen_state=lambda state: self.pen_state.emit(control, state))
                         if len(args) > 1 and getattr(serial, "usb_serial", expected_serial) != expected_serial:
                             raise MachineError("USB 设备与档案不符，请断开串口后重新选择写字机。")
-                        result = link.connect()
-                        fresh = link.require_idle()
+                        self.trace.record("连接", "复用已打开的串口" if recovering else "已打开所选串口")
+                        managed = len(args) > 3
+                        evidence = args[3] if managed else None
+                        self.startup_anchor = None
+                        self.startup_guarded = bool(len(args) > 4 and args[4])
+                        result = link.connect(evidence, commissioning=managed, control=control)
+                        self.measured_control = None
+                        self.needs_probe = not link.control_verified
+                        self.mm_per_report_unit = link.mm_per_report_unit
+                        if managed:
+                            link.observing_startup = True
+                            fresh = link.startup_idle(link.status(control), control)
+                            link.observing_startup = False
+                            if fresh.position is None:
+                                raise MachineError("设备没有返回可核对的工作坐标。")
+                            self.startup_guarded |= link.startup_motion_seen
+                        else:
+                            fresh = link.require_idle()
                         self.stable_on_connect = (result.offset is not None and fresh.offset == result.offset
                                                   and dist(result.position, fresh.position) <= STATIONARY_TOLERANCE_MM)
+                        self.trace.record("握手", f"固件={link.firmware_report or '未报告'} · "
+                                          f"静止读数一致={self.stable_on_connect} · 偏置={fresh.offset}")
                         result = fresh
+                        self.observe_first_idle = managed and not self.startup_guarded
+                        self.startup_anchor = fresh if self.observe_first_idle else None
                         self.reset_on_connect = recovering or link.saw_reset
                         self.retained_port = None
                     elif link is None:
                         raise MachineError("设备尚未连接。")
                     elif kind == "disconnect":
-                        if not self.retained_port:
+                        if not self.retained_port and not self.startup_guarded:
                             self.stopped_at = link.verify_rest(control, link.require_idle(control))
                         link.serial.close()
+                        self.observe_first_idle = False
+                        self.startup_anchor = None
+                        self.startup_guarded = False
                         link = result = None
                         self.retained_port = None
                     elif self.retained_port:
                         raise ValueError("请先重新读取设备状态。")
+                    elif kind == "startup-rest":
+                        self.observe_first_idle = False
+                        self.startup_guarded = True
+                        self.startup_anchor = link.referenced_idle_xy = None
+                        first = link.status(control)
+                        sleep(.2)
+                        second = link.status(control)
+                        if (first.state != "Idle" or second.state != "Idle" or not first.position or not second.position
+                                or dist(first.position, second.position) > STATIONARY_TOLERANCE_MM
+                                or first.offset != second.offset):
+                            raise ValueError("设备尚未停稳。请等待开机自检和移动全部结束，再确认。")
+                        self.startup_anchor = result = second
+                    elif kind == "probe-units":
+                        self.measured_control = None
+                        result = link.probe_units(control, *args)
+                        self.measured_control = ControlEvidence(link.firmware_report, link.declared_scale,
+                                                                link.mm_per_report_unit, self.drive)
+                        self.mm_per_report_unit = link.mm_per_report_unit
+                    elif (managed and self.needs_probe and kind not in {"pen", "position-read"}):
+                        raise ValueError("请在初始化向导中识别坐标单位。")
                     elif kind == "position-datum":
                         result = link.confirm_datum_position(control, retry_unstable=bool(args and args[0]))
                     elif kind.startswith("position"):
@@ -177,27 +321,81 @@ class N1Worker(QtCore.QThread):
                         target, area = args[:2]
                         feed = args[2] if len(args) == 3 else DEFAULT_WRITE_FEED
                         result = link.move_to(target, area, control, feed=feed)
-                    elif kind == "calibrate-height":
-                        height, area = args
-                        result = link.set_pen(True, area, control, height=height)
-                    elif kind == "calibrate-line":
-                        page, area, feed, height = args
-                        result = link.run_page(page, area, control, feed=feed, height=height)
                     elif kind == "pen":
                         down, area = args[:2]
-                        height = args[2] if len(args) == 3 else PEN_DOWN
-                        result = link.set_pen(down, area, control, height=height)
+                        height = args[2] if len(args) >= 3 else self.drive.default
+                        speed = args[3] if len(args) > 3 else self.drive.writing_z_feed
+                        if sys.platform == "win32":
+                            from .openink import manual_pen
+                            result = manual_pen(link, control, height if down else self.drive.up, speed)
+                        else:
+                            result = link.set_pen(down, area, control, height=height, feed=speed)
+                    elif kind == "setup-xy":
+                        result = link.setup_xy(*args, control)
+                    elif kind == "setup-z":
+                        from .openink import manual_pen
+                        value, relative, feed = args
+                        start = link.require_idle(control, check_reference=False)
+                        target = round(start.position[2] + value, 3) if relative else value
+                        if not isfinite(target):
+                            raise ValueError("请输入有效的 Z 坐标。")
+                        result = (manual_pen(link, control, target, feed, initial=start) if sys.platform == "win32" else
+                                  link.set_pen(True, None, control, height=target, feed=feed))
+                    elif kind == "setup-line":
+                        from .openink import manual_pen, write_page
+                        from .physical import MachinePage, MachineStroke
+                        axes, area, feed, height, z_feed = args
+                        state = link.require_idle(control, for_motion=True)
+                        start = state.position[:2]
+                        registration = axes.register((0, 0), start)
+                        delta = axes.map(3., 0.)
+                        end = tuple(a + b for a, b in zip(start, delta, strict=True))
+                        page = MachinePage(0, (MachineStroke("试线", (start, end), .2),), registration)
+                        page.check(area, start)
+                        if abs(state.position[2] - self.drive.up) > Z_TOLERANCE_MM:
+                            if sys.platform == "win32":
+                                manual_pen(link, control, self.drive.up, z_feed)
+                            else:
+                                link.set_pen(False, area, control)
+                        writer = write_page if sys.platform == "win32" else type(link).run_page
+                        result = writer(link, page, area, control, feed=feed, height=height, z_feed=z_feed)
                     elif kind == "touch":
                         result = link.touch(*args, control)
                     elif kind == "axis-trial":
-                        axes, area, feed, confirmed_area = args
-                        result = link.trial_axes(axes, area, feed, control, confirmed_area=confirmed_area)
+                        axes, area, feed, confirmed_area, height, z_feed = args
+                        writer = None
+                        if sys.platform == "win32":
+                            from .openink import write_page
+                            writer = write_page
+                        result = link.trial_axes(axes, area, feed, control, confirmed_area=confirmed_area,
+                                                 writer=writer, height=height, z_feed=z_feed)
                     elif kind in {"dry", "write"}:
                         page, area, feed, *settings = args
                         options = dict(settings[0]) if settings else {}
                         dock = options.pop("failure_dock", None)
+                        self.trace.record("作业", f"页={page.index + 1} · 笔数={len(page.strokes)} · 速度={feed} · "
+                                          f"书写Z速度={options.get('z_feed', link.drive.writing_z_feed)} · 工作范围={area} · 从已完成 {options.get('start', 0)} 笔开始")
                         try:
-                            result = link.run_page(page, area, control, dry_run=kind == "dry", feed=feed, **options)
+                            if sys.platform == "win32":
+                                from .openink import write_page
+                                result = write_page(link, page, area, control, dry_run=kind == "dry", feed=feed, **options)
+                            else:
+                                result = link.run_page(page, area, control, dry_run=kind == "dry", feed=feed, **options)
+                        except PageStopped as stop:
+                            # The page cancellation stays latched. The return is a new,
+                            # independently stoppable motion on the same serial session.
+                            control = MotionControl(drive=self.drive, returning_after_stop=True)
+                            self.control = control
+                            if self.closing:
+                                raise Stopped("设备正在关闭。")
+                            link.preview_observer = control.observe_for_preview
+                            self.page_failure = str(stop)
+                            anchor = link.verify_rest(control, stop.anchor)
+                            if anchor.offset is None:
+                                raise MachineError("停止后设备未报告工作偏置。")
+                            result, parked = link.park_interrupted_page(anchor, control, area, dock, feed)
+                            self.page_failure += (" 笔尖已抬起并回到停靠点。" if parked else
+                                                  " 已原地抬笔，请核对停靠点和工作范围。")
                         except PageInterrupted as error:
                             self.page_failure = str(error)
                             result, parked = link.park_interrupted_page(error.anchor, control, area, dock, feed)
@@ -209,11 +407,20 @@ class N1Worker(QtCore.QThread):
                         while not control.finish_unless_paused():
                             result = link.manual_at_rest(result, control)
                         link.motion_active = False
+                        if self.startup_anchor is not None and not kind.startswith("position"):
+                            self.startup_anchor = result
                         if link.referenced_idle_xy is not None and result.state == "Idle":
                             link.referenced_idle_xy = result.position[:2]
+                    self.trace.record("结果", f"{result}" if result is not None else "已断开")
                     self.succeeded.emit(kind, result)
                 # A failed request must not unwind the serial owner's event loop.
                 except Exception as error:
+                    if link is not None:
+                        link.preview_observer = None
+                    control.observe_for_preview(None)
+                    if isinstance(error, PenHeightUnconfirmed):
+                        self.pen_observed = error.actual
+                    self.trace.record("失败", f"{type(error).__name__}: {error}")
                     motion = bool(link and link.motion_active)
                     session_lost = motion or not isinstance(error, ValueError)
                     fault = None
@@ -236,9 +443,11 @@ class N1Worker(QtCore.QThread):
                                 if fault is not None:
                                     fault["reports_at_stop"] = list(link.recent_reports)
                             except Exception as stop_error:
+                                self.trace.record("停止失败", str(stop_error))
                                 if fault is not None:
                                     fault["stop_error"] = str(stop_error)
                         self.retained_port = port_name
+                        self.queue_needs_clear = bool(getattr(link, "openink_queue_unresolved", False))
                     detail = (self.page_failure + " " if self.page_failure else "") + str(error)
                     if self.retained_port and getattr(link.serial, "unavailable", False):
                         detail += " 当前串口不可用，请检查 USB，手动断开串口后重新连接。"
@@ -253,7 +462,10 @@ class N1Worker(QtCore.QThread):
                             detail += f" 本次回包已保存至 {fault_path.name}。"
                         except Exception as log_error:
                             detail += f" 本次故障记录未保存：{log_error}"
+                    self.trace.record("处理结果", detail)
                     self.failed.emit(kind, detail, session_lost)
+                finally:
+                    self.trace.end()
         finally:
             if link is not None:
                 try:
@@ -263,3 +475,4 @@ class N1Worker(QtCore.QThread):
                     self.closed_idle = None
                 finally:
                     link.serial.close()
+                    self.trace.record("串口", "应用退出，串口已关闭")

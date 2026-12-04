@@ -381,6 +381,8 @@ def main(argv: list[str] | None = None, *, create_only=False, workspace=None, da
             self.apply_ui_settings(selected)
 
     application = QtWidgets.QApplication.instance() or QtWidgets.QApplication(arguments)
+    from .qt_locale import install_zh_cn
+    install_zh_cn(application)
     if create_only:
         return CollectorWindow()
     application.setOrganizationName("InkStruct")

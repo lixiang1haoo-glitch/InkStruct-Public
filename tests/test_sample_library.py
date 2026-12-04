@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
@@ -16,6 +17,34 @@ def catalog(path, writer, name='书写者'):
     (path / 'samples' / writer).mkdir(parents=True)
     result.rename_writer(writer, name)
     return result
+
+
+@pytest.mark.parametrize('failures', [1, 7])
+def test_windows_busy_sample_directory(tmp_path, monkeypatch, failures):
+    from inkstruct.sample_library import rename_sample_directory
+    source, destination = tmp_path / 'stage', tmp_path / 'samples'
+    source.mkdir()
+    (source / 'sample').write_bytes(b'test')
+    rename = Path.rename
+    attempts = []
+
+    def busy(path, target):
+        attempts.append(path)
+        if len(attempts) <= failures:
+            error = PermissionError('busy')
+            error.winerror = 5
+            raise error
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, 'rename', busy)
+    monkeypatch.setattr('inkstruct.sample_library.time.sleep', lambda _: None)
+    if failures == 1:
+        rename_sample_directory(source, destination)
+        assert len(attempts) == 2 and (destination / 'sample').read_bytes() == b'test'
+    else:
+        with pytest.raises(PermissionError):
+            rename_sample_directory(source, destination)
+        assert len(attempts) == 7 and source.exists() and not destination.exists()
 
 
 def write(catalog, kind, writer, value):

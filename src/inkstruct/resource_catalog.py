@@ -205,6 +205,11 @@ class TemplateStore:
         return self._add(raw, template, source, self.entries())
 
     @catalog_write
+    def create(self, candidate):
+        """Save an independent first revision directly in the managed library."""
+        return self._save_revision(candidate, None, '', self.entries())
+
+    @catalog_write
     def save_revision(self, parent_id, candidate, *, original=None):
         entries = self.entries()
         parent = next((entry for entry in entries if entry['id'] == parent_id), None)

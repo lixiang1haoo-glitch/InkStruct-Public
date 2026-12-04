@@ -112,7 +112,22 @@ def main():
             rebuild(staged, lock["makemeahanzi_revision"], expected["locale_set"], expected["revision"])
             result = verify_structure(staged, expected)
             os.link(staged, DATABASE)
-    print(json.dumps({"verified_downloads": len(lock["downloads"]), "structure": result}, indent=2))
+    import lzma
+    rules = lock["generation_structure"]
+    target = DATABASE.with_name("generation-v2.sqlite3")
+    packed = ROOT / "packaging/generation-v2.sqlite3.xz"
+    if digest(packed) != rules["packed_sha256"]:
+        raise ValueError("Generation rules archive checksum mismatch")
+    if not target.exists():
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            stage = Path(tmp) / target.name
+            stage.write_bytes(lzma.decompress(packed.read_bytes()))
+            if digest(stage) != rules["file_sha256"]:
+                raise ValueError("Generation rules checksum mismatch")
+            os.link(stage, target)
+    if digest(target) != rules["file_sha256"]:
+        raise ValueError("Installed generation rules checksum mismatch")
+    print(json.dumps({"generation_structure":rules, "verified_downloads": len(lock["downloads"]), "structure": result}, indent=2))
 
 
 if __name__ == "__main__":

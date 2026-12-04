@@ -43,7 +43,7 @@ def test_missing_supported_references_keep_errors_but_allow_explicit_export(tmp_
     assert can_export_with_image_omission(snapshot)
     before = page_svg(snapshot, 0, debug=True)
     diagnostics = snapshot.diagnostics
-    with pytest.raises(ValueError, match='Unresolved'):
+    with pytest.raises(ValueError, match='文档还有待处理的问题'):
         plan_from_snapshot(snapshot)
     scope = reference_image_export_scope(snapshot)
     item, = scope['omitted_images']
@@ -107,7 +107,7 @@ def test_other_errors_and_uncorrelated_missing_errors_still_block(code):
     span = snapshot.pages[0].images[0].span
     broken = replace(snapshot, diagnostics=snapshot.diagnostics + (Diagnostic(code, 'blocked', span),))
     assert not can_export_with_image_omission(broken)
-    with pytest.raises(ValueError, match='Unresolved'):
+    with pytest.raises(ValueError, match='文档还有待处理的问题'):
         plan_from_snapshot(broken, omit_reference_images=True)
     unmatched = replace(snapshot, diagnostics=(Diagnostic('image-resource-missing', 'unknown image', SourceSpan(0, 0)),))
     assert not can_export_with_image_omission(unmatched)

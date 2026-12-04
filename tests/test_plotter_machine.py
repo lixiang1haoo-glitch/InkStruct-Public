@@ -29,9 +29,16 @@ class SimulatedGrbl:
         self.closed = False
         self.trace = []
         self.unit_setting = "$13=0 (report inches, bool)"
+        self.idle_delay = 255
+        self.store_idle_delay = True
         self.firmware = "[VER:1.1f / CX-Elite V2.1.003:]"
         self.hard_limits = "$21=0"
         self.report = lambda state, coords: f"<{state}|WPos:{coords}|WCO:0,0,0>"
+
+    def verified_profile(self, profile):
+        from dataclasses import replace
+        from inkstruct.plotter.grbl import ControlEvidence
+        return replace(profile, control_evidence=ControlEvidence(self.firmware, 1., 1., profile.pen_drive))
 
     def write(self, data):
         self.packets.append(data)
@@ -60,11 +67,21 @@ class SimulatedGrbl:
             self.held = False
             self.run_reports = 0
             self.responses.clear()
+            self.responses.append("Grbl 1.1f")
         else:
             if data == b"$$\n":
+                if self.idle_delay is not None:
+                    self.responses.append(f"$1={self.idle_delay} (step idle delay, msec)")
                 self.responses.extend((self.unit_setting, "$20=0", self.hard_limits))
+            elif data == b"$1=255\n" and self.store_idle_delay:
+                self.idle_delay = 255
+            elif data == b"$G\n":
+                self.responses.append("[GC:G0 G54 G17 G21 G90 G94]")
             elif data == b"$I\n":
                 self.responses.extend((self.firmware, "[OPT:VMPHL,15,1023]"))
+            elif data == b"$J=G91 G21 X1 F60\n":
+                self.position[0] += 1.
+                self.run_reports = 2
             elif data.startswith(b"G1 "):
                 if self.fail_next_motion:
                     self.unavailable = True
@@ -393,7 +410,7 @@ def wait():
     assert panel.busy is None, panel.report.text()
 
 try:
-    panel.save_profile(DeviceProfile.create("测试 N1", "COM3", "first"))
+    panel.save_profile(transport.verified_profile(DeviceProfile.create("测试 N1", "COM3", "first")))
     setup = DeviceDialog(panel)
     assert setup.devices.count() == 1
     setup.link.click()
@@ -488,6 +505,35 @@ finally:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_grbl_holds_steppers_on_connect_and_skips_redundant_write():
+    serial = SimulatedGrbl()
+    serial.idle_delay = 25
+    state = GrblLink(serial).connect(commissioning=True)
+    assert state.position == (0., 0., 0.) and serial.idle_delay == 255
+    assert serial.commands == [b"?", b"$$\n", b"$I\n", b"?", b"$1=255\n", b"$$\n", b"?"]
+    serial.commands.clear()
+    GrblLink(serial).connect(commissioning=True)
+    assert serial.commands == [b"?", b"$$\n", b"$I\n", b"?"]
+
+
+@pytest.mark.parametrize("failure", ["missing", "not_saved", "rejected"])
+def test_grbl_connection_reports_unverified_stepper_hold(failure):
+    serial = SimulatedGrbl()
+    serial.idle_delay = None if failure == "missing" else 25
+    serial.store_idle_delay = False
+
+    def reject(command):
+        if failure == "rejected" and command == b"$1=255\n":
+            serial.responses.pop()
+            serial.responses.append("error:3")
+
+    serial.on_write = reject
+    with pytest.raises(MachineError, match={"missing": r"\$1 空闲延时", "not_saved": r"读回 \$1=25",
+                                           "rejected": "error:3"}[failure]):
+        GrblLink(serial).connect(commissioning=True)
+    assert serial.commands.count(b"$1=255\n") == (failure != "missing")
+
+
 @pytest.mark.parametrize("setting", ["$13=0", "$13=0 (report inches, bool)"])
 def test_grbl_work_coordinates_use_offset_and_do_not_move_on_connect(setting):
     status = decode_status("<Idle|MPos:10,20,30,40|WCO:2,4,6,0>")
@@ -512,8 +558,8 @@ def test_grbl_reconnect_discards_the_startup_ack_before_querying_units():
     assert not link.responses
 
 
-@pytest.mark.parametrize("setting", ["$13=1", "$13=1 (report inches, bool)", "$13=0.5", "$13=unknown"])
-def test_grbl_connect_rejects_unknown_or_nonmetric_reporting(setting):
+@pytest.mark.parametrize("setting", ["$13=2", "$13=0.5", "$13=unknown", ""])
+def test_grbl_connect_rejects_unknown_reporting_units(setting):
     serial = SimulatedGrbl()
     serial.unit_setting = setting
     with pytest.raises(MachineError, match="毫米"):
@@ -559,7 +605,7 @@ def test_ack_is_not_completion_and_dry_run_traverses_the_exact_written_path(dry_
     assert state.state == "Idle" and state.position == (19, 29, 0)
 
 
-def test_short_points_are_batched_to_six_and_preserve_pen_order():
+def test_short_ink_segments_stream_on_ack_and_preserve_pen_order():
     serial = SimulatedGrbl()
     serial.position[:] = [10, 10, 0]
     link = GrblLink(serial)
@@ -568,7 +614,7 @@ def test_short_points_are_batched_to_six_and_preserve_pen_order():
     page = PlotPage(0, 50, 50, (PlotStroke("dense", points),))
     link.run_page(position_page(page, PaperRegistration((0, 0))), WorkArea(0, 0, 50, 50), MotionControl(), feed=2500)
     packets = [p.splitlines() for p in serial.packets if p.startswith(b"G1 X")]
-    assert [len(p) for p in packets] == [6, 6, 2]
+    assert [len(p) for p in packets] == [1] * 14
     assert [line for p in packets for line in p] == [link.xy_command(point, 2500).encode() for point in points[1:]]
     arm = serial.commands.index(b"G1 Z-1.6 F5000\n")
     assert b"G1 X10.5000 Y10.0000 F2500\n" in serial.commands[arm + 1:]
@@ -663,10 +709,9 @@ def test_preflight_rejects_out_of_bounds_before_any_motion():
     assert all(command in {b"?", b"$$\n", b"$I\n"} for command in serial.commands)
     with pytest.raises(ValueError, match="点动终点"):
         link.jog((-1, 0), WorkArea(0, 0, 15, 15), MotionControl())
-    serial.position[2] = -5
-    with pytest.raises(MachineError, match="升降笔范围"):
-        link.touch(WorkArea(0, 0, 15, 15), MotionControl())
     assert all(command in {b"?", b"$$\n", b"$I\n"} for command in serial.commands)
+    serial.position[2] = -5
+    assert link.touch(WorkArea(0, 0, 15, 15), MotionControl()).position == (0., 0., link.drive.up)
 
 
 def test_connect_reads_intermittent_work_offset_before_alignment():
@@ -763,6 +808,7 @@ profile = DeviceProfile("device", "N1", "COM-test", axes=DeviceAxes(mirror_x=Tru
 from dataclasses import replace
 from inkstruct.plotter.profiles import DeviceDatum
 profile = replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="retained"))
+profile = transport.verified_profile(profile)
 dialog.save_profile(profile)
 dialog.confirm = lambda *_: True
 dialog.set_document(snapshot, 0, True)
@@ -808,7 +854,7 @@ try:
     dialog.confirm = lambda *_: True
     dialog.write_button.click()
     wait_for(lambda: "可以取纸" in dialog.report.text() and dialog.busy is None)
-    assert b"G1 Z-1.6 F5000\n" in transport.commands
+    assert b"G1 G90 Z-1.600 F5000\n" in transport.commands
     assert dialog.write_button.isEnabled()
 
     dialog.return_button.click()
@@ -875,6 +921,7 @@ profile = DeviceProfile("device", "N1", "COM-test", area=WorkArea(0, 0, 100, 100
                         limit_area_enabled=True)
 from inkstruct.plotter.profiles import DeviceDatum
 profile = replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero"))
+profile = transport.verified_profile(profile)
 p.save_profile(profile)
 p.confirm = lambda *_: True
 try:
@@ -923,7 +970,7 @@ try:
     assert p.nudge.isEnabled() and p.confirmed_area is None and not p.write_button.isEnabled()
 
     p.confirm = lambda *_: True
-    assert p.pen_button.isVisible() and not p.pen_raised and not p.link_button.isEnabled()
+    assert p.pen_button.isVisible() and not p.pen_raised and p.link_button.isEnabled()
     p.pen_button.click()
     wait_for(lambda: p.pen_raised and p.busy is None)
     assert p.pen_button.isVisible() and p.pen_button.text() == "落笔"
@@ -961,10 +1008,12 @@ try:
     p.write_button.click()
     wait_for(lambda: any(command.startswith(b"G1 ") for command in transport.commands[previous:]))
     p.stop_button.click()
-    wait_for(lambda: p.busy is None and p.device is None)
-    assert b"\x18" in transport.commands and not transport.closed
-    assert p.link_button.text() == "重新读取状态" and p.release_port_button.isVisible()
-    assert not p.dry_button.isEnabled() and p.registration is None
+    wait_for(lambda: p.busy is None)
+    assert b"\x18" in transport.commands[previous:] and not transport.closed
+    assert p.device.position == (0, 0, 0) and tuple(p.frame) == (0, 0), (p.device, p.frame, p.report.text())
+    assert "回到停靠点" in p.report.text() and not p.worker.retained_port
+    assert p.dry_button.isEnabled() and p.registration is not None
+    assert p.journal.read() == (0, False)  # stopped during approach on the fresh sheet
     p.set_document(replace(snap, snapshot_id="new", revision=1), 0, True)
     assert p.snapshot.revision == 1
 finally:

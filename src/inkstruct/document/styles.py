@@ -14,14 +14,16 @@ from .line_svg import LineSvgResource
 from .table_style import TableStyle
 from .template import PageTemplate, TemplateBinding, template_from_record
 
-FLOW_STYLE_VERSIONS = tuple(f"inkstruct_flow_style_v{version}" for version in range(1, 8))
+FLOW_STYLE_VERSIONS = tuple(f"inkstruct_flow_style_v{version}" for version in range(1, 10))
+BODY_MARGIN_FIELDS = ("body_margin_top_mm", "body_margin_right_mm", "body_margin_bottom_mm", "body_margin_left_mm")
 
 
 def omit_versioned_fields(record):
     version = FLOW_STYLE_VERSIONS.index(record["schema_version"]) + 1
     for introduced, keys in ((3, ("latin_spacing",)), (4, ("punctuation_spacing",)),
                              (5, ("paragraph_align", "han_variation")), (6, ("han_spacing",)),
-                             (7, ("digits_follow_latin",))):
+                             (7, ("digits_follow_latin",)),
+                             (8, ("grid_first_indent", "grid_list_indent", "grid_quote_indent", "grid_align")), (9, BODY_MARGIN_FIELDS)):
         if version < introduced:
             for key in keys:
                 record.pop(key)
@@ -53,7 +55,19 @@ class FlowStyle:
     han_variation: HanVariation = field(default_factory=HanVariation)
     han_spacing: str = "handwriting"
     digits_follow_latin: bool = True
+    grid_first_indent: int = 0
+    grid_list_indent: int = 1
+    grid_quote_indent: int = 1
+    grid_align: str = "left"
     content_mode: str = "markdown"
+    body_margin_top_mm: float = 0
+    body_margin_right_mm: float = 0
+    body_margin_bottom_mm: float = 0
+    body_margin_left_mm: float = 0
+
+    @property
+    def body_margins(self):
+        return tuple(getattr(self, key) for key in BODY_MARGIN_FIELDS)
 
     @property
     def source_dialect(self):
@@ -67,6 +81,9 @@ class FlowStyle:
 
     def layout_record(self):
         record = asdict(self)
+        if not any(self.body_margins):
+            for key in BODY_MARGIN_FIELDS:
+                record.pop(key)
         if self.content_mode == "markdown":
             record.pop("content_mode")
         if record['template'] is not None:
@@ -97,7 +114,7 @@ class FlowStyle:
             raise ValueError("Invalid body digit spacing policy")
         version = FLOW_STYLE_VERSIONS.index(self.schema_version)
         if self.digits_follow_latin:
-            version = 6
+            version = max(version, 6)
         elif self.han_spacing == "handwriting":
             version = max(version, 5)
         elif self.paragraph_align != "left" or self.han_variation != HanVariation():
@@ -106,6 +123,16 @@ class FlowStyle:
             version = max(version, 3)
         elif self.latin_spacing != "capture":
             version = max(version, 2)
+        margins = self.body_margins
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in margins):
+            raise ValueError("正文框边距必须是有限的毫米数。")
+        if any(margins):
+            version = max(version, 8)
+        cells = (self.grid_first_indent, self.grid_list_indent, self.grid_quote_indent)
+        if any(type(n) is not int or not 0 <= n <= 100 for n in cells) or self.grid_align not in {"left", "center", "right"}:
+            raise ValueError("Invalid cell paragraph settings")
+        if cells != (0, 1, 1) or self.grid_align != "left":
+            version = max(version, 7)
         object.__setattr__(self, "schema_version", FLOW_STYLE_VERSIONS[version])
         corrections = tuple(GlyphCorrection(**v) if isinstance(v, dict) else v
                             for v in self.glyph_corrections)

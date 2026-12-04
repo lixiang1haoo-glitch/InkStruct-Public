@@ -51,16 +51,16 @@ def local_raster_reference_name(source: str) -> str | None:
 
 def decoded_image(raw):
     if len(raw) > MAX_BYTES:
-        raise ValueError("Image exceeds the 8 MB resource limit")
+        raise ValueError("图片超过 8 MB 资源上限")
     try:
         with Image.open(io.BytesIO(raw)) as image:
             if image.format not in {"PNG", "JPEG"}:
-                raise ValueError("Raster references support PNG and JPEG only")
+                raise ValueError("位图参考只支持 PNG 和 JPEG")
             if image.width * image.height > MAX_PIXELS or getattr(image, "n_frames", 1) != 1:
-                raise ValueError("Image must be a single frame of at most 2 million pixels")
+                raise ValueError("图片须为单帧，且最多 200 万像素")
             return ImageOps.exif_transpose(image).convert("RGBA")
     except Image.DecompressionBombError as error:
-        raise ValueError("Image exceeds pixel budget") from error
+        raise ValueError("图片像素数超出上限") from error
 
 
 @dataclass(frozen=True)
@@ -117,7 +117,7 @@ class RasterResource:
     def from_file(cls, path, source):
         path = Path(path)
         if path.stat().st_size > MAX_BYTES:
-            raise ValueError("Image exceeds the 8 MB resource limit")
+            raise ValueError("图片超过 8 MB 资源上限")
         raw = path.read_bytes()
         image = decoded_image(raw)
         buffer = io.BytesIO()
@@ -205,17 +205,17 @@ def import_local_images(document, flow, root):
                 or not source
             ):
                 raise ValueError(
-                    "Import a local relative PNG/JPEG or single-line SVG, or explicitly attach a file in image settings"
+                    "请使用相对路径导入本地 PNG、JPEG 或单线 SVG，也可以在图片设置中手动选取文件"
                 )
             file = (root / local).resolve()
             if not file.is_relative_to(root):
-                raise ValueError("Image path escapes the selected image root")
+                raise ValueError("图片路径超出所选资源目录")
             if len(resources) >= MAX_IMAGE_RESOURCES:
-                raise ValueError("Image catalog exceeds 64 resources")
+                raise ValueError("图片资源最多 64 项")
             resource = import_image_file(file, source)
             size = encoded_size(resource)
             if catalog_size + size > MAX_IMAGE_CATALOG_BYTES:
-                raise ValueError("Image catalog exceeds its 128 MB encoded-data budget")
+                raise ValueError("图片资源编码后超过 128 MB 上限")
             resources[source] = resource
             catalog_size += size
         except FileNotFoundError as error:

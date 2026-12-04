@@ -60,7 +60,7 @@ def read_target_file(path):
                   'encoding': 'utf-8-sig', 'normalization': 'none'}
 
 
-def _han(text):
+def contains_han(text):
     from .assets.glyph_provider import is_han
     return any(is_han(c) or unicodedata.name(c, '').startswith('CJK COMPATIBILITY IDEOGRAPH') or c == '〇' for c in text)
 
@@ -86,13 +86,13 @@ def extract_document(source, supported, *, flow=None, identity=None):
     for root in roots:
         for node in root.walk():
             for occurrence in node.occurrences:
-                if _han(occurrence.text):
+                if contains_han(occurrence.text):
                     found.append((occurrence.span.start, occurrence.text, asdict(occurrence.span), 'text'))
             if node.math:
                 for math in node.math.walk():
-                    if math.occurrence_id and _han(math.value):
+                    if math.occurrence_id and contains_han(math.value):
                         for _, cluster in clusters(math.value):
-                            if _han(cluster):
+                            if contains_han(cluster):
                                 found.append((math.span.start, cluster, asdict(math.span), 'math'))
     found.sort(key=lambda row: row[0])
     origin = {'kind': 'document', 'sha256': hashlib.sha256(source.encode()).hexdigest(),

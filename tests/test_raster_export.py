@@ -43,14 +43,14 @@ def test_explicit_omission_exports_all_ink_and_auditable_images(tmp_path):
 
 def test_omission_never_bypasses_errors_or_makes_up_resources(tmp_path):
     snapshot = layout_markdown(parse_markdown('![1](missing.svg)'), resolver())
-    with pytest.raises(ValueError, match='Unresolved'):
+    with pytest.raises(ValueError, match='文档还有待处理的问题'):
         plan_from_snapshot(snapshot, omit_reference_images=True)
     resource = RasterResource.from_file(raster(tmp_path), 'plot.png')
     snapshot = layout_markdown(parse_markdown('![1](plot.png)'), resolver(),
                                flow=FlowStyle(images=(resource,)))
     broken = replace(snapshot, diagnostics=snapshot.diagnostics + (
         Diagnostic('asset-missing', 'missing glyph', SourceSpan(0, 1)),))
-    with pytest.raises(ValueError, match='Unresolved'):
+    with pytest.raises(ValueError, match='文档还有待处理的问题'):
         plan_from_snapshot(broken, omit_reference_images=True)
 
 

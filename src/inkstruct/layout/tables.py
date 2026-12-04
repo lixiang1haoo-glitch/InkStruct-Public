@@ -77,9 +77,9 @@ def _preferred_total(count, constraints, base, shares):
 def _widths(model, style, constraints, preferred, issues, available_widths):
     count, width = model.columns, style.width_mm
     if style.columns and len(style.columns) != count:
-        raise ValueError(f"Table needs {count} column sizes")
+        raise ValueError(f"须为表格设置 {count} 项列宽")
     if style.column_alignments and len(style.column_alignments) != count:
-        raise ValueError(f"Table needs {count} column alignments")
+        raise ValueError(f"须为表格设置 {count} 项列对齐方式")
     base = style.padding_left_mm + style.padding_right_mm + style.stroke_width_mm
     minimum = _interval_minimum(count, constraints, base)
     if style.total_width_mode == "content":
@@ -108,7 +108,7 @@ def _widths(model, style, constraints, preferred, issues, available_widths):
             issues.append(
                 Diagnostic(
                     "table-fixed-width-mismatch",
-                    "Fixed columns must sum to the configured table width",
+                    "各固定列宽之和须等于表格总宽度",
                     model.node.span,
                 )
             )
@@ -129,7 +129,7 @@ def _widths(model, style, constraints, preferred, issues, available_widths):
             issues.append(
                 Diagnostic(
                     "table-width-overflow",
-                    f"Table needs at least {sum(minimum):.3f} mm; configured {width:.3f} mm. Increase width or reduce character size.",
+                    f"表格至少需要 {sum(minimum):.3f} mm，目前设置为 {width:.3f} mm。请加宽表格或减小字号。",
                     model.node.span,
                 )
             )
@@ -138,7 +138,7 @@ def _widths(model, style, constraints, preferred, issues, available_widths):
             issues.append(
                 Diagnostic(
                     "table-column-overflow",
-                    f"Columns {start + 1}–{end} need {needed:.3f} mm",
+                    f"第 {start + 1}–{end} 列至少需要 {needed:.3f} mm",
                     model.node.span,
                 )
             )
@@ -200,7 +200,7 @@ def measure_table(
     text_style = StyleProfile(style.text_em_mm, style.line_height_mm, style.stroke_width_mm)
     decimal = [[0.0, 0.0] for _ in range(model.columns)]
     if style.column_alignments and len(style.column_alignments) != model.columns:
-        raise ValueError(f"Table needs {model.columns} column alignments")
+        raise ValueError(f"须为表格设置 {model.columns} 项列对齐方式")
     for cell in model.cells:
         check_cancel(cancelled)
         runs = [r for child in cell.node.children for r in inline_runs(child)]
@@ -279,7 +279,7 @@ def measure_table(
                 issues.append(
                     Diagnostic(
                         "table-decimal-invalid",
-                        "Decimal alignment requires one numeric value in a single column",
+                        "按小数点对齐时，单列的每个单元格只能包含一个数字",
                         cell.node.span,
                     )
                 )
@@ -318,7 +318,7 @@ def measure_table(
                 issues.append(
                     Diagnostic(
                         "table-cell-width-overflow",
-                        "Unbreakable cell content exceeds its column; change width or character size",
+                        "无法拆分的单元格内容超出列宽，请加宽列或减小字号",
                         cell.node.span,
                     )
                 )
@@ -344,7 +344,7 @@ def measure_table(
                 issues.append(
                     Diagnostic(
                         "table-fixed-row-overflow",
-                        f"Cell needs {required:.3f} mm height; fixed rows supply {available:.3f} mm",
+                        f"单元格至少需要 {required:.3f} mm 高度，固定行高仅提供 {available:.3f} mm",
                         cell.node.span,
                     )
                 )

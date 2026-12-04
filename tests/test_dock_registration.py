@@ -11,7 +11,7 @@ import pytest
 from inkstruct.document.flow_template import FlowTemplate
 from inkstruct.document.template_authoring import parse_template, template_json
 from inkstruct.document.template_revision import version_template
-from inkstruct.plotter.docking import DockTrial, dock_from_mark, idle_checkpoint, restored_frame
+from inkstruct.plotter.docking import dock_from_mark, idle_checkpoint, restored_frame
 from inkstruct.plotter.grbl import Status
 from inkstruct.plotter.profiles import DeviceAxes, DeviceDatum, DeviceProfile, PageAlignment, PlotterProfiles
 
@@ -23,25 +23,6 @@ def reading(x, y, *, state="Idle", offset=(0., 0., 0.)):
 def device():
     p = DeviceProfile.create("N1", "sim", "usb-id")
     return replace(p, datum=replace(DeviceDatum.create(p, "停靠点"), boot_mode="retained"))
-
-
-@pytest.mark.parametrize("initial,values,mode", [
-    ((9, 8), [(0, 0)] * 3, "zero"),
-    ((3, 7), [(3, 7), (3.001, 7), (3, 7)], "retained"),
-    ((0, 0), [(3, 7)] * 3, ""),
-    ((3, 7), [(3, 7), (0, 0), (3, 7)], ""),
-])
-def test_physical_power_cycles(initial, values, mode):
-    trial = DockTrial("dev", initial, "before")
-    with pytest.raises(ValueError):
-        trial.record_restart("before", reading(*initial))
-    for i, xy in enumerate(values):
-        if i == 2 and not mode:
-            with pytest.raises(ValueError, match="1035966437"):
-                trial.record_restart(str(i), reading(*xy))
-        else:
-            trial.record_restart(str(i), reading(*xy))
-    assert trial.mode == mode
 
 
 def test_idle_proof_and_recovery(tmp_path):
@@ -151,7 +132,7 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
     panel = MachinePanel(None, worker_factory=lambda w: N1Worker(w, serial_factory=transport),
                          ports=lambda: [port])
     panel.set_workspace(tmp_path)
-    panel.save_profile(DeviceProfile.create("N1", "sim", "usb-id"))
+    panel.save_profile(serial.verified_profile(DeviceProfile.create("N1", "sim", "usb-id")))
     panel.confirm = lambda *_: True
     template = FlowTemplate()
     pages = tuple(Page(i, (), (PaintOp(str(i), ((6+i, 7.), (8+i, 9.)), .3),)) for i in range(3))
@@ -187,11 +168,7 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
         dialog = DeviceDialog(panel)
         assert panel.capture_position(panel.begin_dock_trial, datum=True)
         wait()
-        for _ in range(3):
-            reconnect()
-            assert panel.capture_position(panel.record_restart, datum=True)
-            wait()
-        assert panel.dock_trial.mode == "zero" and not panel.datum_located
+        assert panel.dock_trial.origin == (0, 0) and not panel.datum_located
         assert panel.submit("axis-trial", panel.profile.axes, None, panel.profile.feed, None)
         wait()
         old = panel.store.path.read_bytes()
@@ -204,7 +181,7 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
         assert not panel.datum_located and panel.store.path.read_bytes() == old
         panel.initialize_axes(panel.profile.axes, None)
         assert panel.datum_located and panel.frame == (0, 0)
-        assert panel.store.devices()[0].datum.restart_positions == ((0, 0),) * 4
+        assert panel.store.devices()[0].datum.boot_mode == "manual"
         assert not panel.write_button.isEnabled()
         assert panel.jog(1, 0) is None
         wait()
@@ -239,6 +216,8 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
             return "", False
         monkeypatch.setattr(QtWidgets.QInputDialog, "getItem", defer_choice)
         reconnect()
+        assert not offered
+        panel.recovery_options(sheet=True)
         assert offered and offered[-1] == "重新初始化…"
         assert not panel.datum_located and panel.job is None
         panel.jog(1, 0)
@@ -247,6 +226,10 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
         wait()
         assert panel.datum_located and panel.store.sheet(panel.profile, key) == saved
         reconnect()
+        assert not panel.datum_located
+        serial.position[:2] = panel.profile.datum.to_work(saved["virtual"], (0., 0.))
+        assert panel.capture_position(lambda st: panel.restore_from_sheet(key, mark, st), datum=True)
+        wait()
         assert panel.datum_located and panel.done == 1
         # Start another sheet. A failure committing its lifted stroke keeps the
         # connection and its frame. Reconnection alone must not resume writing.
@@ -255,8 +238,10 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
         replace_file = os.replace
         progress_path = panel.journal.path
         def fail_completion(source, destination):
-            if Path(destination) == progress_path and not json.loads(Path(source).read_bytes())["check_stroke"]:
-                raise PermissionError(13, "progress file busy")
+            if Path(destination) == progress_path:
+                record = json.loads(Path(source).read_bytes())
+                if record["completed"] == 1 and not record["check_stroke"]:
+                    raise PermissionError(13, "progress file busy")
             return replace_file(source, destination)
         with monkeypatch.context() as m:
             m.setattr(os, "replace", fail_completion)
@@ -267,6 +252,9 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
         assert panel.journal.read() == (0, True) and not panel.completed_pages
         before = len(serial.commands)
         reconnect()
+        assert not panel.datum_located
+        panel.confirm_physical_dock()
+        wait()
         assert panel.datum_located and panel.uncertain and panel.done == 0
         assert not any(command.startswith(b"G1 ") for command in serial.commands[before:])
         assert panel.run_job("write", start=0)  # Explicit decision to rewrite the checked stroke.
@@ -298,6 +286,9 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
         wait()
         panel.toggle_connection()
         wait()
+        wait()
+        assert not panel.datum_located
+        panel.confirm_physical_dock()
         wait()
         assert panel.datum_located and panel.job.index == 1
         # A known reset on emergency stop must not leave a nonzero proof,
@@ -349,21 +340,21 @@ def test_unrelated_legacy_simple_template_files_do_not_share_a_measurement(tmp_p
     assert page_context(read_template(renamed))[0] == original
 
 
-def test_clean_window_close_away_from_dock_restores_full_mapping(tmp_path):
+def test_window_reopen_requires_recovery_even_with_matching_legacy_checkpoint(tmp_path):
     from PySide6 import QtWidgets
     from inkstruct.editor.machine_panel import MachinePanel
     from inkstruct.plotter.qt_connection import N1Worker
     from test_plotter_machine import SimulatedGrbl
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    p = device()
+    serial = SimulatedGrbl()
+    p = serial.verified_profile(device())
     store = PlotterProfiles(tmp_path)
     store.save(p)
     key = "archived-layout"
     mark = PageAlignment((10., 15.))
     store.save_sheet(p, key, mark.a, (80, 95), 3, layout={"family": "other-template",
                      "title": "实验报告 · 第 3 页", "size": [210, 297]})
-    serial = SimulatedGrbl()
     serial.position[:] = [20., 35., 0.]
 
     def wait(panel):
@@ -392,9 +383,14 @@ def test_clean_window_close_away_from_dock_restores_full_mapping(tmp_path):
     finally:
         panel.shutdown()
         panel.close()
-    assert store.read()["reconnect_positions"][p.id]["xy"] == [20., 35.]
+    assert p.id not in store.read().get("reconnect_positions", {})
+    store.exchange_checkpoint(p, idle_checkpoint(p, (-60, -60), reading(20, 35)))
     panel = opened()
     try:
+        assert panel.frame is None and not panel.datum_located
+        assert p.id not in store.read().get("reconnect_positions", {})
+        assert panel.capture_position(lambda st: panel.restore_from_sheet(key, mark, st), datum=True)
+        wait(panel)
         assert panel.frame == (-60., -60.) and panel.datum_located
         assert panel.store.sheet(panel.profile, key)["virtual"] == [80., 95.]
         assert not any(line.startswith(b"G1") for line in serial.commands)

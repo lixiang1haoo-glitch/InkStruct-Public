@@ -5,7 +5,8 @@ from uuid import uuid4
 
 from PySide6 import QtCore, QtWidgets
 
-from ..document.flow_template import PageLayout, TextFrame
+from ..document.flow_template import NamedField, PageLayout, TextFrame
+from ..document.template_geometry import resize_paper
 from ..document.template import Region, TemplateBackground
 from .template_pdf_process import PdfProcess
 
@@ -35,6 +36,8 @@ def imported_template(template, results, source_hash, *, adopt_size=False, group
     if group not in {"start_pages", "loop_pages"} or mode not in {"append", "replace"}:
         raise ValueError("PDF 导入的页组或操作无效")
     width, height = results[0]["size_mm"] if adopt_size else (template.width_mm, template.height_mm)
+    template = resize_paper(template, width, height)
+    fields = list(template.fields)
     layouts = []
     for r in results:
         key = "pdf-" + uuid4().hex[:16]
@@ -44,11 +47,13 @@ def imported_template(template, results, source_hash, *, adopt_size=False, group
             "正文框 1",
             Region("body", margin, margin, width - 2 * margin, height - 2 * margin),
         )
+        fields.extend(NamedField(**item) for item in r.get("fields", ()))
+        frames = tuple(TextFrame(**f) for f in (*r.get("body_frames", ()), *r.get("field_frames", ())))
         layouts.append(
             PageLayout(
                 key,
                 f"PDF 第 {r['index'] + 1} 页",
-                tuple(TextFrame(**f) for f in r.get("body_frames", ())) or (frame,),
+                frames or (frame,),
                 background=TemplateBackground(**r["background"]),
                 source_page=r["index"] + 1,
                 source_sha256=source_hash,
@@ -69,6 +74,7 @@ def imported_template(template, results, source_hash, *, adopt_size=False, group
         width_mm=width,
         height_mm=height,
         layouts=(*retained, *layouts),
+        fields=tuple(fields),
         **{group: sequence},
     )
 
@@ -108,7 +114,7 @@ class PdfPagesDialog(QtWidgets.QDialog):
         self.mode.setCurrentIndex(1 if initial_blank is not None else 0)
         form.addRow("导入方式", self.mode)
         note = QtWidgets.QLabel(
-            "采用新尺寸会调整整份模板的纸张。背景按宽高铺满，已有框仍按原毫米坐标定位，越界会阻止确认。PDF 底图只用于参考。"
+            "采用新尺寸会调整整份模板的纸张。背景按宽高铺满，已有框随纸张同步缩放，确认后可撤销。PDF 底图只用于参考。"
         )
         note.setWordWrap(True)
         form.addRow(note)
@@ -166,7 +172,7 @@ class PdfPagesDialog(QtWidgets.QDialog):
         if self.queue:
             size = ((self.results[0]["size_mm"] if self.results else None) if self.adopt.isChecked()
                     else (self.template.width_mm, self.template.height_mm))
-            self.pdf.request({"action": "render", "index": self.queue.pop(0) - 1, "frame_size": size})
+            self.pdf.request({"action": "render", "index": self.queue.pop(0) - 1, "frame_size": size, "form_fields": True})
         else:
             try:
                 group, mode = self.group.currentData(), self.mode.currentData()

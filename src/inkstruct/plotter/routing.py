@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 
 from .schema import PathPoints, Point
+from .routing_fast import greedy as _greedy, grid_order, two_opt as _two_opt
 
 
 @dataclass(frozen=True)
@@ -28,28 +29,6 @@ def travel_distance(paths: tuple[PathPoints, ...], start: Point = (0.0, 0.0)) ->
         total += math.dist(start, path[0])
         start = path[-1]
     return total
-
-
-def _greedy(paths, allow_reverse, start, order=None):
-    # Exact nearest endpoint within each block. Bound work for very large tables.
-    # Typical small tables are one block; blocks retain input order above 512 paths.
-    indices = list(range(len(paths))) if order is None else order
-    order = []
-    current = start
-    for offset in range(0, len(paths), 512):
-        remaining = set(indices[offset : offset + 512])
-        while remaining:
-            candidates = ((math.dist(current, paths[i][0]), i, False) for i in remaining)
-            best = min(candidates)
-            if allow_reverse:
-                best = min(
-                    best, min((math.dist(current, paths[i][-1]), i, True) for i in remaining)
-                )
-            _, i, reversed_path = best
-            order.append((i, reversed_path))
-            current = paths[i][0] if reversed_path else paths[i][-1]
-            remaining.remove(i)
-    return order
 
 
 def _orient(paths, order, start):
@@ -91,45 +70,8 @@ def _cost(paths, order, start):
     return total
 
 
-def _two_opt(paths, order, start, budget=1_000_000):
-    """Reverse route intervals and all their stroke directions.
-
-    Internal pen-up edges keep the same lengths, so only the two boundary
-    edges need checking. Includes the first stroke and the free final endpoint.
-    Fixed evaluation limits preserve determinism and bound long-table work.
-    """
-    nodes = [2 * i + int(rev) for i, rev in order]
-    endpoints = [point for path in paths for point in (path[0], path[-1])]
-    n = len(nodes)
-    span = n if n <= 512 else 128
-    for _ in range(4):
-        improved = False
-        for i in range(n):
-            prior = endpoints[nodes[i - 1] ^ 1] if i else start
-            entry = endpoints[nodes[i]]
-            old_first = math.dist(prior, entry)
-            best_gain, best_j = -1e-9, None
-            for j in range(i, min(n, i + span)):
-                if budget <= 0:
-                    return [(node // 2, bool(node % 2)) for node in nodes]
-                budget -= 1
-                exit_point = endpoints[nodes[j] ^ 1]
-                gain = math.dist(prior, exit_point) - old_first
-                if j + 1 < n:
-                    following = endpoints[nodes[j + 1]]
-                    gain += math.dist(entry, following) - math.dist(exit_point, following)
-                if gain < best_gain:
-                    best_gain, best_j = gain, j
-            if best_j is not None:
-                nodes[i : best_j + 1] = [node ^ 1 for node in reversed(nodes[i : best_j + 1])]
-                improved = True
-        if not improved:
-            break
-    return [(node // 2, bool(node % 2)) for node in nodes]
-
-
 def optimize_paths(
-    paths: tuple[PathPoints, ...], *, allow_reverse: bool = True, start: Point = (0.0, 0.0)
+    paths: tuple[PathPoints, ...], *, allow_reverse: bool = True, start: Point = (0.0, 0.0),
 ) -> Route:
     """Heuristic order search, guaranteed not to exceed original pen-up distance.
 
@@ -159,8 +101,7 @@ def optimize_paths(
         if cost < best_cost - 1e-9:
             best, best_cost = candidate, cost
     if allow_reverse and paths:
-        # Keep every v1 candidate as a fallback. Add spatial sweeps to escape
-        # nearest-neighbour traps and source-order block boundaries.
+        # Spatial sweeps explore alternatives to source-order block boundaries.
         seeds = [best]
         centers = [((p[0][0] + p[-1][0]) / 2, (p[0][1] + p[-1][1]) / 2) for p in paths]
         for axis in (0, 1):
@@ -183,6 +124,15 @@ def optimize_paths(
             cost = _cost(paths, candidate, start)
             if cost < best_cost - 1e-9:
                 best, best_cost = candidate, cost
+        if len(paths) > 1:
+            candidate = _orient(paths, grid_order(paths, start), start)
+            for step in range(3):
+                cost = _cost(paths, candidate, start)
+                if cost < best_cost - 1e-9:
+                    best, best_cost = candidate, cost
+                if step < 2:
+                    candidate = _two_opt(paths, candidate, start, budget=18_000_000, wide=True)
+                    candidate = _orient(paths, [i for i, _ in candidate], start)
     return Route(
         tuple(paths[i][::-1] if rev else paths[i] for i, rev in best),
         tuple(i for i, _ in best),

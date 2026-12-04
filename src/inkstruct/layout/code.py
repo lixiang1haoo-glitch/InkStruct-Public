@@ -27,7 +27,7 @@ def measure_code(runs, resolver, style, config, *, width=None, cancelled=None):
             issues.append(
                 Diagnostic(
                     "code-cell-overflow",
-                    "Code glyph exceeds fixed cell width; enlarge advance or reduce code em",
+                    "代码字形超出固定字宽，请增大字符间距或减小代码字号",
                     box.run.occurrence.span,
                 )
             )
@@ -35,7 +35,7 @@ def measure_code(runs, resolver, style, config, *, width=None, cancelled=None):
             issues.append(
                 Diagnostic(
                     "code-control-character",
-                    "Unsupported literal control character in code",
+                    "代码中含有不支持的控制字符",
                     box.run.occurrence.span,
                 )
             )

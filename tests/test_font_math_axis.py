@@ -111,7 +111,7 @@ def test_old_core_without_axis_remains_readable_but_does_not_guess_default(tmp_p
                for g in font.glyphs('*∗'))
     snapshot=layout_markdown(parse_markdown('$1+2=3$'),AssetResolver(embedded=font.glyphs()))
     assert [d.code for d in snapshot.diagnostics if d.severity=='error']==['math-axis-missing']*2
-    with pytest.raises(ValueError,match='Unresolved document errors'):
+    with pytest.raises(ValueError,match='文档还有待处理的问题'):
         plan_from_snapshot(snapshot)
 
 

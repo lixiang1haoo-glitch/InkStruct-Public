@@ -148,7 +148,7 @@ class GlobalDefaultsStore:
                     and result.flow.math.fraction_source == "geometric"):
                 result = replace(result, flow=replace(result.flow, math=replace(result.flow.math, fraction_source="sample")))
             if (not self.settings.value(self.MATH_DEFAULT_KEY, False, type=bool)
-                    and result.flow.math.schema_version == "inkstruct_math_style_v1"):
+                    and data["flow"].get("math", {}).get("schema_version", "inkstruct_math_style_v1") == "inkstruct_math_style_v1"):
                 old_math = result.flow.math
                 new_math = MathStyle.handwriting()
                 keys = ("spacing_policy", "schema_version", "binary_gap_em", "relation_gap_em",

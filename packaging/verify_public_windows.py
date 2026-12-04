@@ -187,14 +187,14 @@ def main():
             raise ValueError(f"Native smoke did not verify legacy conversion and v1 import: {app}")
         reports[app] = {"math": math, "native": native}
     tool = extracted / "InkStruct/InkStructTool.exe"
-    generation = verify(tool, "v631-generation", "--v631-check", None, output)
+    generation = verify(tool, "v637-generation", "--v637-check", None, output)
     pdf = verify_pdf_worker(tool, output)
     raster = verify_cpu_preview(tool, output)
     with archive_path.open("rb") as stream:
         sha256 = file_digest(stream, "sha256").hexdigest()
     report = {"app_version": APP_VERSION, "archive": archive_path.name,
               "archive_sha256": sha256, "archive_bytes": archive_path.stat().st_size,
-              "checks": reports, "pdf": pdf, "gpu_fallback": raster, "v631_generation": generation}
+              "checks": reports, "pdf": pdf, "gpu_fallback": raster, "v637_generation": generation}
     (output / "verification.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
 

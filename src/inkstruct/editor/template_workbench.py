@@ -235,21 +235,25 @@ def interactive_canvas(owner):
 
 class WorkbenchUI:
     def __init__(self, template=None, parent=None, *, editor=None, document_mode=True,
-                 save_revision=None, initial_blank=None):
+                 save_revision=None, initial_blank=None, create_mode=False):
         self.ui_ready = False
         self.ui_loading = False
         self.selected_frame_id = None
         self.draw_role = None
         self.page_selection = None
+        self.pending_marks = {}
+        self.defer_marks = False
+        self.initial_template = template
         self.initial_blank = initial_blank
         self.editor_context = editor
         self.document_mode = document_mode
         self.save_revision = save_revision
+        self.create_mode = create_mode
         self.saved_revision = None
         super().__init__(template, parent)
         self.setWindowTitle(
             "模板工作台 · 当前文档版式" if document_mode else
-            "模板工作台 · 编辑现有模板" if save_revision is not None else "模板工作台 · 可复用模板副本"
+            "模板工作台 · 编辑现有模板" if save_revision is not None else "模板工作台 · 新建模板" if create_mode else "模板工作台 · 可复用模板副本"
         )
         # Retire the old tabbed forms but retain their draft commands for compatibility.
         self.tabs.hide()
@@ -276,8 +280,12 @@ class WorkbenchUI:
         more.setText("更多操作")
         more.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         menu = QtWidgets.QMenu(more)
+        if self.template.kind == "custom":
+            menu.addAction("纸张与页序…", self.organize_pages)
+            menu.addAction("重新识别本页…", self.detect_current)
+            menu.addAction("设置纸面原点…", self.edit_paper_mark)
         menu.addAction("高级 JSON…", self.edit_json)
-        if save_revision is None:
+        if save_revision is None and not create_mode:
             menu.addAction("另存为新模板…", self.save)
         menu.addAction("导出 JSON…", self.export_json)
         menu.addAction(
@@ -292,6 +300,7 @@ class WorkbenchUI:
             if document_mode
             else "保存修改会更新当前模板。另存为新模板会创建独立副本。"
             if save_revision is not None
+            else "保存模板后，可在模板库中找到它。" if create_mode
             else "编辑模板副本，另存新文件；不改变当前文档和全局默认。"
         )
         self.scope_label.setWordWrap(True)
@@ -479,6 +488,9 @@ class WorkbenchUI:
         self.frame_list.currentRowChanged.connect(self.frame_list_selected)
         self.property_form.addWidget(self.frame_list)
         self.property_form.addWidget(self.frame_box)
+        self.convert_button = QtWidgets.QPushButton()
+        self.convert_button.clicked.connect(self.convert_frame)
+        self.property_form.addWidget(self.convert_button)
         delete = QtWidgets.QPushButton("删除所选框")
         self.delete_frame_button = delete
         delete.clicked.connect(lambda: self.guard(self.delete_selected_frame))
@@ -517,12 +529,13 @@ class WorkbenchUI:
         cancel = QtWidgets.QPushButton("取消")
         cancel.clicked.connect(self.reject)
         bottom.addWidget(cancel)
-        if save_revision is not None:
+        if save_revision is not None or create_mode:
             save_as = QtWidgets.QPushButton("另存为新模板…")
             save_as.clicked.connect(self.save)
             bottom.addWidget(save_as)
         self.confirm = QtWidgets.QPushButton(
-            "应用到当前文档" if document_mode else "保存修改" if save_revision is not None else "另存为新模板…"
+            "应用到当前文档" if document_mode else "保存修改" if save_revision is not None
+            else "保存模板" if create_mode else "另存为新模板…"
         )
         self.confirm.clicked.connect(self.accept)
         bottom.addWidget(self.confirm)
@@ -537,6 +550,74 @@ class WorkbenchUI:
     def finish_changed(self, value):
         if not self.ui_loading and self.flush():
             self.commit(replace(self.template, finish_cycle=value))
+
+    def organize_pages(self):
+        from .template_creation import create_custom_template
+        if self.flush():
+            candidate = create_custom_template(self, self.template)
+            if candidate:
+                self.commit(candidate)
+
+    def detect_current(self):
+        from .template_creation import fill_layout
+        page = self.current_layout()
+        if not self.flush() or not page or not page.background:
+            self.error.setText("请选择有底图的页面。")
+            return
+        if QtWidgets.QMessageBox.question(self, "重新识别本页",
+                "替换本页的正文框和字段框？可以撤销。") != QtWidgets.QMessageBox.Yes:
+            return
+        def detect():
+            current = self.current_layout()
+            frames, fields = fill_layout(current, self.template.width_mm, self.template.height_mm)
+            # Reuse the declaration of an unchanged caption so existing values still bind.
+            old = {}
+            declarations = {f.field_id: f for f in self.template.fields}
+            for frame in current.frames:
+                if frame.role == "field":
+                    old.setdefault(declarations[frame.field_id].label, []).append(frame.field_id)
+            ids = {}
+            for field in fields:
+                if old.get(field.label):
+                    ids[field.field_id] = old[field.label].pop(0)
+            frames = tuple(replace(f, field_id=ids[f.field_id]) if f.field_id in ids else f for f in frames)
+            frames += tuple(f for f in current.frames if f.role == "page_number")
+            added = tuple(f for f in fields if f.field_id not in ids)
+            layouts = tuple(replace(p, frames=frames) if p == current else p for p in self.template.layouts)
+            self.selected_frame_id = None
+            self.commit(replace(self.template, layouts=layouts, fields=(*self.template.fields, *added)))
+        self.guard(detect)
+
+    def convert_frame(self):
+        if not self.flush():
+            return
+        page, frame = self.current_layout(), self.selected_frame()
+        if not frame or frame.role not in {"body", "field"}:
+            return
+        fields = self.template.fields
+        if frame.role == "body":
+            field = self.ask_field(NamedField("field_" + uuid4().hex[:12], "新字段"))
+            if not field:
+                return
+            updated = replace(frame, label=field.label, role="field", field_id=field.field_id, paper_grid=None)
+            fields = (*fields, field)
+        else:
+            updated = replace(frame, label="正文框", role="body", field_id="",
+                              order=max((f.order for f in page.body_frames), default=0)+1)
+        def apply():
+            frames = tuple(updated if f == frame else f for f in page.frames)
+            layouts = tuple(replace(p, frames=frames) if p == page else p for p in self.template.layouts)
+            self.commit(replace(self.template, fields=fields, layouts=layouts))
+        self.guard(apply)
+
+    def edit_paper_mark(self):
+        from .template_marks import choose_mark
+        if self.flush():
+            choose_mark(self)
+
+    def save_marks(self, template):
+        from .template_marks import save_marks
+        save_marks(self, template)
 
     def import_pdf(self):
         if self.flush():
@@ -614,6 +695,10 @@ class WorkbenchUI:
             self.select_layout_id(self.page_selection[0])
             layout = self.current_layout()
         self.update_page_actions()
+        self.finish.setVisible(bool(t.loop_pages))
+        if t.kind == "custom":
+            self.loop_info.setText("循环组末尾返回组内第一页。" if t.loop_pages else
+                                   f"固定 {len(t.start_pages)} 页，写满后结束。")
         self.left_panel.setVisible(t.kind == "custom")
         self.property_tabs.setTabVisible(1, t.kind == "custom")
         self.layout_box.setVisible(t.kind == "custom")
@@ -674,6 +759,8 @@ class WorkbenchUI:
 
     def update_frame_controls(self):
         frame = self.selected_frame()
+        self.convert_button.setVisible(bool(frame and frame.role in {"field", "body"}))
+        self.convert_button.setText("改为字段框…" if frame and frame.role == "body" else "改为正文框")
         self.frame_box.setVisible(frame is not None and self.template.kind == "custom")
         self.paper_box.setVisible(frame is None)
         self.layout_box.setVisible(frame is None and self.template.kind == "custom")
@@ -792,7 +879,13 @@ class WorkbenchUI:
                 changes["layouts"] = tuple(
                     updated_layout if q.layout_id == p.layout_id else q for q in t.layouts
                 )
-            candidate = replace(t, **changes)
+            from ..document.template_geometry import resize_paper
+            width = changes.pop("width_mm", t.width_mm)
+            height = changes.pop("height_mm", t.height_mm)
+            if t.kind == "simple":
+                candidate = replace(t, width_mm=width, height_mm=height, **changes)
+            else:
+                candidate = resize_paper(replace(t, **changes), width, height)
             if candidate != t:
                 self.commit(candidate)
             self.error.clear()
@@ -857,7 +950,7 @@ class WorkbenchUI:
         for button, enabled in zip(self.page_moves, (index > 0, 0 <= index < count - 1)):
             button.setEnabled(enabled)
         self.remove_reference.setVisible(not spare)
-        self.remove_reference.setEnabled(bool(key and (key != "loop_pages" or count > 1)))
+        self.remove_reference.setEnabled(bool(key and len(self.template.start_pages) + len(self.template.loop_pages) > 1))
         self.join_spare.setVisible(spare)
         self.delete_spare.setVisible(spare)
 
@@ -893,14 +986,15 @@ class WorkbenchUI:
         else:
             values = list(getattr(self.template, key))
             values.pop(index)
-            if key == "loop_pages" and not values:
+            other = "start_pages" if key == "loop_pages" else "loop_pages"
+            if not values and not getattr(self.template, other):
                 return
             candidate = replace(self.template, **{key: tuple(values)})
             if values:
                 index = min(index, len(values) - 1)
                 self.page_selection = (values[index], key, index)
             else:
-                self.page_selection = (candidate.loop_pages[0], "loop_pages", 0)
+                self.page_selection = (getattr(candidate, other)[0], other, 0)
             self.selected_frame_id = None
             self.commit(candidate)
 
@@ -1144,7 +1238,12 @@ class WorkbenchUI:
             path = copy_template_as(self, self.editor_context or self, self.template)
             if not path:
                 return False
+            if self.pending_marks:
+                from ..document.template_authoring import read_template
+                self.save_marks(read_template(path))
             self.error.setText("已复制并加入模板库 · " + path)
+            if self.create_mode:
+                QtWidgets.QDialog.accept(self)
             return True
         except (ValueError, OSError) as error:
             self.error.setText(str(error))
@@ -1196,10 +1295,32 @@ class WorkbenchUI:
             return
         if self.save_revision is not None:
             try:
-                self.saved_revision = self.save_revision(self.template)
+                if not self.pending_marks or self.template != self.initial_template:
+                    self.saved_revision = self.save_revision(self.template)
+                self.save_marks(self.template)
             except (OSError, ValueError, TypeError, KeyError) as error:
                 self.error.setText(str(error))
                 return
+        elif self.create_mode:
+            from ..resource_catalog import TemplateStore, workspace_for
+
+            store = TemplateStore(workspace_for(self.editor_context or self) / 'templates')
+            try:
+                self.saved_revision = store.create(self.template)
+            except (OSError, ValueError, TypeError) as error:
+                self.error.setText(str(error))
+                return
+            if self.pending_marks:
+                try:
+                    self.save_marks(store.read(self.saved_revision))
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    QtWidgets.QMessageBox.warning(self, "模板已保存", f"纸面原点保存失败。{error}")
         elif not self.document_mode and not self.save():
             return
+        if self.document_mode and self.pending_marks and not self.defer_marks:
+            try:
+                self.save_marks(self.template)
+            except (ValueError, OSError) as error:
+                self.error.setText(str(error))
+                return
         QtWidgets.QDialog.accept(self)

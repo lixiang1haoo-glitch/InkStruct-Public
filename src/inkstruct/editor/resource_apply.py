@@ -317,7 +317,7 @@ class ResourceApplyDialog(QtWidgets.QDialog):
                                  f'试排 {len(snapshot.pages)} 页 · {errors} 项错误 · {warnings} 项提醒。' +
                                  ('\n当前内容具备严格 SVG 条件。' if snapshot.plotter_exportable else '\n当前内容仍有导出限制，应用资源不会放行这些限制。'))
             for d in snapshot.diagnostics:
-                item = QtWidgets.QTreeWidgetItem([d.severity, f'{d.span.start}–{d.span.end}', d.message])
+                item = QtWidgets.QTreeWidgetItem([{"error": "错误", "warning": "提醒"}.get(d.severity, "提示"), f'{d.span.start}–{d.span.end}', d.message])
                 item.setData(0, QtCore.Qt.UserRole, d)
                 self.issues.addTopLevelItem(item)
             for warning in result['resolver'].usage_warnings():

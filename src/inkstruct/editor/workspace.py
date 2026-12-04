@@ -72,13 +72,14 @@ def organize_workspace(w):
     ):
         action(edit_menu, title, lambda m=method: edit(m), shortcut)
     action(edit_menu, "聚焦输入框", lambda: w.workspace_views.focus_source(), "Ctrl+1")
+    view_menu = w.menuBar().addMenu("视图")
     toolbar.addStretch()
 
     # Keep backing controls owned but hidden. The unified dialog edits a draft,
     # while existing load/save paths continue using these authoritative controls.
     storage = QtWidgets.QWidget(w)
     storage.setObjectName('settings_backing_controls')
-    controls = [w.mode_picker, w.em, w.line_height, w.stroke,
+    controls = [w.em, w.line_height, w.stroke,
                 *w.flow_controls.values(), w.run_label, w.template_settings_button,
                 w.math_settings_button, w.code_settings_button, w.table_settings_button,
                 w.image_settings_button]
@@ -144,22 +145,18 @@ def organize_workspace(w):
     left_layout = QtWidgets.QVBoxLayout(left)
     left_layout.setContentsMargins(0, 0, 0, 0)
     source_header = QtWidgets.QHBoxLayout()
-    w.source_heading = QtWidgets.QLabel("Markdown 源码" if w.mode == "markdown" else "正文")
-    source_header.addWidget(w.source_heading)
+    mode_label = QtWidgets.QLabel("内容模式")
+    mode_label.setBuddy(w.mode_picker)
+    w.mode_picker.setAccessibleName("内容模式")
+    source_header.addWidget(mode_label)
+    source_header.addWidget(w.mode_picker)
     source_header.addStretch()
-    paste = QtWidgets.QToolButton()
-    paste.setText("粘贴")
-    paste.setObjectName("paste_source")
-    paste.setToolTip("将剪贴板文字粘贴到光标处；可撤销")
-
-    def paste_source():
-        w.workspace_views.focus_source()
-        w.editor.paste()
-
-    paste.clicked.connect(paste_source)
-    source_header.addWidget(paste)
     left_layout.addLayout(source_header)
+    from .source_toolbar import SourceToolbar
+    w.source_toolbar = SourceToolbar(w)
+    left_layout.addWidget(w.source_toolbar)
     left_layout.addWidget(w.editor, 1)
+    left_layout.addWidget(w.source_toolbar.context)
     w.editor.setReadOnly(False)
     w.editor.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
     w.editor.setMinimumSize(220, 180)
@@ -185,8 +182,7 @@ def organize_workspace(w):
     split.setStretchFactor(1, 6)
     from .workspace_views import WorkspaceViews
     w.scroll.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
-    w.workspace_views = WorkspaceViews(w, split, left, right)
-    toolbar.insertWidget(0, w.workspace_views.widget)
+    w.workspace_views = WorkspaceViews(w, split, left, right, view_menu)
 
     footer = QtWidgets.QHBoxLayout()
     footer.addWidget(w.status, 1)
@@ -197,8 +193,6 @@ def organize_workspace(w):
     problems.clicked.connect(lambda: reveal(0))
     footer.addWidget(problems)
     layout.addLayout(footer)
-    view_menu = w.menuBar().addMenu("视图")
-    view_menu.addAction(dock.toggleViewAction())
     from .element_inspector import ElementInspector
     from .glyph_inspector import GlyphInspector
     properties = QtWidgets.QDockWidget('元素属性', w)
@@ -219,7 +213,10 @@ def organize_workspace(w):
     glyph_scroll.setWidget(w.glyph_inspector)
     w.properties_tabs.addTab(glyph_scroll, "字符校正")
     from .template_content import TemplateContentPanel
-    w.template_content_panel=TemplateContentPanel(w)
+    w.template_content_panel = TemplateContentPanel(w)
+    w.canvas.field_regions = w.source_toolbar.preview_fields
+    w.canvas.field_activated.connect(w.source_toolbar.open_fields)
+    w.source_toolbar.refresh()
     resources_scroll = QtWidgets.QScrollArea()
     resources_scroll.setWidgetResizable(True)
     resources_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
@@ -256,11 +253,29 @@ def organize_workspace(w):
             machine_status.setVisible(bool(text))
 
         w.machine_panel.status_changed.connect(show_machine_status)
-        view_menu.addAction("写字机设备管理…", lambda: w.machine_panel.open_devices(w))
-        view_menu.addAction(machine.toggleViewAction())
+        from .position_markers import PositionMarkers
+        menu = w.menuBar().addMenu("位置标记")
+        w.canvas.position_markers = PositionMarkers(w.canvas, w.machine_panel, menu)
+        def open_marker_settings():
+            host = getattr(w, "settings_host", None)
+            if host is not None:
+                host.open_settings(category="position_markers")
+            else:
+                open_settings(w, category="position_markers", scope="app")
+
+        menu.addSeparator()
+        menu.addAction("位置标记设置…").triggered.connect(open_marker_settings)
+        for sidebar in (dock, properties, machine):
+            sidebar.setFeatures(QtWidgets.QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+            sidebar.toggleViewAction().setVisible(False)
+            sidebar.toggleViewAction().setEnabled(False)
+            sidebar.show()
+    else:
+        view_menu.addSeparator()
+        for sidebar in (dock, properties):
+            view_menu.addAction(sidebar.toggleViewAction())
     properties.raise_()
     w.resizeDocks([properties], [330], QtCore.Qt.Orientation.Horizontal)
-    view_menu.addAction(properties.toggleViewAction())
     w.setCentralWidget(root)
     if sys.platform != "win32":
         dock.hide()

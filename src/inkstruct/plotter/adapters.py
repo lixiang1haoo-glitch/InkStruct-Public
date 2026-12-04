@@ -60,7 +60,7 @@ def plan_from_snapshot(snapshot: LayoutSnapshot, *, omit_reference_images: bool 
     validate_snapshot(snapshot)
     omission_ready = omit_reference_images and can_export_with_image_omission(snapshot)
     if not snapshot.exportable and not omission_ready:
-        raise ValueError("Unresolved document errors block plotter export")
+        raise ValueError("文档还有待处理的问题，暂不可导出写字机笔迹。")
     if not snapshot.plotter_exportable and not omission_ready:
         raise ValueError("Raster image references cannot be exported to the plotter")
     pages = tuple(adapt_page(page, snapshot.page_profile) for page in snapshot.pages)

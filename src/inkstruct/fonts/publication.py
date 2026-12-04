@@ -1,5 +1,6 @@
 """Author-scoped inputs and a preflight inventory for font publication."""
 
+import os
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,6 +9,7 @@ from ..punctuation import SHARED_PUNCTUATION
 from ..samples import sha256_file
 from ..symbol_catalog import SYMBOL_GROUPS, symbol_group
 from ..writer_links import WriterLink, WriterLinkRequired
+from .review_progress import counted
 from .publication_rules import PublicationRules, RuleEvidence, RuleRow
 
 
@@ -100,7 +102,8 @@ def batch_info(run, writer):
     return {"path": root, "characters": tuple(completed), "target": target, "date": date,
             "method": method, "status": status, "protocol": protocol,
             "failed": data.get("failed", []), "pending": pending,
-            "has_pool": "candidate_pool" in data}
+            "has_pool": "candidate_pool" in data, "categories": data.get("categories")
+            if data.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1", "inkstruct_637_run_v1"} else None}
 
 
 def batch_label(info):
@@ -124,39 +127,42 @@ def generated_batches(root, writer):
         yield batch_label(info), info["path"]
 
 
-def publication_stamp(writer, run, symbols):
+def publication_stamp(writer, run, symbols, *, progress=None, label="记录来源文件"):
     """Identify reviewed inputs, including sample moves and task configuration edits."""
     from .library import fingerprint
 
+    if progress:
+        progress("正在列出来源文件", 0, 0)
     files = set()
     if run:
         root = Path(run)
         files.add(root)
-        files.update(path for path in root.rglob("*.json") if path.is_file())
-        files.update(root.rglob("*.json.gz"))
+        for directory, _, names in root.walk():
+            files.update(directory / name for name in names
+                         if os.path.normcase(name).endswith((".json", ".json.gz")))
     if symbols:
         root = Path(symbols)
         files.add(root)
         if root.is_dir():
             files.update(symbol_input(root, writer).rglob("*.json"))
             files.update(root.rglob("state.json"))
-    return tuple((path, fingerprint(path)) for path in sorted(files))
+    return tuple((path, fingerprint(path)) for path in counted(sorted(files), label, progress))
 
 
 class PublicationInputsChanged(ValueError):
     pass
 
 
-def require_publication_stamp(writer, run, symbols, stamp):
+def require_publication_stamp(writer, run, symbols, stamp, *, progress=None):
     try:
-        current = publication_stamp(writer, run, symbols)
+        current = publication_stamp(writer, run, symbols, progress=progress, label="复核来源文件")
     except OSError:
         current = None
     if stamp != current:
         raise PublicationInputsChanged("批次、样本或复用配置已变化，请重新核对待制包清单。")
 
 
-def writer_authorizer(writer, run, links):
+def writer_authorizer(writer, run, links, *, progress=None):
     if not run or links is None:
         return None
 
@@ -167,7 +173,7 @@ def writer_authorizer(writer, run, links):
                        if path.is_file() and (path.suffix == '.json' or path.name.endswith('.json.gz')))
         if not files:
             raise ValueError('无法核验目标汉字批次的来源文件')
-        batch_hash = digest([(path.relative_to(root).as_posix(), sha256_file(path)) for path in files])
+        batch_hash = digest([(path.relative_to(root).as_posix(), sha256_file(path)) for path in counted(files, "核验书写者关联文件", progress)])
         link = WriterLink(writer, batch_hash, scope)
         if not links.allows(link):
             raise WriterLinkRequired(link)
@@ -276,13 +282,15 @@ def rule_rows(coverage, groups, evidence, issues, has_symbols, rules=Publication
     return rows
 
 
-def review_selection(writer, run, symbols, name, groups=None, *, rules=PublicationRules(), writer_links=None):
+def review_selection(writer, run, symbols, name, groups=None, *, rules=PublicationRules(), writer_links=None, progress=None):
     from ..capture_management import valid_writer
     from ..generation_variants import MAX_CANDIDATES
     from .importer import _read, build_font
 
     if not valid_writer(writer):
         raise ValueError("请先选择书写者")
+    if progress:
+        progress("正在读取批次信息", 0, 0)
     batch = batch_info(run, writer) if run else None
     if batch and (not batch["characters"] or batch["status"] in {"running", "preparing", "failed"}):
         raise ValueError("该批次没有可入包的已完成字形，或仍在生成")
@@ -291,12 +299,17 @@ def review_selection(writer, run, symbols, name, groups=None, *, rules=Publicati
     records, provenance = build_font(None, writer=writer, name=name, symbols=symbols,
                                      symbol_groups=groups, diagnostics=diagnostics,
                                      rules=rules, rule_evidence=evidence,
-                                     authorize_symbols=writer_authorizer(writer, run, writer_links))
+                                     authorize_symbols=writer_authorizer(writer, run, writer_links, progress=progress),
+                                     review_progress=progress)
     coverage = candidate_coverage(records, provenance)
     if batch and (groups is None or "han" in groups):
-        for char in batch["characters"]:
+        for char in counted(batch["characters"], "检查汉字候选", progress):
             count = 1
-            if batch["has_pool"]:
+            if batch.get("categories") is not None:
+                count = sum(kind in rules.generation_categories for kind in batch["categories"][char])
+                if not count:
+                    continue
+            elif batch["has_pool"]:
                 row = _read(batch["path"] / writer / f"{ord(char):04X}.json")
                 count = row.get("total_candidate_count", row.get("candidate_count", 1))
                 if type(count) is not int or not 1 <= count <= MAX_CANDIDATES:

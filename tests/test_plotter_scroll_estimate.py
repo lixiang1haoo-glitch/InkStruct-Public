@@ -11,6 +11,26 @@ def test_scroll_estimates(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_elapsed_time_across_sessions(tmp_path, monkeypatch):
+    import json
+    from dataclasses import replace
+    from inkstruct.plotter import write_session
+
+    journal = write_session.ProgressFile(tmp_path / "page.json", 3)
+    # A legacy checkpoint knows the stroke index but has no historical clock.
+    legacy = journal.restore_time({"completed": 1, "check_stroke": False})
+    assert legacy.partial_time and legacy.elapsed() == 0
+    monkeypatch.setattr(write_session, "monotonic", lambda: 132.5)
+    replace(legacy, clock_start=120.).save(2, False)
+    reopened = journal.restore_time(json.loads(journal.path.read_bytes()))
+    assert reopened.elapsed() == 12.5 and reopened.partial_time
+    # Include a pause within a run, but exclude the hours between two sessions.
+    monkeypatch.setattr(write_session, "monotonic", lambda: 20007.)
+    replace(reopened, clock_start=20000.).save(3, False)
+    finished = journal.restore_time(json.loads(journal.path.read_bytes()))
+    assert finished.elapsed() == 19.5 and finished.partial_time
+
+
 def exercise(folder):
     from dataclasses import replace
     from threading import Event, get_ident
@@ -21,8 +41,8 @@ def exercise(folder):
     from inkstruct.document.schema import PageProfile
     from inkstruct.editor import machine_panel
     from inkstruct.plotter.physical import PaperRegistration, position_page
-    from inkstruct.plotter.profiles import DeviceProfile
-    from inkstruct.plotter.write_session import estimate_seconds
+    from inkstruct.plotter.profiles import DeviceDatum, DeviceProfile, PageAlignment
+    from inkstruct.plotter.write_session import estimate_seconds, lengths
     from inkstruct.scene.schema import LayoutSnapshot, Page, PaintOp
 
     app = QtWidgets.QApplication([])
@@ -87,7 +107,7 @@ def exercise(folder):
             wait(displayed)
             check_time()
             assert calls == [0, 3, 1, 3]
-            assert "抬笔 2 次" in panel.route_stats.text()
+            assert panel.route_stats.text() == f"已书写距离 0.0 mm · 剩余书写距离 {lengths(panel.paper_page.strokes)[1]:.1f} mm"
 
         # Ordinary handwriting now uses the very same source indices and directions as SVG.
         import json
@@ -99,7 +119,7 @@ def exercise(folder):
         expected = route_page(panel.raw_page, optimize=True).page
         assert panel.paper_page.strokes == expected.strokes != panel.raw_page.strokes
         from test_plotter_machine import SimulatedGrbl
-        from inkstruct.plotter.grbl import GrblLink, MotionControl
+        from inkstruct.plotter.grbl import GrblLink, MotionControl, Status
         from inkstruct.plotter.physical import WorkArea
 
         def dispatched_xy():
@@ -135,19 +155,51 @@ def exercise(folder):
         journal = panel.journal
         journal.save(2, True)
         record = json.loads(journal.path.read_bytes())
-        assert record.pop("route_version") == ROUTING_VERSION
-        journal.path.write_text(json.dumps(record), encoding="utf-8")
+        assert record["route_version"] == ROUTING_VERSION
         panel.change_page()
-        assert panel.paper_page is panel.raw_page and not panel.original_order.isEnabled()
+        assert panel.paper_page.strokes == expected.strokes and not panel.original_order.isEnabled()
         assert panel.done == 2 and panel.uncertain
-        panel.journal.save(3, False)
-        assert json.loads(journal.path.read_bytes())["route_version"] != ROUTING_VERSION
+
+        for version in ("routing_v2", "independent-runs-v1", None):
+            stale = dict(record, route_version=version)
+            if version is None:
+                stale.pop("route_version")
+            journal.path.write_text(json.dumps(stale), encoding="utf-8")
+            panel.change_page()
+            assert panel.paper_page.strokes == expected.strokes
+            assert panel.outdated_progress and (panel.done, panel.uncertain) == (0, False)
+            assert "旧版笔序的作业无法续写" in panel.resume_hint.text()
+            assert panel.write_button.text() == "换纸后重写本页…"
+            assert json.loads(journal.path.read_bytes()) == stale
+
+        profile = panel.profile
+        panel.profile = replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero"))
+        panel.device = Status("Idle", (0., 0., 0.), (0., 0., 0.), "")
+        panel.connection_id, panel.frame = "rewrite-test", (0., 0.)
+        panel.measure_sheet(panel.sheet_context()[0], PageAlignment((0., 0.)), panel.device)
+        wait(lambda: panel.job is not None and panel.write_button.isEnabled())
+        with (patch.object(panel, "submit", return_value=True) as submit,
+              patch.object(panel, "confirm", return_value=False) as confirm):
+            panel.write_button.click()
+            assert "空白纸" in confirm.call_args.args[1]
+            assert json.loads(journal.path.read_bytes()) == stale
+            submit.assert_not_called()
+            confirm.return_value = True
+            panel.write_button.click()
+            submit.assert_called_once()
+            assert submit.call_args.args[-1]["start"] == 0
+            assert json.loads(journal.path.read_bytes())["route_version"] == ROUTING_VERSION
+            assert journal.read() == (0, False) and not panel.outdated_progress
+        panel.elapsed_timer.stop()
+        panel.elapsed_start = None
+        panel.profile = profile
+        panel.device = panel.connection_id = panel.frame = None
+        panel.invalidate_registration()
         journal.path.unlink()
         panel.change_page()
         assert panel.paper_page.strokes == expected.strokes and panel.original_order.isEnabled()
 
         # A progress signal can arrive before the worker finishes measuring a dense page.
-        from inkstruct.plotter.profiles import PageAlignment
         many = tuple(PaintOp(f"ink-{i}", ((2., 2.), (3. + i % 12, 4.)), .25) for i in range(1539))
         dense = replace(snapshot, pages=(replace(pages[0], paint_ops=many),))
         release.clear()
@@ -155,10 +207,7 @@ def exercise(folder):
         with patch.object(machine_panel, "measure_page", measure):
             panel.set_document(dense, 0, True)
             wait(lambda: panel.paper_page is not None)
-            from dataclasses import replace as updated
-            from inkstruct.plotter.grbl import Status
-            from inkstruct.plotter.profiles import DeviceDatum
-            panel.profile = updated(panel.profile, datum=updated(DeviceDatum.create(panel.profile, "停靠点"),
+            panel.profile = replace(panel.profile, datum=replace(DeviceDatum.create(panel.profile, "停靠点"),
                                                                 boot_mode="zero"))
             panel.device = Status("Idle", (4., 3., 0.), (0., 0., 0.), "")
             panel.connection_id, panel.frame = "estimate-test", (0., 0.)
@@ -175,9 +224,11 @@ def exercise(folder):
                                                 panel.job.strokes[1485].points[-1])
             assert abs(panel.base_estimate - expected_seconds) < 1e-8
             seconds = round(expected_seconds)
-            assert panel.estimate_label.text() == f"本页预计剩余 {seconds // 60} 分 {seconds % 60} 秒"
-            assert "剩余抬笔 53 次" in panel.route_stats.text()
-            assert "剩余空走" in panel.route_stats.text() and not panel.route_stats.isHidden()
+            assert panel.estimate_label.text() == f"已耗费时间 0 分 0 秒 · 预计剩余时间 {seconds // 60} 分 {seconds % 60} 秒"
+            done_mm = lengths(panel.paper_page.strokes[:1486])[1]
+            left_mm = lengths(panel.paper_page.strokes[1486:])[1]
+            assert panel.route_stats.text() == f"已书写距离 {done_mm:.1f} mm · 剩余书写距离 {left_mm:.1f} mm"
+            assert not panel.route_stats.isHidden()
             calls_before = len(calls)
             with patch.object(machine_panel, "timing_factor", side_effect=AssertionError("progress read disk")):
                 held = panel.estimate_label.text()
@@ -187,7 +238,8 @@ def exercise(folder):
                 panel.on_phase("running")
                 for done in range(1487, 1540):
                     panel.worker.progress.emit(done, 1539)
-                assert panel.estimate_label.text() == "本页预计剩余 0 分 0 秒"
+                assert panel.estimate_label.text().endswith("预计剩余时间 0 分 0 秒")
+                assert panel.route_stats.text().endswith("剩余书写距离 0.0 mm")
                 assert len(calls) == calls_before
             panel.busy = None
     finally:

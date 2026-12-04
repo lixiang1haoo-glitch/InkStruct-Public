@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PureWindowsPath
 from shutil import copyfileobj
 import tempfile
+import time
 from zipfile import ZIP_DEFLATED, ZipFile, is_zipfile
 
 from .capture_management import check_capture_paths, portable_writer, valid_writer
@@ -31,6 +32,18 @@ def metadata(value, key):
 
 def json_bytes(value):
     return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8')
+
+
+def rename_sample_directory(source, destination):
+    for attempt in range(7):
+        try:
+            source.rename(destination)
+            return
+        except PermissionError as error:
+            # Windows may briefly hold a newly written sample open.
+            if getattr(error, 'winerror', None) not in (5, 32) or attempt == 6:
+                raise
+            time.sleep(0.025 * 2 ** attempt)
 
 
 @dataclass(frozen=True)
@@ -116,6 +129,7 @@ class CaptureBundle:
     writer: str
     name: str
     samples: tuple[BundleSample, ...]
+    notices: tuple[str, ...] = ()
 
 
 def bundle_sample(raw, path):
@@ -377,12 +391,12 @@ class SampleLibrary:
                     path.with_suffix('.json').write_bytes(json_bytes(value))
             try:
                 for staged, destination in ready:
-                    staged.rename(destination)
+                    rename_sample_directory(staged, destination)
                     published.append((staged, destination))
                 if current.create_writer:
                     atomic_json(self.catalog.index, catalog)
             except OSError:
                 for staged, destination in reversed(published):
-                    destination.rename(staged)
+                    rename_sample_directory(destination, staged)
                 raise
         return len(current.new)

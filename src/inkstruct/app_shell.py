@@ -6,6 +6,19 @@ from PySide6 import QtCore, QtGui, QtSvg, QtWidgets
 
 # Small, local line icons share a grid and stroke weight; labels remain authoritative.
 _PATHS = {
+    'eye': '<path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.7"/>',
+    'eye_off': '<path d="m4 4 16 16M9 6.5a11 11 0 0 1 3-.5c6 0 10 6 10 6a18 18 0 0 1-2.5 2.8M15 17.5a11 11 0 0 1-3 .5c-6 0-10-6-10-6a18 18 0 0 1 3-3.3"/>',
+    'lock': '<rect x="6" y="10" width="12" height="10" rx="2"/><path d="M9 10V7a3 3 0 0 1 6 0v3"/>',
+    'unlock': '<rect x="6" y="10" width="12" height="10" rx="2"/><path d="M9 10V7a3 3 0 0 1 5-2.2"/>',
+    'pen_off': '<path d="m14 4 6 6M4 20l4-1 12-12-3-3L5 16zM3 3l18 18"/>',
+    'link': '<path d="m9 15 6-6m-1 8-3 3a4 4 0 0 1-6-6l3-3m2-4 3-3a4 4 0 0 1 6 6l-3 3"/>',
+    'cw': '<path d="M19 9a8 8 0 1 0 0 6m0-12v6h-6"/>',
+    'ccw': '<path d="M5 9a8 8 0 1 1 0 6M5 3v6h6"/>',
+    'add': '<path d="M12 5v14M5 12h14"/>',
+    'group': '<path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5"/><rect x="9" y="9" width="6" height="6"/>',
+    'remove': '<path d="M5 6h14M9 6V4h6v2m2 0-1 13H8L7 6m3 3v7m4-7v7"/>',
+    'more': '<circle cx="5" cy="12" r=".6"/><circle cx="12" cy="12" r=".6"/><circle cx="19" cy="12" r=".6"/>',
+    'drawing': '<path d="M3 17c4-9 4 6 8-1s4-4 6-5m-6-2 6-6 4 4-6 6-5 1z"/>',
     'capture': '<path d="m14 4 6 6M4 20l4-1 12-12a2.1 2.1 0 0 0-3-3L5 16z"/>',
     'generate': '<path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5zM20 2v4M18 4h4"/>',
     'layout': '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h3v6H8zM14 11h2M14 14h2M14 17h2"/>',
@@ -51,9 +64,10 @@ def _on_accent(accent):
 class PaletteIcon(QtCore.QObject):
     """Keep a button icon in the same palette as its label."""
 
-    def __init__(self, button, name):
+    def __init__(self, button, name, *, action=None):
         super().__init__(button)
         self.name = name
+        self.action = action
         self.color = None
         button.installEventFilter(self)
         if button.property("inkRole") == "navigation":
@@ -70,7 +84,8 @@ class PaletteIcon(QtCore.QObject):
             color = _on_accent(palette.color(group, QtGui.QPalette.ColorRole.Accent))
         if color != self.color:
             self.color = color
-            button.setIcon(line_icon(self.name, color))
+            target = self.action if self.action is not None else button
+            target.setIcon(line_icon(self.name, color))
 
     def eventFilter(self, watched, event):
         if event.type() in (QtCore.QEvent.Type.PaletteChange, QtCore.QEvent.Type.Polish):
@@ -96,7 +111,7 @@ def install_shell(window, about):
     window.navigation_buttons = {}
     for index, title, key, shortcut in (
         (0, '采集', 'capture', 'Alt+1'), (1, '生成', 'generate', 'Alt+2'),
-        (3, '排版', 'layout', 'Alt+3'), (5, '样本库', 'samples', 'Alt+6'),
+        (3, '排版', 'layout', 'Alt+3'), (6, '绘图', 'drawing', 'Alt+7'), (5, '样本库', 'samples', 'Alt+6'),
         (2, '字体库', 'library', 'Alt+4'),
         (4, '模板库', 'templates', 'Alt+5'),
     ):

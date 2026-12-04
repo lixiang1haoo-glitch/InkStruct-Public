@@ -1,10 +1,10 @@
 """Workspace visibility preferences, independent of document layout and content."""
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui
 
 
 class WorkspaceViews(QtCore.QObject):
-    def __init__(self, owner, splitter, source_pane, preview_pane):
+    def __init__(self, owner, splitter, source_pane, preview_pane, menu):
         super().__init__(owner)
         self.owner = owner
         self.splitter = splitter
@@ -21,32 +21,23 @@ class WorkspaceViews(QtCore.QObject):
                 self.split_sizes = [480, 680]
         except (TypeError, ValueError, OverflowError):
             self.split_sizes = [480, 680]
-        self.widget = QtWidgets.QWidget(owner)
-        self.widget.setObjectName("workspace_view_modes")
-        row = QtWidgets.QHBoxLayout(self.widget)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(0)
-        self.group = QtWidgets.QButtonGroup(self)
-        self.buttons = {}
+        self.group = QtGui.QActionGroup(self)
+        self.actions = {}
         for key, title, description in (
             ("source", "源码", "只显示输入框"),
             ("split", "并排", "并排显示源码和连续页面预览"),
             ("preview", "预览", "只显示连续页面预览"),
         ):
-            button = QtWidgets.QToolButton()
-            button.setObjectName("workspace_view_" + key)
-            button.setText(title)
-            button.setAccessibleName(title + "显示模式")
-            button.setToolTip(description)
-            button.setCheckable(True)
-            button.setMinimumHeight(32)
-            self.group.addButton(button)
-            row.addWidget(button)
-            self.buttons[key] = button
-            button.clicked.connect(lambda checked=False, mode=key: self.set_mode(mode))
+            action = menu.addAction(title)
+            action.setObjectName("workspace_view_" + key)
+            action.setToolTip(description)
+            action.setCheckable(True)
+            self.group.addAction(action)
+            self.actions[key] = action
+            action.triggered.connect(lambda checked=False, mode=key: self.set_mode(mode))
         splitter.splitterMoved.connect(self.remember_sizes)
         mode = self.settings.value("mode", "split")
-        self.set_mode(mode if isinstance(mode, str) and mode in self.buttons else "split",
+        self.set_mode(mode if isinstance(mode, str) and mode in self.actions else "split",
                       persist=False, focus=False)
 
     def remember_sizes(self, *_):
@@ -63,7 +54,7 @@ class WorkspaceViews(QtCore.QObject):
         self.preview_pane.setVisible(mode != "source")
         if mode == "split":
             self.splitter.setSizes(self.split_sizes)
-        self.buttons[mode].setChecked(True)
+        self.actions[mode].setChecked(True)
         if persist:
             self.settings.setValue("mode", mode)
         if focus:

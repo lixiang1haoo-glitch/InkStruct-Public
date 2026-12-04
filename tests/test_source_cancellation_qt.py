@@ -9,16 +9,19 @@ import pytest
 
 
 @pytest.mark.skipif(importlib.util.find_spec("PySide6") is None, reason="desktop extra missing")
-def test_cancel_before_mapping_preserves_ime_and_undo():
+def test_cancel_before_mapping_preserves_ime_and_undo(tmp_path):
     program = r"""
+import sys
 import time
-from PySide6 import QtGui, QtTest, QtWidgets
+from PySide6 import QtCore, QtGui, QtTest, QtWidgets
 from inkstruct.editor.mixed import MixedWindow
 
 class Window(MixedWindow):
     def write_recovery(self):
         pass
 
+QtCore.QSettings.setDefaultFormat(QtCore.QSettings.Format.IniFormat)
+QtCore.QSettings.setPath(QtCore.QSettings.Format.IniFormat, QtCore.QSettings.Scope.UserScope, sys.argv[1])
 app = QtWidgets.QApplication([])
 w = Window(source="12\r\n😀3")
 w.show()
@@ -70,8 +73,8 @@ w.dirty = False
 w.close()
 """
     result = subprocess.run(
-        [sys.executable, "-c", program],
-        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        [sys.executable, "-c", program, str(tmp_path)],
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "INKSTRUCT_LAYOUT_PREVIEW_HOME": str(tmp_path)},
         capture_output=True,
         text=True,
         timeout=30,

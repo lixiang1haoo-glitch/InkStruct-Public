@@ -17,6 +17,7 @@ class TemplateSettingsDialog(QtWidgets.QDialog):
         self.original = template
         self.template = template
         self.target = target
+        self.pending_marks = {}
         self.setWindowTitle("页面模板")
         self.resize(520, 300)
         self.form = QtWidgets.QFormLayout(self)
@@ -138,6 +139,9 @@ class TemplateSettingsDialog(QtWidgets.QDialog):
             modern=self.template is None or isinstance(self.template,FlowTemplate)
             dialog = (FlowTemplateDesigner(self.configuration(),self) if modern else
                       TemplateDesignerDialog(self.configuration(), self))
+            if modern:
+                dialog.defer_marks = True
+                dialog.pending_marks = self.pending_marks.copy()
             if self.target:
                 dialog.focus_target(self.target)
         except (ValueError, TypeError) as error:
@@ -145,18 +149,25 @@ class TemplateSettingsDialog(QtWidgets.QDialog):
             return
         if dialog.exec() == QtWidgets.QDialog.Accepted:
             self.set_template(dialog.configuration())
+            if modern:
+                self.pending_marks = dialog.pending_marks.copy()
         dialog.deleteLater()
 
     def new_flow_template(self,kind):
-        from ..document.flow_template import FlowTemplate, PageLayout
+        from ..document.flow_template import FlowTemplate
         from .flow_template_designer import FlowTemplateDesigner
-        t=FlowTemplate() if kind=='simple' else FlowTemplate(name='自定义模板',kind='custom',layouts=(PageLayout('layout-1','初始空白版式'),),loop_pages=('layout-1',))
+        from .template_creation import create_custom_template
+        t = FlowTemplate() if kind == "simple" else create_custom_template(self)
+        if t is None:
+            return
         dialog=FlowTemplateDesigner(t,self)
+        dialog.defer_marks = True
         try:
             if dialog.exec()==QtWidgets.QDialog.DialogCode.Accepted:
                 if self.binding_editor.bindings:
                     raise ValueError('当前存在旧源码块绑定。请先另存原项目，再在新项目中显式解除绑定并填写命名字段；不会自动迁移正文。')
                 self.set_template(dialog.configuration())
+                self.pending_marks = dialog.pending_marks.copy()
         except (ValueError,TypeError) as error:
             self.error.setText(str(error))
         finally:
@@ -225,8 +236,11 @@ class TemplateSettingsDialog(QtWidgets.QDialog):
 
     def accept(self):
         try:
-            self.configuration()
-        except (ValueError, TypeError) as error:
+            template = self.configuration()
+            if self.pending_marks and hasattr(template, "layouts"):
+                from .template_marks import save_marks
+                save_marks(self, template)
+        except (ValueError, TypeError, OSError) as error:
             self.error.setText(str(error))
             return
         super().accept()

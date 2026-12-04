@@ -103,11 +103,11 @@ def test_heading_stays_with_body_and_setext_levels_match_atx():
     assert [f.advance_mm for f in atx.fragments] == [f.advance_mm for f in setext.fragments]
 
 
-def test_widow_orphan_control_and_atomic_number_overflow():
+def test_free_page_flow_and_atomic_number_overflow():
     _, snapshot = layout("1\n\n" + "1 " * 35, page=PageProfile(55, 64, 10))
     assert snapshot.exportable
     lines_per_page = [len({f.line_index for f in p.fragments}) for p in snapshot.pages]
-    assert all(n >= 2 for n in lines_per_page)
+    assert lines_per_page == [4, 4]
     _, overflow = layout("123456789012345678901234567890", page=PageProfile(50, 60, 10))
     assert not overflow.exportable and len(overflow.pages) == 1
     assert any(d.code == "line-width-overflow" for d in overflow.diagnostics)

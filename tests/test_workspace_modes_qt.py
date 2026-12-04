@@ -47,7 +47,7 @@ else:
     app.processEvents()
     sizes = views.splitter.sizes()
     assert min(sizes) > 0
-    views.buttons['preview'].click()
+    views.actions['preview'].trigger()
     app.processEvents()
     assert views.mode == 'preview' and not w.editor.isVisible()
     assert w.page_picker.isVisible() and w.zoom.isVisible()
@@ -59,10 +59,10 @@ else:
     app.processEvents()
     assert views.mode == 'split' and w.editor.isVisible()
     assert views.splitter.sizes() == sizes
-    views.buttons['source'].click()
+    views.actions['source'].trigger()
     app.processEvents()
     assert w.editor.isVisible() and not w.scroll.isVisible()
-    views.buttons['preview'].click()
+    views.actions['preview'].trigger()
     app.processEvents()
     assert w.snapshot is snapshot and w.source_session.identity_record() == identity
     assert w.resolver.selection_records() == selections and w.editor.toPlainText() == source

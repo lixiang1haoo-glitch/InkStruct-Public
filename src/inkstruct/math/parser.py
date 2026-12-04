@@ -286,7 +286,7 @@ class Parser:
     def node(self, kind, a, b, children=(), value="", math_class="ord", attributes=()):
         self.count += 1
         if self.count > 4096:
-            self.fail("math-budget", "Formula exceeds 4096 syntax nodes", a, b)
+            self.fail("math-budget", "公式语法节点超过 4096 个", a, b)
         return MathNode(
             kind, self.span(a, b), tuple(children), value, math_class, tuple(attributes)
         )
@@ -299,7 +299,7 @@ class Parser:
         a = self.pos
         self.pos += 1
         if self.pos == len(self.text):
-            self.fail("math-command", "Incomplete command", a, self.pos)
+            self.fail("math-command", "公式命令不完整", a, self.pos)
         if self.text[self.pos].isascii() and self.text[self.pos].isalpha():
             while (
                 self.pos < len(self.text)
@@ -331,7 +331,7 @@ class Parser:
         start = self.pos
         match = scan_break(self.text, self.pos)
         if not match or match.name not in LINE_COMMANDS:
-            self.fail("math-line-break-context", "Expected an explicit row break")
+            self.fail("math-line-break-context", "此处需要显式换行")
         self.pos = match.end
         if match.error:
             self.fail("math-break-option", match.error, start, self.pos)
@@ -339,7 +339,7 @@ class Parser:
     def row(self, stop=None):
         self.depth += 1
         if self.depth > 32:
-            self.fail("math-depth", "Formula nesting exceeds 32")
+            self.fail("math-depth", "公式嵌套超过 32 层")
         a, children = self.pos, []
         while True:
             self.space()
@@ -352,7 +352,7 @@ class Parser:
             if self.at_command("limits") or self.at_command("nolimits"):
                 command, start = self.command()
                 if base.math_class != "op":
-                    self.fail("math-limits", "Limits require an operator", start, self.pos)
+                    self.fail("math-limits", "上下限须跟在运算符之后", start, self.pos)
                 base = replace(base, attributes=base.attributes + (("limits", command),))
                 arguments[0] = base
                 self.space()
@@ -360,16 +360,16 @@ class Parser:
                 marker, start = self.text[self.pos], self.pos
                 role = "sub" if marker == "_" else "sup"
                 if any(k == role for k, _ in roles):
-                    self.fail("math-script", "Duplicate " + role + "script", start)
+                    self.fail("math-script", "下标重复" if role == "sub" else "上标重复", start)
                 if base.kind == "Space":
-                    self.fail("math-script", "A script needs a visible base", start)
+                    self.fail("math-script", "上下标需要可见的底数", start)
                 self.pos += 1
                 self.space()
                 if self.pos == len(self.text):
-                    self.fail("math-script", "Missing script argument", start)
+                    self.fail("math-script", "缺少上下标参数", start)
                 argument = self.atom()
                 if argument.kind == "Space":
-                    self.fail("math-script", "A script cannot be spacing alone", start, self.pos)
+                    self.fail("math-script", "上下标不能只有空白", start, self.pos)
                 roles.append((role, str(len(arguments))))
                 arguments.append(argument)
                 self.space()
@@ -384,7 +384,7 @@ class Parser:
                 )
             children.append(base)
             if self.pos <= before:
-                raise RuntimeError("Math parser made no progress")
+                raise RuntimeError("无法继续解析公式")
         self.depth -= 1
         # A binary sign at the start, after a relation/operator/open/punctuation,
         # or before a close/relation/end is unary. No glyph shape is substituted.
@@ -407,15 +407,15 @@ class Parser:
         self.space()
         a = self.pos
         if self.text[self.pos : self.pos + 1] != "{":
-            self.fail("math-group", "Expected a braced argument")
+            self.fail("math-group", "此处需要用花括号括起参数")
         self.pos += 1
         row = self.row(lambda: self.text[self.pos : self.pos + 1] == "}")
         if self.text[self.pos : self.pos + 1] != "}":
-            self.fail("math-group", "Unclosed group", a, len(self.text))
+            self.fail("math-group", "花括号分组未闭合", a, len(self.text))
         self.pos += 1
         return self.node("Group", a, self.pos, (row,))
 
-    def argument(self, start, name, role="argument"):
+    def argument(self, start, name, role="参数"):
         """Read one math atom or a braced list, keeping following scripts outside.
 
         Unlike a mandatory group, a TeX math argument may be one character or a
@@ -429,12 +429,12 @@ class Parser:
             or self.at_command("right")
             or self.at_command("end")
         ):
-            self.fail("math-argument", f"Missing {role} for \\" + name, start, self.pos)
+            self.fail("math-argument", f"命令 \\{name} 缺少{role}", start, self.pos)
         ungrouped = self.text[self.pos : self.pos + 1] != "{"
         if ungrouped:
             self.depth += 1
             if self.depth > 32:
-                self.fail("math-depth", "Formula nesting exceeds 32", start, self.pos)
+                self.fail("math-depth", "公式嵌套超过 32 层", start, self.pos)
         try:
             argument = self.atom()
         finally:
@@ -443,7 +443,7 @@ class Parser:
         if argument.kind == "Space":
             self.fail(
                 "math-argument",
-                f"The {role} for \\" + name + " cannot be spacing alone",
+                f"命令 \\{name} 的{role}不能只有空白",
                 start,
                 self.pos,
             )
@@ -456,7 +456,7 @@ class Parser:
     def text_group(self, start, name):
         self.space()
         if self.text[self.pos : self.pos + 1] != "{":
-            self.fail("math-group", "Expected a braced text argument")
+            self.fail("math-group", "文本参数须用花括号括起")
         self.pos += 1
         children = []
         while self.pos < len(self.text) and self.text[self.pos] != "}":
@@ -466,7 +466,7 @@ class Parser:
                 if c not in "{}_%#&$\\ ":
                     self.fail(
                         "math-text-command",
-                        "Only escaped punctuation is allowed in text",
+                        "文本中的转义只支持标点",
                         a,
                         self.pos,
                     )
@@ -475,16 +475,16 @@ class Parser:
                 if c in "{$" or (ord(c) < 32 and not c.isspace()):
                     self.fail(
                         "math-text",
-                        "Nested groups, math and control characters are not supported in text",
+                        "文本参数不支持嵌套分组、公式和控制字符",
                         a,
                         self.pos,
                     )
             children.append(self.node("Symbol", a, self.pos, value=" " if c.isspace() else c))
         if self.pos == len(self.text):
-            self.fail("math-group", "Unclosed text argument", start, self.pos)
+            self.fail("math-group", "文本参数未闭合", start, self.pos)
         self.pos += 1
         if not children:
-            self.fail("math-empty", "Empty text argument", start, self.pos)
+            self.fail("math-empty", "文本参数不能为空", start, self.pos)
         return self.node(
             "Text",
             start,
@@ -498,7 +498,7 @@ class Parser:
         self.space()
         a = self.pos
         if self.pos == len(self.text):
-            self.fail("math-delimiter", "Missing delimiter")
+            self.fail("math-delimiter", "缺少定界符")
         c = self.text[self.pos]
         if c == "\\":
             command, _ = self.command()
@@ -506,17 +506,17 @@ class Parser:
         else:
             self.pos += 1
         if c not in (".", "(", ")", "[", "]", "{", "}", "|", "‖", "⟨", "⟩"):
-            self.fail("math-delimiter", "Unsupported delimiter", a, self.pos)
+            self.fail("math-delimiter", "不支持这个定界符", a, self.pos)
         return c, self.span(a, self.pos)
 
     def environment_name(self):
         self.space()
         a = self.pos
         if self.text[self.pos : self.pos + 1] != "{":
-            self.fail("math-environment", "Expected an environment name")
+            self.fail("math-environment", "缺少公式环境名称")
         end = self.text.find("}", self.pos + 1)
         if end < 0:
-            self.fail("math-environment", "Unclosed environment name", a, len(self.text))
+            self.fail("math-environment", "公式环境名称未闭合", a, len(self.text))
         value = self.text[self.pos + 1 : end]
         self.pos = end + 1
         return value
@@ -524,7 +524,7 @@ class Parser:
     def matrix(self, start):
         name = self.environment_name()
         if name not in ENVIRONMENTS:
-            self.fail("math-environment", "Unsupported environment: " + name, start, self.pos)
+            self.fail("math-environment", "不支持的公式环境：" + name, start, self.pos)
         if name == "array":
             from .array_parser import parse_array
 
@@ -532,10 +532,10 @@ class Parser:
         if name in {"equation", "equation*"}:
             body = self.row(lambda: self.at_command("end"))
             if not self.at_command("end"):
-                self.fail("math-environment", "Unclosed equation environment", start, self.pos)
+                self.fail("math-environment", "公式环境未闭合", start, self.pos)
             self.command()
             if self.environment_name() != name:
-                self.fail("math-environment", "Mismatched equation environment", start, self.pos)
+                self.fail("math-environment", "公式环境的起止名称不一致", start, self.pos)
             return self.node(
                 "Equation", start, self.pos, (body,), attributes=(("environment", name),)
             )
@@ -553,19 +553,19 @@ class Parser:
             cells.append(cell)
             if len(cells) > 8 or sum(len(r.children) for r in rows) + len(cells) > 64:
                 self.fail(
-                    "math-matrix-budget", "Matrix exceeds 8 columns or 64 cells", start, self.pos
+                    "math-matrix-budget", "矩阵最多支持 8 列、64 个单元格", start, self.pos
                 )
             if self.text[self.pos : self.pos + 1] == "&":
                 self.pos += 1
                 continue
             rows.append(self.node("MatrixRow", row_start, self.pos, cells))
             if len(rows) > 8:
-                self.fail("math-matrix-budget", "Matrix exceeds 8 rows", start, self.pos)
+                self.fail("math-matrix-budget", "矩阵最多支持 8 行", start, self.pos)
             if self.at_command("end"):
                 self.command()
                 ending = self.environment_name()
                 if ending != name:
-                    self.fail("math-environment", "Mismatched environment end", start, self.pos)
+                    self.fail("math-environment", "公式环境结束名称不匹配", start, self.pos)
                 break
             if self.at_row_break():
                 self.consume_row_break()
@@ -573,18 +573,18 @@ class Parser:
                 if self.text[self.pos : self.pos + 1] in {"[", "*"}:
                     self.fail(
                         "math-matrix-option",
-                        "Per-row spacing and starred row breaks are unsupported; group a literal leading bracket",
+                        "不支持逐行间距和带星号的换行。若行首的方括号只是文字，请用花括号括起",
                         self.pos,
                     )
                 if self.at_command("end"):
-                    self.fail("math-matrix", "Trailing empty matrix row is not supported", self.pos)
+                    self.fail("math-matrix", "矩阵末尾不能有空行", self.pos)
                 row_start, cells = self.pos, []
                 continue
-            self.fail("math-environment", "Unclosed matrix environment", start, self.pos)
+            self.fail("math-environment", "矩阵环境未闭合", start, self.pos)
         sizes = {len(r.children) for r in rows}
         if len(sizes) != 1 or (name == "cases" and sizes != {2}):
             self.fail(
-                "math-matrix", "Matrix rows need equal columns; cases needs two", start, self.pos
+                "math-matrix", "矩阵各行的列数要相同，cases 环境需要两列", start, self.pos
             )
         return self.node("Matrix", start, self.pos, rows, attributes=(("environment", name),))
 
@@ -601,7 +601,7 @@ class Parser:
             ):
                 self.fail(
                     "math-alignment-option",
-                    "Only aligned/gathered accept [t], [b] or [c]",
+                    "只有 aligned 和 gathered 环境支持 [t]、[b]、[c]",
                     option_start,
                     end + 1 if end >= 0 else len(self.text),
                 )
@@ -633,7 +633,7 @@ class Parser:
             if len(cells) > limit or total > 256:
                 self.fail(
                     "math-alignment-budget",
-                    "Alignment exceeds its column limit or 256 cells",
+                    "公式对齐超出列数限制或 256 个单元格",
                     start,
                     self.pos,
                 )
@@ -642,24 +642,24 @@ class Parser:
                 continue
             rows.append(self.node("AlignmentRow", row_start, self.pos, cells))
             if len(rows) > 32:
-                self.fail("math-alignment-budget", "Alignment exceeds 32 rows", start, self.pos)
+                self.fail("math-alignment-budget", "公式对齐最多支持 32 行", start, self.pos)
             if self.at_row_break():
                 self.consume_row_break()
                 self.space()
                 if self.text[self.pos : self.pos + 1] in {"[", "*"}:
                     self.fail(
                         "math-alignment-option",
-                        "Per-row spacing and starred row breaks are unsupported; group a literal leading bracket",
+                        "不支持逐行间距和带星号的换行。若行首的方括号只是文字，请用花括号括起",
                         self.pos,
                     )
                 if not self.at_command("end"):
                     row_start, cells = self.pos, []
                     continue
             if not self.at_command("end"):
-                self.fail("math-environment", "Unclosed alignment environment", start, self.pos)
+                self.fail("math-environment", "公式对齐环境未闭合", start, self.pos)
             self.command()
             if self.environment_name() != name:
-                self.fail("math-environment", "Mismatched environment end", start, self.pos)
+                self.fail("math-environment", "公式环境结束名称不匹配", start, self.pos)
             break
         return self.node(
             "Alignment",
@@ -673,16 +673,16 @@ class Parser:
         self.space()
         a = self.pos
         if self.pos == len(self.text):
-            self.fail("math-argument", "Missing argument")
+            self.fail("math-argument", "缺少参数")
         c = self.text[self.pos]
         if c == "{":
             return self.group()
         if c in "}_^&":
-            self.fail("math-unexpected", "Unexpected math syntax: " + c)
+            self.fail("math-unexpected", "无法识别的公式语法：" + c)
         if c != "\\":
             self.pos += 1
             if c not in DIRECT and not is_han(c):
-                self.fail("math-symbol", "Unsupported direct math character: " + c, a, self.pos)
+                self.fail("math-symbol", "不支持直接输入的公式字符：" + c, a, self.pos)
             # Only math ASCII hyphen/star denote mathematical minus/multiplication.
             c = {"-": "−", "*": "∗", "．": "."}.get(c, c)
             return self.node("Symbol", a, self.pos, value=c, math_class=symbol_class(c))
@@ -690,7 +690,7 @@ class Parser:
         if name in FRAME_COMMANDS | PAGE_COMMANDS:
             self.fail(
                 "math-frame-break-context" if name in FRAME_COMMANDS else "math-page-break-context",
-                "Page/frame controls belong in body text outside math", a, self.pos,
+                "分页和换框指令须放在公式外的正文中", a, self.pos,
             )
         if name in LINE_COMMANDS:
             match = scan_break(self.text, a)
@@ -701,20 +701,20 @@ class Parser:
                 return self.node("Space", a, self.pos, value="zero")
             self.fail(
                 "math-line-break-context",
-                "Use newline/linebreak inside aligned, matrix, cases or array", a, self.pos,
+                "请在 aligned、matrix、cases 或 array 环境中使用换行命令", a, self.pos,
             )
         if name in ACCENTS:
             self.depth += 1
             if self.depth > 32:
-                self.fail("math-depth", "Formula nesting exceeds 32", a, self.pos)
+                self.fail("math-depth", "公式嵌套超过 32 层", a, self.pos)
             argument = self.atom()
             self.depth -= 1
             if argument.kind == "Group" and not argument.children[0].children:
-                self.fail("math-empty", "Accent argument cannot be empty", a, self.pos)
+                self.fail("math-empty", "重音符号的参数不能为空", a, self.pos)
             return self.node("Accent", a, self.pos, (argument,), value=name)
         if name in {"hline", "cline"}:
             self.fail(
-                "math-array-rule-position", "Array rules belong at row boundaries", a, self.pos
+                "math-array-rule-position", "数组横线须放在行边界", a, self.pos
             )
         if name == "tag":
             starred = self.text[self.pos : self.pos + 1] == "*"
@@ -739,7 +739,7 @@ class Parser:
             ):
                 self.fail(
                     "math-label-key",
-                    "Equation label keys must contain 1-128 non-space characters",
+                    "公式标签须包含 1–128 个非空白字符",
                     a,
                     self.pos,
                 )
@@ -770,10 +770,10 @@ class Parser:
         if name in ("text", "operatorname"):
             return self.text_group(a, name)
         if name in ("frac", "dfrac", "tfrac"):
-            numerator = self.argument(a, name, "numerator argument")
-            denominator = self.argument(a, name, "denominator argument")
+            numerator = self.argument(a, name, "分子参数")
+            denominator = self.argument(a, name, "分母参数")
             if self.empty_group(numerator) or self.empty_group(denominator):
-                self.fail("math-empty", "Fraction arguments cannot be empty", a, self.pos)
+                self.fail("math-empty", "分式参数不能为空", a, self.pos)
             return self.node(
                 "Fraction", a, self.pos, (numerator, denominator), attributes=(("style", name),)
             )
@@ -784,11 +784,11 @@ class Parser:
                 self.pos += 1
                 degree = self.row(lambda: self.text[self.pos : self.pos + 1] == "]")
                 if self.text[self.pos : self.pos + 1] != "]" or not degree.children:
-                    self.fail("math-radical", "Invalid root degree", a, self.pos)
+                    self.fail("math-radical", "根指数不正确", a, self.pos)
                 self.pos += 1
-            radicand = self.argument(a, name, "radicand argument")
+            radicand = self.argument(a, name, "被开方项")
             if self.empty_group(radicand):
-                self.fail("math-empty", "Empty radicand", a, self.pos)
+                self.fail("math-empty", "被开方项不能为空", a, self.pos)
             return self.node(
                 "Radical",
                 a,
@@ -800,7 +800,7 @@ class Parser:
             left, left_span = self.delimiter()
             content = self.row(lambda: self.at_command("right"))
             if not self.at_command("right"):
-                self.fail("math-delimiter", "Missing matching right delimiter", a, self.pos)
+                self.fail("math-delimiter", "缺少配对的右定界符", a, self.pos)
             self.command()
             right, right_span = self.delimiter()
             return self.node(
@@ -818,8 +818,8 @@ class Parser:
         if name == "begin":
             return self.matrix(a)
         if name in ("right", "end", "limits", "nolimits", "\\"):
-            self.fail("math-unexpected", "Command is misplaced: \\" + name, a, self.pos)
-        self.fail("math-command-unsupported", "Unsupported command: \\" + name, a, self.pos)
+            self.fail("math-unexpected", "公式命令用在了不适合的位置：\\" + name, a, self.pos)
+        self.fail("math-command-unsupported", "不支持的公式命令：\\" + name, a, self.pos)
 
 
 def parse_math(source: MappedText | str, *, offset=0) -> MathParseResult:
@@ -828,10 +828,10 @@ def parse_math(source: MappedText | str, *, offset=0) -> MathParseResult:
     span = mapped.covering_span() if mapped.text else SourceSpan(offset, offset)
     try:
         if len(mapped.text) > 4096:
-            parser.fail("math-budget", "Formula exceeds 4096 scalars", 0, len(mapped.text))
+            parser.fail("math-budget", "公式超过 4096 个字符", 0, len(mapped.text))
         root = parser.row()
         if not root.children:
-            parser.fail("math-empty", "Empty formula", 0, len(mapped.text))
+            parser.fail("math-empty", "公式不能为空", 0, len(mapped.text))
         return MathParseResult(mapped.text, span, root, ())
     except MathSyntaxError as error:
         return MathParseResult(

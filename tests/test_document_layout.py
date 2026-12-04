@@ -184,11 +184,11 @@ def test_missing_unsupported_and_export_gate(tmp_path):
     assert [f.status for f in snap.fragments] == ["ready", "missing", "unsupported", "unsupported"]
     assert len(snap.diagnostics) == 3
     output = tmp_path / "export"
-    with pytest.raises(ValueError, match="block"):
+    with pytest.raises(ValueError, match="暂不可正式导出"):
         export_pages(snap, output)
     assert not output.exists()
     export_pages(snap, output, debug=True)
-    assert "NOT A FINISHED EXPORT" in (output / "debug-page-001.svg").read_text()
+    assert "尚不可正式导出" in (output / "debug-page-001.svg").read_text()
     assert not (output / "page-001.svg").exists()
 
 

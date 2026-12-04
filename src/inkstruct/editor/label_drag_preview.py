@@ -5,6 +5,7 @@ import math
 from PySide6 import QtCore, QtGui, QtSvg
 
 from ..renderers.pages import page_draw, draw_screen_svg
+from .punctuation_preview import PeriodPatch
 
 
 def render(page, spec, accelerated, box, *, transparent=False, target=None):
@@ -29,7 +30,8 @@ def render(page, spec, accelerated, box, *, transparent=False, target=None):
 
 
 class LabelPage:
-    def __init__(self, snapshot, index, spec, accelerated):
+    def __init__(self, snapshot, index, spec, accelerated, *, cache_static=True):
+        self.index = index
         self.spec, self.accelerated = spec, accelerated
         self.page = page_draw(snapshot, index, not snapshot.exportable)
         self.labels = {}
@@ -40,7 +42,7 @@ class LabelPage:
         self.paper = QtCore.QRect(0, 0, math.ceil(width*dpr), math.ceil(height*dpr))
         self.background = replace(self.page, strokes=(), debug=False)
         self.static = None
-        if self.paper.width()*self.paper.height()*4 <= 40*1024**2:
+        if cache_static and self.paper.width()*self.paper.height()*4 <= 40*1024**2:
             self.static = render(self.background, spec, accelerated, self.paper)
         self.strokes = []
         sx, sy = width*dpr/self.page.width_mm, height*dpr/self.page.height_mm
@@ -54,7 +56,9 @@ class LabelPage:
             self.strokes.append((box.toAlignedRect().adjusted(-2,-2,2,2), op))
 
     def layers(self, label):
-        ids = self.labels.get(label, ())
+        return self.layers_for(self.labels.get(label, ()))
+
+    def layers_for(self, ids, *, include_ink=True):
         box = QtCore.QRect()
         ink = []
         for bounds, op in self.strokes:
@@ -64,18 +68,30 @@ class LabelPage:
         box = box.intersected(self.paper)
         if box.isEmpty() or box.width()*box.height()*4 > 40*1024**2:
             return None
+        if not include_ink and (box.width() > 128 or box.height() > 128):
+            return None
         rest = tuple(op for bounds, op in self.strokes if op.occurrence_id not in ids and bounds.intersects(box))
         clean = (self.static.copy(box) if self.static is not None else
                  render(self.background, self.spec, self.accelerated, box))
         layer = replace(self.page, background=None, images=(), strokes=rest)
         render(layer, self.spec, self.accelerated, box, transparent=True, target=clean)
-        sprite = render(replace(layer, strokes=tuple(ink), debug=False), self.spec,
-                        self.accelerated, box, transparent=True)
         dpr = self.spec[2]
-        for image in (clean, sprite):
-            image.setDevicePixelRatio(dpr)
+        clean.setDevicePixelRatio(dpr)
+        sprite = None
+        if include_ink:
+            sprite = render(replace(layer, strokes=tuple(ink), debug=False), self.spec,
+                            self.accelerated, box, transparent=True)
+            sprite.setDevicePixelRatio(dpr)
         return (QtCore.QRectF(box.x()/dpr, box.y()/dpr, box.width()/dpr, box.height()/dpr),
                 clean, sprite)
+
+    def period_patch(self, revision, occurrence_id):
+        layers = self.layers_for({occurrence_id}, include_ink=False)
+        if layers is not None:
+            box, image, _ = layers
+            ink = tuple(op for _, op in self.strokes if op.occurrence_id == occurrence_id)
+            return PeriodPatch(self.index, revision, occurrence_id, box, image, ink)
+        return None
 
 
 class Ready(QtCore.QObject):
@@ -83,15 +99,19 @@ class Ready(QtCore.QObject):
 
 
 class PrepareLabelPage(QtCore.QRunnable):
-    def __init__(self, snapshot, index, key, spec, accelerated):
+    def __init__(self, snapshot, index, key, spec, accelerated, *, period=None):
         super().__init__()
         self.snapshot, self.index, self.key = snapshot, index, key
         self.spec, self.accelerated = spec, accelerated
+        self.period = period
         self.signals = Ready()
 
     def run(self):
         try:
-            page = LabelPage(self.snapshot, self.index, self.spec, self.accelerated)
+            page = LabelPage(self.snapshot, self.index, self.spec, self.accelerated,
+                             cache_static=self.period is None)
+            if self.period is not None:
+                page = page.period_patch(*self.period)
         except (ValueError, MemoryError, OverflowError):
             page = None
         self.signals.result.emit(self.key, page)

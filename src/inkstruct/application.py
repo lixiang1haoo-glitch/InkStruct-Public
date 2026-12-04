@@ -12,6 +12,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .fonts import APP_VERSION
 from .global_defaults import GlobalDefaultsStore
 from .theme import theme_preference, use_platform_theme
+from .qt_locale import install_zh_cn
 
 
 def resources_root():
@@ -92,6 +93,7 @@ def show_startup_window(window, splash, icon):
 class InkStructWindow(QtWidgets.QMainWindow):
     def __init__(self, *, workspace=None, database=None):
         app = QtWidgets.QApplication.instance()
+        install_zh_cn(app)
         use_platform_theme(app, windows11_accents=True, mode=theme_preference(GlobalDefaultsStore.make_settings()))
         super().__init__()
         from .collector import main as collector
@@ -132,6 +134,8 @@ class InkStructWindow(QtWidgets.QMainWindow):
         from .editor.template_library import TemplateLibrary
         self.template_library = TemplateLibrary(self.editor)
         self.sample_library = SampleLibraryPage(self.collector.single_widget._capture_catalog)
+        from .drawing.page import DrawingPage
+        self.drawing = DrawingPage(self)
         self.sample_library_writer = None
         self.collector.open_sample_library = self.open_sample_library
         for title, widget in [
@@ -141,11 +145,12 @@ class InkStructWindow(QtWidgets.QMainWindow):
             ("排版", self.editor),
             ("模板库", self.template_library),
             ("样本库", self.sample_library),
+            ("绘图", self.drawing),
         ]:
             if isinstance(widget, QtWidgets.QMainWindow):
                 widget.setWindowFlags(QtCore.Qt.WindowType.Widget)
                 widget.menuBar().setNativeMenuBar(False)
-            if widget in (self.editor, self.template_library, self.sample_library):
+            if widget in (self.editor, self.template_library, self.sample_library, self.drawing):
                 self.tabs.addTab(widget, title)
             else:
                 # Large native control/font hints must not enlarge every tab or the window.
@@ -185,6 +190,7 @@ class InkStructWindow(QtWidgets.QMainWindow):
         from .app_shell import install_shell, style_module_pages
         style_module_pages(self)
         install_shell(self, about)
+        self.tabs.currentChanged.connect(self.drawing.sync_workspace)
         available = self.screen().availableGeometry()
         self.resize(min(1360, available.width() - 32), min(900, available.height() - 64))
         self.move(available.center() - self.rect().center())
@@ -256,10 +262,17 @@ class InkStructWindow(QtWidgets.QMainWindow):
             if not capture._can_switch():
                 event.ignore()
                 return
+        if self.drawing.tasks.worker:
+            QtWidgets.QMessageBox.information(self, "绘图任务", "请先等待或取消当前模型操作。")
+            event.ignore()
+            return
+        if not self.drawing.may_close():
+            event.ignore()
+            return
         if not self.editor.close():
             machine = getattr(self.editor, "machine_panel", None)
             if machine is not None and machine.close_blocker():
-                self.tabs.setCurrentWidget(self.editor)
+                self.tabs.setCurrentWidget(self.drawing if self.drawing.owns_panel else self.editor)
             event.ignore()
             return
         event.accept()
@@ -271,6 +284,7 @@ def main(argv=None):
     parser.add_argument("--font", type=Path)
     args = parser.parse_args(argv)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["InkStruct"])
+    install_zh_cn(app)
     app.setApplicationName("InkStruct")
     app.setOrganizationName("InkStruct")
     app.setApplicationVersion(APP_VERSION)

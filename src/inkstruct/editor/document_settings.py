@@ -22,6 +22,8 @@ NAMES = {
     "em_mm": "字高", "line_height_mm": "行高", "stroke_width_mm": "笔宽",
     "paragraph_gap_mm": "段距", "paragraph_align": "正文对齐", "first_line_indent_mm": "首行缩进",
     "heading_gap_mm": "标题段距", "list_indent_mm": "列表缩进", "quote_indent_mm": "引用缩进",
+    "grid_align": "格子正文对齐", "grid_first_indent": "格子首行缩进",
+    "grid_list_indent": "格子列表缩进", "grid_quote_indent": "格子引用缩进",
     "heading_scales": "标题字号倍率", "markdown_dialect": "Markdown 格式",
     "enabled": "启用自然书写",
     "strength": "笔画与倾斜变化", "size_strength": "字形大小变化",
@@ -171,11 +173,26 @@ def display_value(key, value):
         return "自动"
     if isinstance(value, bool):
         return "开启" if value else "关闭"
+    if key.startswith("grid_") and key.endswith("_indent"):
+        return f"{value} 格"
     if isinstance(value, float) and key.endswith("_mm"):
         return f"{value:g} mm"
     if isinstance(value, (list, tuple)):
         return "、".join(map(str, value)) or "无"
     return OPTIONS.get(value, str(value))
+
+
+def validate_body_margins(flow, page, style, template):
+    if not any(flow.body_margins):
+        return
+    from ..layout.flow_regions import RegionCursor, ordinary_body_bounds
+
+    if isinstance(template, FlowTemplate):
+        RegionCursor(template, flow.body_margins, style.stroke_width_mm)
+    else:
+        for index in (0, 1):
+            ordinary_body_bounds(template, template.page if template else page, index,
+                                 flow.body_margins, style.stroke_width_mm)
 
 
 class LayoutSettings(QtWidgets.QStackedWidget):
@@ -322,6 +339,7 @@ class LayoutSettings(QtWidgets.QStackedWidget):
             opened = self.drafts["page"][1].template
             if editor.flow.template is not None and editor.flow.template != opened:
                 raise ValueError("当前文档的模板已变化，请重新打开设置。")
+        validate_body_margins(flow, page, style, geometry or flow.template)
         editor.loaded_style, editor.flow, editor.page, editor.mode = style, flow, page, mode
         editor._sync_document_controls(style)
         if geometry is not None and geometry != flow.template:
@@ -333,6 +351,10 @@ class LayoutSettings(QtWidgets.QStackedWidget):
     def edit_template(self):
         self.editor.template_settings()
         self.reload(("page",))
+        if "body" in self.drafts:
+            body = self.drafts["body"][1]
+            body.owner = self.draft_owner()
+            body.update_paper(body.owner.flow.template)
 
     @staticmethod
     def updated_layout(style, flow, mode, values):
@@ -356,6 +378,7 @@ class LayoutSettings(QtWidgets.QStackedWidget):
                 ordinary = (previous, template)
             else:
                 flow = replace(flow, template=template)
+        validate_body_margins(flow, page, style, geometry or self.default_geometry(store, defaults))
         updated = replace(defaults, style=style, flow=flow, mode=mode, page=page)
         store.save(updated, ordinary=ordinary)
 

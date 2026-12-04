@@ -1,13 +1,27 @@
 """Device management and commissioning for the shared plotter connection."""
 
 from dataclasses import replace
-
+from datetime import datetime
 
 from PySide6 import QtCore, QtWidgets
 
+from ..plotter.grbl import PenDrive
 from ..plotter.physical import WorkArea
 from ..plotter.profiles import DeviceProfile
 from ..settings_pages import label, scroll_page
+
+class LogExport(QtCore.QObject):
+    finished = QtCore.Signal(str)
+
+    def save(self, path, text):
+        output = QtCore.QSaveFile(path)
+        raw = text.encode("utf-8-sig")
+        if (output.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+                and output.write(raw) == len(raw) and output.commit()):
+            self.finished.emit(f"通信日志已保存到 {path}")
+        else:
+            self.finished.emit(f"通信日志未保存：{output.errorString()}")
+
 
 class AddDeviceDialog(QtWidgets.QDialog):
     def __init__(self, panel, parent):
@@ -89,14 +103,15 @@ class AddDeviceDialog(QtWidgets.QDialog):
         button.setText("添加待识别设备" if self.selection and self.selection[2] == "待识别设备" else "添加")
 
     def profile(self):
-        port, serial, _ = self.selection
-        return DeviceProfile.create(self.name.text().strip() or self.name.placeholderText(), port, serial)
+        port, serial, category = self.selection
+        profile = DeviceProfile.create(self.name.text().strip() or self.name.placeholderText(), port, serial)
+        return replace(profile, pen_drive=PenDrive(positive=category == "待识别设备"))
 
 
 class DeviceDialog(QtWidgets.QDialog):
     def __init__(self, panel, parent=None):
         super().__init__(parent or panel)
-        from .machine_panel import field, pair_widget
+        from .machine_panel import PLOTTER_MOVEMENT_HINT, field, pair_widget
 
         self.panel = panel
         self.range_context = None
@@ -119,6 +134,8 @@ class DeviceDialog(QtWidgets.QDialog):
         rail.addWidget(pair_widget((self.rename_button, self.remove_button)))
         self.link = panel.button("连接", self.toggle_connection)
         rail.addWidget(self.link)
+        self.export_log = panel.button("导出通信日志…", self.choose_log)
+        rail.addWidget(self.export_log)
 
         body = QtWidgets.QWidget()
         form = QtWidgets.QVBoxLayout(body)
@@ -134,22 +151,32 @@ class DeviceDialog(QtWidgets.QDialog):
         locate.addWidget(self.datum_status)
         self.position = label("")
         locate.addWidget(self.position)
+        self.movement_hint = label(PLOTTER_MOVEMENT_HINT)
+        locate.addWidget(self.movement_hint)
         self.nudge = panel.motion_controls(self.move)
         locate.addWidget(self.nudge)
         self.raise_button = panel.button("抬笔", panel.raise_pen)
         locate.addWidget(self.raise_button)
         self.datum_register = panel.button("开始初始化…", lambda: panel.open_initialization(self))
-        self.redetect = panel.button("重新检测重启行为…", lambda: panel.open_initialization(self, detect=True))
-        locate.addWidget(pair_widget((self.datum_register, self.redetect)))
+        locate.addWidget(self.datum_register)
+        self.check_directions = panel.button("核对设备方向…", lambda: panel.open_initialization(self, section="directions"))
+        self.adjust_height = panel.button("调整抬笔和落笔…", lambda: panel.open_initialization(self, section="heights"))
+        locate.addWidget(pair_widget((self.check_directions, self.adjust_height)))
+        self.boot_rest = panel.button("开机自检和移动已结束", lambda: panel.submit("startup-rest"))
+        locate.addWidget(self.boot_rest)
+        self.physical_dock = panel.button("笔尖已在原物理停靠点，确认位置", panel.confirm_physical_dock)
+        self.sheet_restore = panel.button("用已实测的纸面标记恢复…", lambda: panel.recovery_options(sheet=True))
+        locate.addWidget(pair_widget((self.physical_dock, self.sheet_restore)))
         self.datum_park = panel.button("回停靠点", panel.park_at_datum)
         self.datum_reset = panel.button("重新恢复位置", panel.invalidate_datum)
         locate.addWidget(pair_widget((self.datum_park, self.datum_reset)))
         options.addWidget(locating)
-        self.pen_choice = QtWidgets.QComboBox()
-        self.pen_choice.setAccessibleName("当前笔具")
-        self.pen_choice.activated.connect(self.select_pen)
-        self.calibrate = panel.button("校准笔高…", self.calibrate_pen)
-        options.addWidget(pair_widget((self.pen_choice, self.calibrate)))
+        protocol = QtWidgets.QGroupBox("设备回报格式")
+        fields = QtWidgets.QFormLayout(protocol)
+        self.z_axis = QtWidgets.QComboBox()
+        self.z_axis.addItems(["第三轴（X/Y/Z 或 X/Y/Z/A）", "末轴（X/Y/Y2/Z）"])
+        fields.addRow("状态回包中的笔高", self.z_axis)
+        options.addWidget(protocol)
 
         limits = QtWidgets.QGroupBox("安全工作范围")
         ranges = QtWidgets.QFormLayout(limits)
@@ -184,9 +211,15 @@ class DeviceDialog(QtWidgets.QDialog):
         self.devices.currentItemChanged.connect(self.select)
         self.use_range.toggled.connect(self.refresh)
         panel.machine_state.connect(self.refresh)
+        panel.profiles_changed.connect(self.reload_devices)
+        panel.shutting_down.connect(self.close)
         self.reload()
 
     def reload(self):
+        self.reload_devices()
+        self.load()
+
+    def reload_devices(self):
         with QtCore.QSignalBlocker(self.devices):
             self.devices.clear()
             for device in self.panel.profiles:
@@ -194,7 +227,6 @@ class DeviceDialog(QtWidgets.QDialog):
                 item.setData(QtCore.Qt.ItemDataRole.UserRole, device.id)
                 if device == self.panel.profile:
                     self.devices.setCurrentItem(item)
-        self.load()
 
     def load(self):
         self.range_context = None
@@ -207,15 +239,23 @@ class DeviceDialog(QtWidgets.QDialog):
             self.reload()
 
     def add(self):
-        dialog = AddDeviceDialog(self.panel, self)
+        dialog = self.findChild(AddDeviceDialog)
+        if dialog is None:
+            dialog = AddDeviceDialog(self.panel, self)
+            dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.accepted.connect(lambda: self.register(dialog.profile()))
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def register(self, profile):
         try:
-            if dialog.exec():
-                self.panel.save_profile(dialog.profile())
-                self.reload()
+            self.panel.register_device(profile)
         except (OSError, ValueError) as error:
             self.error.setText(str(error))
-        finally:
-            dialog.deleteLater()
+            return
+        self.refresh()
+        self.error.setText(f"已添加「{profile.name}」。")
 
     def rename_device(self):
         old = self.panel.profile
@@ -244,23 +284,17 @@ class DeviceDialog(QtWidgets.QDialog):
         retained = bool(getattr(self.panel.worker, "retained_port", None))
         idle = self.panel.busy is None
         profile = self.panel.profile
-        choices = ["设备默认"] + list(dict(profile.pen_heights)) if profile else []
-        if choices != [self.pen_choice.itemText(i) for i in range(self.pen_choice.count())]:
-            self.pen_choice.clear()
-            self.pen_choice.addItems(choices)
-        self.pen_choice.setCurrentIndex(choices.index(profile.active_pen) if profile and profile.active_pen else 0)
-        self.pen_choice.setEnabled(bool(profile and idle))
-        self.calibrate.setEnabled(bool(profile and connected and idle and self.panel.datum_located and self.panel.range_ready))
         trial = self.panel.dock_trial
         datum = profile.datum if profile and profile.datum and profile.datum.boot_mode else None
         located = self.panel.datum_located
-        waiting = datum is not None and not located and not (trial and trial.mode)
+        waiting = datum is not None and not located and not trial
         area = self.panel.confirmed_area
         context = (self.panel.connection_id, profile.id if profile else None,
                    profile.limit_area_enabled if profile else False, datum.id if datum else None,
-                   self.panel.frame, area)
+                   self.panel.frame, area, profile.pen_drive if profile else None)
         if self.range_context != context:
             self.range_context = context
+            self.z_axis.setCurrentIndex(int(bool(profile and profile.pen_drive.last_axis)))
             shown = area or (profile.area if profile and not datum else None)
             if shown is None and datum and datum.area and located:
                 shown = datum.to_work_area(datum.area, self.panel.frame)
@@ -292,46 +326,94 @@ class DeviceDialog(QtWidgets.QDialog):
         self.range_confirm.setEnabled(ready)
         readable = ready and self.panel.pen_raised
         self.raise_button.setVisible(ready and not self.panel.pen_raised)
-        self.datum_status.setText("停靠点已定位。" if located else "请恢复停靠点。" if datum else "设备尚未初始化。")
+        status_text = "停靠点已定位。" if located else "请恢复停靠点。" if datum else "设备尚未初始化。"
+        if self.panel.needs_control_probe:
+            status_text = "请在初始化向导中识别坐标单位。"
+        if connected and self.panel.pen_height_uncertain:
+            status_text += " · 笔高未确认"
+        elif connected and not self.panel.needs_control_probe:
+            status_text += " · 已抬笔" if self.panel.pen_raised else " · 已落笔"
+        pending = connected and self.panel.startup_pending
+        physical = connected and waiting and not pending
+        self.movement_hint.setVisible(profile is not None)
+        if pending:
+            status_text = "等设备完成开机自检和所有移动，亲眼确认停稳后再继续。"
+        elif physical:
+            status_text = "请抬笔，点动至原物理停靠点，再确认位置。也可用已实测的纸面标记恢复。"
+        self.boot_rest.setVisible(pending)
+        self.boot_rest.setEnabled(idle)
+        self.physical_dock.setText("开机动作已结束，笔尖已在原物理停靠点" if pending else "笔尖已在原物理停靠点，确认位置")
+        self.physical_dock.setVisible(physical or bool(pending and datum))
+        self.physical_dock.setEnabled(readable and not self.panel.needs_control_probe)
+        self.sheet_restore.setVisible(physical)
+        self.sheet_restore.setEnabled(ready and not self.panel.needs_control_probe)
+        self.datum_status.setText(status_text)
         self.datum_register.setText("重新初始化…" if datum else "开始初始化…")
         self.datum_register.setEnabled(ready and not trial)
-        self.redetect.setVisible(datum is not None)
-        self.redetect.setEnabled(ready and not trial)
+        for button in (self.check_directions, self.adjust_height):
+            button.setVisible(datum is not None)
+            button.setEnabled(ready and not trial and not self.panel.needs_control_probe)
         self.datum_park.setVisible(located)
         self.datum_park.setEnabled(readable and located and (not profile.limit_area_enabled or
                                    (area is not None and area.contains(self.panel.frame)
                                     and area.contains(self.panel.device.position[:2]))))
         self.datum_reset.setVisible(located)
         self.devices.setEnabled(idle and not connected and not retained and not trial)
-        self.add_button.setEnabled(idle and not connected and not retained and not trial)
+        self.add_button.setEnabled(not self.panel.closing)
         self.rename_button.setEnabled(bool(profile and idle and not trial))
-        self.remove_button.setEnabled(bool(profile and self.add_button.isEnabled()))
+        self.remove_button.setEnabled(bool(profile and self.devices.isEnabled()))
         self.editor.setEnabled(idle and bool(profile) and not retained)
-        self.link.setEnabled(idle and bool(profile) and (not connected or self.panel.pen_raised))
+        self.z_axis.setEnabled(not connected and not trial)
+        self.link.setEnabled(idle and bool(profile))
         self.link.setText(self.panel.link_button.text())
-        self.position.setText(self.panel.position_label.text())
+        self.position.setText(self.coordinate_text())
         self.error.setText(self.panel.report.text())
         self.stop.setVisible(self.panel.is_moving)
         self.stop.setEnabled(self.panel.stop_button.isEnabled())
-        self.panel.refresh_motion_controls(self.nudge, ready)
+        self.raise_button.setEnabled(not pending)
+        self.panel.refresh_motion_controls(self.nudge, ready and not pending)
         for button in self.record_buttons:
             button.setEnabled(ready and not waiting)
         self.save_button.setEnabled(idle and not retained and not trial)
 
-    def select_pen(self, index):
-        try:
-            self.panel.save_profile(replace(self.panel.profile, active_pen=self.pen_choice.itemText(index) if index else ""))
-        except (OSError, ValueError) as error:
-            self.error.setText(str(error))
-            self.refresh()
+    def coordinate_text(self):
+        panel = self.panel
+        status = panel.device
+        if getattr(panel.worker, "retained_port", None):
+            return "串口已保留 · 待核对设备状态"
+        if status is None or status.position is None:
+            return "设备尚未连接" if status is None else "等待设备坐标"
+        x, y, z = status.native_position or status.position
+        if panel.needs_control_probe:
+            unit = "单位待核对"
+        else:
+            unit = "英寸" if status.native_position is not None else "mm"
+        lines = [f"设备上报坐标（{unit}）  X {x:.3f}    Y {y:.3f}    Z {z:.3f}"]
+        if panel.datum_located and not panel.needs_control_probe:
+            vx, vy = panel.profile.datum.to_body(status.position[:2], panel.frame)
+            lines.append(f"虚拟坐标（停靠点为零，mm）  X {vx:.3f}    Y {vy:.3f}")
+        return "\n".join(lines)
 
-    def calibrate_pen(self):
-        from .pen_calibration import PenCalibration
-        dialog = PenCalibration(self.panel, self)
-        try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
+    def choose_log(self):
+        chooser = QtWidgets.QFileDialog(self, "导出写字机通信日志")
+        chooser.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        chooser.setAcceptMode(QtWidgets.QFileDialog.AcceptMode.AcceptSave)
+        chooser.setNameFilter("通信日志 (*.txt)")
+        chooser.setDefaultSuffix("txt")
+        chooser.selectFile(datetime.now().strftime("InkStruct-写字机-%Y%m%d-%H%M%S.txt"))
+        chooser.fileSelected.connect(self.save_log)
+        self.error.setText("日志包含串口收发和运动坐标，可在分享前查看。")
+        chooser.show()
+
+    def save_log(self, path):
+        panel = self.panel
+        log = panel.communication
+        log.record("导出时界面", f"操作={panel.busy} · 笔控按钮={panel.pen_button.text()} · "
+                   f"可用={panel.pen_button.isEnabled()} · {panel.position_label.text()} · {panel.report.text()}")
+        text = log.render()
+        writer = LogExport()
+        writer.finished.connect(self.error.setText)
+        QtCore.QThreadPool.globalInstance().start(lambda: writer.save(path, text))
 
     def toggle_connection(self):
         self.panel.toggle_connection()
@@ -351,7 +433,8 @@ class DeviceDialog(QtWidgets.QDialog):
         try:
             old = self.panel.profile
             enabled = self.use_range.isChecked()
-            profile = replace(old, limit_area_enabled=enabled)
+            drive = replace(old.pen_drive, last_axis=bool(self.z_axis.currentIndex()))
+            profile = replace(old, limit_area_enabled=enabled, pen_drive=drive)
             connected_frame = self.panel.connection_id is not None and (not old.datum or self.panel.datum_located)
             edited = tuple(spin.value() for spin in self.bounds) != self.original_bounds
             entering = enabled and not old.limit_area_enabled
@@ -374,9 +457,9 @@ class DeviceDialog(QtWidgets.QDialog):
         self.panel.submit("device-jog", profile.axes.map(x, y), self.panel.confirmed_area, profile.feed)
 
     def reject(self):
-        if self.panel.is_moving:
+        if not self.panel.closing and self.panel.is_moving:
             self.error.setText("请先完成或停止设备运动。")
             return
-        if self.panel.busy in {"position-read", "position-datum"}:
+        if not self.panel.closing and self.panel.busy in {"position-read", "position-datum"}:
             return
         super().reject()

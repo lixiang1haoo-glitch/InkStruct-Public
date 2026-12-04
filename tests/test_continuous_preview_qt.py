@@ -6,7 +6,7 @@ import sys
 import pytest
 
 PROGRAM = r'''
-import sys,time
+import os,sys,time
 from dataclasses import replace
 from PySide6 import QtCore,QtGui,QtSvg,QtTest,QtWidgets
 from inkstruct.editor.mixed import MixedWindow
@@ -21,6 +21,9 @@ from inkstruct.plotter.adapters import plan_from_snapshot
 from inkstruct.plotter.svg import page_svg
 from inkstruct.renderers.pages import page_svg as screen_svg
 
+QtCore.QSettings.setDefaultFormat(QtCore.QSettings.Format.IniFormat)
+QtCore.QSettings.setPath(QtCore.QSettings.Format.IniFormat, QtCore.QSettings.Scope.UserScope,
+                         os.environ["INKSTRUCT_TEST_QT_SETTINGS"])
 app=QtWidgets.QApplication([]);app.setStyle('Fusion')
 def wait(predicate):
     if predicate():return
@@ -67,7 +70,7 @@ if case=='navigation':
     c.load_page(s,4);app.processEvents();settle(c)
     # Marks and selections are a separate layer, so toggling them doesn't
     # reserialize SVG or invalidate pixels, hit maps or frozen resources.
-    c.selected_id=None;c.reviews={};c.update();app.processEvents()
+    c.selected_id=None;c.reviews={};c.show_marks=True;c.update();app.processEvents()
     clean=w.scroll.viewport().grab().toImage();jobs=c.render_jobs
     from types import SimpleNamespace
     c.reviews={f.asset_id:SimpleNamespace(rating='bad')};c.update();app.processEvents()
@@ -152,6 +155,104 @@ elif case=='tiling':
     assert c.preview_cache.weight<=c.preview_cache.max_weight
     directory=c._process.directory;c.stop_rendering();scroll.close()
     assert not directory.exists(),'private raster files survived close'
+elif case=='label-patch':
+    from base64 import b64encode
+    from hashlib import sha256
+    from inkstruct.document.image_labels import ImageLabel
+    from inkstruct.document.line_svg import LineSvgResource
+    from inkstruct.document.styles import FlowStyle
+
+    raw = (b'<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="20mm" viewBox="0 0 20 20">'
+           b'<path d="M1 1 L19 19" stroke="black" fill="none"/></svg>')
+    resource = LineSvgResource("diagram.svg", sha256(raw).hexdigest(), b64encode(raw).decode(), 20, 20)
+    figure = "![](diagram.svg)\n"
+    session = SourceSession(figure + "\n" + "12.50\n\n" * 65)
+    resolver = AssetResolver(builtin_numbers=True)
+    flow = FlowStyle(images=(resource,))
+    profile = PageProfile(150, 160, 10)
+    def layout():
+        return layout_markdown(parse_markdown(session), resolver, page=profile, flow=flow)
+
+    before = layout()
+    assert len(before.pages) > 3 and before.exportable, (
+        len(before.pages), {d.code for d in before.diagnostics}
+    )
+    c = preview.ContinuousPageCanvas()
+    c.set_render_acceleration(False)
+    c.scale = 5
+    scroll = QtWidgets.QScrollArea()
+    scroll.setWidget(c)
+    scroll.resize(800, 845)
+    scroll.show()
+    c.load_page(before, 0)
+    settle(c)
+    assert c.preview_cache.get(c._key(0, preview.FULL)) is not None
+    unchanged = c._page_tokens[1:]
+    jobs = c.render_jobs
+    requested = []
+    dispatch = c._process.render
+    def record(result, tiles):
+        requested.append((result["index"], tuple(tiles)))
+        dispatch(result, tiles)
+    c._process.render = record
+
+    def verify_tiles():
+        dpr = c.devicePixelRatioF()
+        width, height = c.page_size()
+        reference = QtGui.QImage(int(width*dpr), int(height*dpr),
+                                 QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+        reference.setDevicePixelRatio(dpr)
+        reference.fill(QtCore.Qt.GlobalColor.white)
+        painter = QtGui.QPainter(reference)
+        QtSvg.QSvgRenderer(screen_svg(c.snapshot, 0).encode()).render(painter, QtCore.QRectF(0,0,width,height))
+        painter.end()
+        tiles = c._tiles(0, c.page_rect(0))
+        for col, row in tiles:
+            image = c.preview_cache.get(c._key(0,(col,row)))
+            expected = reference.copy(col*preview.TILE,row*preview.TILE,image.width(),image.height())
+            assert image == expected, (col,row)
+        return len(tiles)
+
+    label = ImageLabel(45,25,4).source_line("12") + "\n"
+    session.apply(len(figure), len(figure), label)
+    added = layout()
+    c.load_page(added, 0)
+    settle(c)
+    assert c._page_tokens[1:] == unchanged
+    assert c.render_jobs == jobs + 1 and len(requested) == 1
+    page, tiles = requested[0]
+    assert page == 0 and preview.FULL not in tiles and len(tiles) < verify_tiles()
+    assert any(f.image_label for f, _ in c._geometry(0))
+    assert any(op.occurrence_id in {f.occurrence_id for f in added.pages[0].fragments if f.image_label}
+               for op in plan_from_snapshot(added).pages[0].strokes)
+
+    # Moving a label must erase its old ink, even when different tiles are involved.
+    requested.clear()
+    label = ImageLabel(45,70,4).source_line("12") + "\n"
+    old_label = next(f for f in added.pages[0].fragments if f.image_label)
+    session.apply_preserving(figure + label + session.source[session.source.index("\n\n")+1:])
+    moved = layout()
+    c.load_page(moved, 0)
+    settle(c)
+    assert c._page_tokens[1:] == unchanged
+    assert len(requested) == 1 and len(requested[0][1]) < verify_tiles()
+    new_label = next(f for f in moved.pages[0].fragments if f.image_label)
+    assert new_label.baseline_mm > old_label.baseline_mm
+    jobs = c.render_jobs
+    c.highlight_image_label(*new_label.image_label)
+    pause(40)
+    assert c.render_jobs == jobs
+
+    requested.clear()
+    session.apply(len(figure), len(figure)+len(label), "")
+    removed = layout()
+    c.load_page(removed, 0)
+    settle(c)
+    assert c._page_tokens[1:] == unchanged
+    assert len(requested) == 1 and len(requested[0][1]) < verify_tiles()
+    assert not any(f.image_label for f, _ in c._geometry(0))
+    c.stop_rendering()
+    scroll.close()
 elif case=='failure':
     from inkstruct.editor import preview_process
     def missing(directory):raise ValueError('fixture missing preview companion')
@@ -170,10 +271,10 @@ print(case,'passed')
 
 
 @pytest.mark.parametrize('scale', ['1', '1.5', '2'])
-@pytest.mark.parametrize('case', ['navigation', 'stale', 'tiling', 'failure'])
-def test_continuous_preview(case, scale):
+@pytest.mark.parametrize('case', ['navigation', 'stale', 'tiling', 'failure', 'label-patch'])
+def test_continuous_preview(case, scale, tmp_path):
     result = subprocess.run([sys.executable, '-c', PROGRAM, case],
                             env={**os.environ, 'QT_QPA_PLATFORM': 'offscreen',
-                                 'QT_SCALE_FACTOR': scale},
+                                 'QT_SCALE_FACTOR': scale, 'INKSTRUCT_TEST_QT_SETTINGS': str(tmp_path)},
                             capture_output=True, text=True, timeout=40, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

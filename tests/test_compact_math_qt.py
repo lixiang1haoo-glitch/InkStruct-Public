@@ -22,6 +22,7 @@ QtCore.QSettings.setPath(QtCore.QSettings.IniFormat,QtCore.QSettings.UserScope,s
 old=LayoutDefaults(flow=FlowStyle(math=MathStyle(em_mm=7.123456789)))
 record={'version':1,**asdict(old)}
 record['flow']['math'].pop('spacing_policy')
+record['flow']['math']['schema_version']='inkstruct_math_style_v1'
 store=GlobalDefaultsStore();raw=json.dumps(record)
 store.settings.setValue(store.KEY,raw);store.settings.sync()
 store=GlobalDefaultsStore();upgraded,warning=store.load()
@@ -44,14 +45,14 @@ ready()
 assert w.flow.math==old.flow.math
 original=(w.flow,w.source_session.atom_ids,w.resolver.selection_records())
 d=SettingsDialog(w,category='math');page=d.pages['math']
-page.spacing_policy.setCurrentIndex(page.spacing_policy.findData('handwriting'))
+assert not any(c.findData('capture') >= 0 for c in page.findChildren(QtWidgets.QComboBox))
 d.reject()
 assert original==(w.flow,w.source_session.atom_ids,w.resolver.selection_records())
 d=SettingsDialog(w,category='math');page=d.pages['math']
 page.categories.setCurrentRow(0);page.reset_category()
 page.categories.setCurrentRow(4);page.reset_category()
 page.categories.setCurrentRow(7);page.reset_category()
-assert d.apply(to_document=True),d.error.text()
+assert d.apply(),d.error.text()
 d.reject();ready()
 assert w.flow.math.spacing_policy=='handwriting'
 assert w.flow.math.radical_source==w.flow.math.delimiter_source=='sample'
@@ -62,6 +63,21 @@ assert w.flow.math==load_package(root/'v2.inkdoc').flow.math
 save_package(root/'v1.inkdoc',w.source_session,w.resolver,w.page,w.style,flow=replace(w.flow,math=old.flow.math))
 w.load_project_path(root/'v1.inkdoc');ready()
 assert w.flow.math==old.flow.math
+from inkstruct.document.flow_template import FlowTemplate, PageLayout, PaperGrid, TextFrame
+from inkstruct.document.template import Region
+frame=TextFrame('body','信纸',Region('body',5,5,100,201.24),paper_grid=PaperGrid(9,198,22))
+paper=FlowTemplate(kind='custom',layouts=(PageLayout('lined','横线',(frame,)),),loop_pages=('lined',))
+w.flow=replace(w.flow,template=paper)
+d=SettingsDialog(w,category='body');d.show();app.processEvents()
+body=d.pages['body']
+assert not body.style.controls['line_height_mm'].isVisible()
+assert '22 行' in body.paper_info.text()
+d.select('body',scope='defaults');app.processEvents()
+assert d.pages['body'].style.controls['line_height_mm'].isVisible()
+assert not d.pages['body'].paper_info.isVisible()
+d.select('math',scope='defaults')
+assert not any(c.findData('capture') >= 0 for c in d.pages['math'].findChildren(QtWidgets.QComboBox))
+d.reject()
 w.timer.stop();w.pool.waitForDone();w.dirty=False;w.close()
 '''
     result=subprocess.run([sys.executable,'-X','utf8','-c',program,str(tmp_path)],

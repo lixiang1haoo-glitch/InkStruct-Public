@@ -26,3 +26,7 @@ Windows 包的源码对应关系、结构库再生成及验收范围见 [Windows
 - PyInstaller 的引导器适用其打包例外。该例外保留应用及运行依赖自身的条件。 [PyInstaller 许可](https://pyinstaller.org/en/stable/license.html)
 - Windows 安装程序由 NSIS 3.13 构建，随安装载荷提供该版本的 COPYING。 [NSIS 下载](https://nsis.sourceforge.io/Download) · [编译器资源锁](packaging/nsis-win.lock.json)
 - NumPy、Pillow、Matplotlib 及其捆绑的本机组件使用各自的许可。源代码和二进制分发分别保留适用的许可、版权和通知。Markdown 解析依赖 markdown-it-py 与 mdurl（MIT）。 [Markdown 适配器许可](licenses/markdown-it-py.txt)
+
+## OpenInk Studio
+
+The Windows plotter controller incorporates OpenInk Studio 0.5.2 by EmberCollective, commit 85f70791e2529d90f1110815dd683d24e99bcea1. The upstream GPL-3.0 license is included at native/openink-control/LICENSE. The local adapter uses InkStruct device settings, paper registration, docking, progress files and its active serial connection.

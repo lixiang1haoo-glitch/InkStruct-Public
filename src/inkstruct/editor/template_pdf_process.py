@@ -23,8 +23,8 @@ def worker_command():
     return [sys.executable, "-m", "inkstruct.editor.template_pdf_worker"]
 
 
-def decode_response(raw):
-    if len(raw) > MAX_MESSAGE_BYTES:
+def decode_response(raw, limit=MAX_MESSAGE_BYTES):
+    if len(raw) > limit:
         raise ValueError("PDF 导入结果超过限制")
     try:
         response = json.loads(raw)
@@ -49,7 +49,7 @@ def import_pdf(request, *, timeout=PDF_TIMEOUT_SECONDS):
         raise ValueError("PDF 导入超时，已停止子进程；请尝试更简单的 PDF") from error
     if result.returncode:
         raise ValueError("PDF 子进程异常退出，未修改模板")
-    return decode_response(result.stdout)
+    return decode_response(result.stdout, 32*1024*1024 if request.get("action") == "preview_page" else MAX_MESSAGE_BYTES)
 
 
 class PdfProcess(QtCore.QObject):

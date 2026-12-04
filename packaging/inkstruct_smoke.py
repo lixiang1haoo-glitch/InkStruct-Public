@@ -723,7 +723,7 @@ def verify_workspace_views(window):
     choices = editor.resolver.selection_records()
     flow, page, style = editor.flow, editor.page, editor.style
     for mode in ("source", "split", "preview"):
-        views.buttons[mode].click()
+        views.actions[mode].trigger()
         QtWidgets.QApplication.processEvents()
         assert views.mode == mode
         assert views.source_pane.isHidden() == (mode == "preview")
@@ -831,26 +831,21 @@ def verify_large_fonts(window, out, wait, paths):
 
     workflow = window.generator.centralWidget()
     count = workflow.candidate_limit
-    assert workflow.method.currentData() == 'v63' and count.minimum() == 1 and count.maximum() == 64
+    assert workflow.method.currentData() == 'v637' and count.minimum() == 1 and count.maximum() == 64
     window.tabs.setCurrentIndex(1)
     for value, attempts in ((8, 32), (64, 256)):
         count.setValue(value)
-        assert count.value() == value and str(attempts) in workflow.candidate_hint.text()
+        assert count.value() == value and "字体包" in workflow.candidate_hint.text()
     workflow.busy = True
     workflow.refresh()
     assert not count.isEnabled() and count.value() == 64
     workflow.busy = False
     workflow.refresh()
-    for method in ('v61', 'v4'):
-        workflow.method.setCurrentIndex(workflow.method.findData(method))
-        assert count.value() == 1 and not count.isEnabled()
-    workflow.method.setCurrentIndex(workflow.method.findData('v62'))
-    assert count.value() == 64 and count.isEnabled()
+    assert workflow.method.count() == 2 and count.isEnabled()
     window.generator.grab().save(str(out / 'candidate-64.png'))
     count.setValue(8)
     workflow.candidate_preferences.sync()
-    emit('candidate-controls', counts=[8, 64], attempt_limits=[32, 256],
-         fixed_methods=['v61', 'v4'], busy_lock=True, generation_started=False)
+    emit('candidate-controls', counts=[8, 64], method='v637', busy_lock=True, generation_started=False)
 
     checked = []
     for index, path in enumerate(paths, 1):
@@ -977,9 +972,9 @@ def verify_recommended_recording(window, app, out):
     assert not han.findChild(QtWidgets.QPushButton, "capture_recommended_starter32")
     stages = recording_stages()
     counts = [len(stage.entries) for stage in stages.values()]
-    assert counts == [32, 100, 400]
+    assert counts == [150, 450, 950]
     catalog = CaptureCatalog(out / "recommended")
-    char = stages["starter32"].entries[0][0]
+    char = stages["components150"].entries[0][0]
     folder = catalog.root / "samples" / "legacy" / f"U+{ord(char):04X}"
     folder.mkdir(parents=True)
     strokes, tick = [], 0
@@ -998,7 +993,7 @@ def verify_recommended_recording(window, app, out):
     owner.writer_edit = QtWidgets.QLineEdit("legacy", owner)
     dialogs = []
     try:
-        dialog = CaptureTaskDialog(owner, stage_key="starter32")
+        dialog = CaptureTaskDialog(owner, stage_key="components150")
         dialogs.append(dialog)
         deadline = time.monotonic()+10
         while dialog.job is not None and time.monotonic()<deadline:
@@ -1006,21 +1001,21 @@ def verify_recommended_recording(window, app, out):
             time.sleep(.005)
         assert dialog.job is None and dialog.start.isEnabled(), dialog.error.text()
         existing = len(dialog.entries)
-        assert existing == 31
+        assert existing == 149
         remaining = []
-        for key, count in zip(stages, [31,99,399], strict=True):
+        for key, count in zip(stages, [149,449,949], strict=True):
             dialog.select_stage(key)
             assert len(dialog.entries) == count
             remaining.append(count)
         owner.writer_edit.setText(catalog.create_writer("Synthetic new writer"))
-        fresh_dialog = CaptureTaskDialog(owner, stage_key="starter32")
+        fresh_dialog = CaptureTaskDialog(owner, stage_key="components150")
         dialogs.append(fresh_dialog)
         deadline = time.monotonic()+10
         while fresh_dialog.job is not None and time.monotonic()<deadline:
             app.processEvents()
             time.sleep(.005)
         fresh = len(fresh_dialog.entries)
-        assert fresh == 32
+        assert fresh == 150
     finally:
         for dialog in dialogs:
             dialog.dispose()
@@ -1118,8 +1113,9 @@ def verify_experience_resources(window, directory, wait):
     assert not any(library.root.glob("*.inkfont")) and not templates.store.entries()
     document_before = (editor.run_path, editor.flow.template)
     original = QtWidgets.QFileDialog.getOpenFileName
+    font_picker = QtWidgets.QFileDialog.getOpenFileNames
     try:
-        QtWidgets.QFileDialog.getOpenFileName = lambda *args: (str(font), "")
+        QtWidgets.QFileDialog.getOpenFileNames = lambda *args: ([str(font)], "")
         library.import_button.click()
         assert library.job is not None
         wait(lambda: library.job is None, timeout=600)
@@ -1140,6 +1136,7 @@ def verify_experience_resources(window, directory, wait):
         assert (editor.run_path, editor.flow.template) == document_before
     finally:
         QtWidgets.QFileDialog.getOpenFileName = original
+        QtWidgets.QFileDialog.getOpenFileNames = font_picker
     return {"font_sha256": font_hash, "font_characters": imported["verification"]["characters"],
             "template_pages": len(selected.layouts), "template_fields": len(selected.fields),
             "template_mm": [selected.width_mm, selected.height_mm]}
@@ -1245,6 +1242,9 @@ def verify_capture_input(window, app):
 
 
 def verify_plotter_controls(panel, out):
+    if sys.platform == "win32":
+        from inkstruct.plotter.openink import _worker
+        _worker()
     from dataclasses import replace
     from tempfile import TemporaryDirectory
 
@@ -1281,10 +1281,10 @@ def verify_plotter_controls(panel, out):
 
 
 def verify_exchange_import(library, source, wait):
-    original_picker = QtWidgets.QFileDialog.getOpenFileName
+    original_picker = QtWidgets.QFileDialog.getOpenFileNames
 
     def import_via_button(path):
-        QtWidgets.QFileDialog.getOpenFileName = lambda *args, **kwargs: (str(path), "")
+        QtWidgets.QFileDialog.getOpenFileNames = lambda *args, **kwargs: ([str(path)], "")
         library.import_button.click()
         assert library.job is not None
         wait(lambda: library.job is None)
@@ -1326,10 +1326,49 @@ def verify_exchange_import(library, source, wait):
         return {"migrated": bool(result["migration"]), "candidates": len(package.records),
                 "native_reimport": True, "local_import": bool(confirmed)}
     finally:
-        QtWidgets.QFileDialog.getOpenFileName = original_picker
+        QtWidgets.QFileDialog.getOpenFileNames = original_picker
 
 
-def verify_windows_style(window, app, out, wait, font_path=None):
+def verify_drawing_gpu(window, out, wait, model_workspace):
+    from PIL import Image, ImageDraw
+    from inkstruct.drawing.models import ModelStore
+    from inkstruct.drawing.extraction import Extraction
+
+    # Explicit offline fixture; leave the desktop user's library untouched.
+    page = window.drawing
+    page.store = ModelStore(model_workspace)
+    image = Image.new("RGB", (32, 32), "white")
+    draw = ImageDraw.Draw(image)
+    draw.polygon([(3,12),(19,3),(29,14),(12,29)], fill="saddlebrown", outline="black")
+    draw.line([(4,15),(11,26),(27,13)], fill="ivory", width=3)
+    sample = out / "pixel-book.png"
+    image.save(sample)
+    page.import_paths([sample])
+    dlg = Extraction(page,page.doc.layers[0])
+    dlg.show()
+    try:
+        wait(lambda: not page.tasks.worker)
+        assert dlg.start.isEnabled(), dlg.status.text()
+        gpu = dlg.gpu.currentText()
+        dlg.start.click()
+        wait(lambda: not page.tasks.worker,timeout=360)
+        assert dlg.result and dlg.accept_result.isEnabled(), dlg.status.text()
+        (out / "drawing-gpu.json").write_text(json.dumps(
+            {"gpu":gpu, "svg_bytes":dlg.result.stat().st_size, "svg":str(dlg.result)}
+        ),encoding="utf8")
+    finally:
+        dlg.reject()
+        dlg.deleteLater()
+
+
+def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=None):
+    button_type = QtWidgets.QDialogButtonBox.StandardButton
+    localized = QtWidgets.QDialogButtonBox(button_type.Ok | button_type.Cancel | button_type.Close)
+    assert [localized.button(key).text() for key in (button_type.Ok, button_type.Cancel, button_type.Close)] == [
+        "确定", "取消", "关闭",
+    ]
+    standard_menu = QtWidgets.QPlainTextEdit(window).createStandardContextMenu()
+    assert any("粘贴" in action.text() for action in standard_menu.actions())
     from types import SimpleNamespace
 
     from PIL import Image
@@ -1357,6 +1396,52 @@ def verify_windows_style(window, app, out, wait, font_path=None):
     }
     assert QSerialPort.BaudRate.Baud115200 == 115200
     exchange = verify_exchange_import(window.library, font_path, wait) if font_path else None
+    window.navigation_buttons[6].click()
+    from inkstruct.drawing.resources import ResourcesPage
+    sample_svg = out / "drawing-native.svg"
+    sample_svg.write_text('<svg viewBox="0 0 20 20"><path fill="none" stroke="black" d="M2 3L15 16"/></svg>',encoding="utf8")
+    window.drawing.import_paths([sample_svg])
+    assert len(window.drawing.doc.snapshot().pages[0].paint_ops)==1
+    drawing = window.drawing
+    view_ink = drawing.doc.snapshot()
+    drawing.buttons["顺时针 90°"].click()
+    assert drawing.canvas.angle == 90 and drawing.doc.snapshot() == view_ink
+    drawing.layer_angle.setValue(22.5)
+    drawing.layer_angle.editingFinished.emit()
+    assert drawing.doc.layers[0].angle == 22.5 and drawing.doc.snapshot() != view_ink
+    drawing.right_tabs.setCurrentWidget(drawing.machine_scroll)
+    assert drawing.machine_scroll.widget() is window.editor.machine_panel
+    assert drawing.panel.snapshot is drawing.canvas.snapshot
+    drawing.right_tabs.setCurrentIndex(0)
+    drawing.buttons["纸面…"].click()
+    assert drawing.paper_dialog.isVisible()
+    combo = drawing.paper_preset
+    row = combo.findText("A4 纵向",QtCore.Qt.MatchStartsWith)
+    assert row>=0
+    combo.setCurrentIndex(row)
+    combo.activated.emit(row)
+    drawing.paper_dialog.findChild(QtWidgets.QDialogButtonBox).button(QtWidgets.QDialogButtonBox.Ok).click()
+    assert (drawing.doc.width,drawing.doc.height)==(210,297)
+    drawing.buttons["只看书写内容"].click()
+    assert drawing.canvas.preview and not drawing.layer_angle.isEnabled()
+    drawing.buttons["只看书写内容"].click()
+    assert not drawing.canvas.preview and drawing.layer_angle.isEnabled()
+    if drawing_model:
+        verify_drawing_gpu(window,out,wait,drawing_model)
+    resource_panel = ResourcesPage(window)
+    resource_panel.tiles["模型"].click()
+    assert resource_panel.heading.text()=="模型" and resource_panel.stack.currentWidget() is resource_panel.model
+    resource_panel.disclosure.click()
+    assert not resource_panel.files.isHidden()
+    drawing.buttons["＋"].click()
+    assert not drawing.canvas.fitted
+    drawing.zoom.setCurrentIndex(0)
+    drawing.zoom.activated.emit(0)
+    assert drawing.canvas.fitted
+    assert resource_panel.controls["下载模型"].isEnabled() or window.drawing.store.ready
+    resource_panel.deleteLater()
+    window.drawing.reset(type(window.drawing.doc)(window.drawing.doc.id),None)
+    window.navigation_buttons[3].click()
     verify_plotter_controls(machine.widget(), out)
     export_options = DocumentExportDialog(SimpleNamespace(pages=(None,)), None, None, 0, True, window.editor)
     assert not export_options.advanced_panel.isHidden() and not export_options.advanced_panel.isCheckable()
@@ -1588,32 +1673,47 @@ def verify_windows_style(window, app, out, wait, font_path=None):
         window.close()
 
 
-def verify_v631(window, out, wait):
+def verify_v637(window, out, wait):
     from inkstruct.application import database_path
-    from inkstruct.assets.resolver import AssetResolver
-    from inkstruct.document.editing import SourceSession
-    from inkstruct.document.schema import PageProfile, StyleProfile
-    from inkstruct.fonts.importer import build_font, generated_records
-    from inkstruct.generation_history import Recording, StrokeSource
     from inkstruct.generation_workflow import GenerationWorkflow, read, write
-    from inkstruct.samples import sha256_file
+    from inkstruct.fonts.core import FontPackage
+    from inkstruct.fonts.importer import build_font
+    from inkstruct.fonts.publication import review_selection, candidate_coverage
+    from inkstruct.fonts.publication_rules import PublicationRules
+    from inkstruct.generation_history import batch_history, inspect_candidates
     from inkstruct.structures import StructureRepository
-    from inkstruct.v631.engine import ENGINE_VERSION
+    from inkstruct.v634.recommend import recommend
 
     widget = window.generator.centralWidget()
-    assert widget.method.currentData() == 'v63'
-    assert [widget.method.itemData(i) for i in range(widget.method.count())] == [
-        'v63', 'v62', 'v61', 'v4', 'v631',
-    ]
-    for method in ('v63', 'v631'):
-        widget.method.setCurrentIndex(widget.method.findData(method))
-        assert widget.candidate_limit.isEnabled() and widget.candidate_limit.maximum() == 64
-        assert widget.same_character.isChecked() and not widget.same_character.isHidden()
-
+    assert widget.method.count() == 2 and widget.method.itemData(1) == 'v637-strict' and widget.method.currentData() == 'v637'
+    assert widget.same_character.isChecked()
     database = database_path()
     repo = StructureRepository(database)
-    source = out / 'samples'
-    writer = 'fixture'
+    from inkstruct.capture_management import CaptureCatalog
+    from inkstruct.sample_library_ui import SampleLibraryPage
+
+    catalog = CaptureCatalog(out / 'imported-samples')
+    panel = SampleLibraryPage(catalog, '', window)
+    wait(lambda: panel.job is None)
+    specimen = out / 'recorded.json'
+    write(specimen, {'schema_version': 'handwriting_single_v1', 'sample_id': 'recorded',
+                     'character': '一', 'writer_id': 'test-writer',
+                     'capture': {'canvas_width': 100, 'canvas_height': 100},
+                     'strokes': [{'points': [{'x': 10, 'y': 45, 'pressure': .5, 't_ms': 0},
+                                             {'x': 90, 'y': 45, 'pressure': .5, 't_ms': 20}]}]})
+    select = next(action for action in panel.import_button.menu().actions() if 'ZIP' in action.text())
+    picker, confirm = QtWidgets.QFileDialog.getOpenFileName, QtWidgets.QMessageBox.exec
+    try:
+        QtWidgets.QFileDialog.getOpenFileName = lambda *args: (str(specimen), "")
+        QtWidgets.QMessageBox.exec = lambda box: QtWidgets.QMessageBox.StandardButton.Yes
+        select.trigger()
+        wait(lambda: panel.job is None and bool(panel.writer.text()))
+    finally:
+        QtWidgets.QFileDialog.getOpenFileName = picker
+        QtWidgets.QMessageBox.exec = confirm
+    writer = panel.writer.text()
+    source = catalog.task_root('han') / 'samples' / writer
+    assert len(list(source.glob('*/*.json'))) == 1
     characters = '明林休'
     for character in characters:
         graph = repo.get(character)
@@ -1636,124 +1736,53 @@ def verify_v631(window, out, wait):
                   'capture': {'canvas_width': 100, 'canvas_height': 100}, 'strokes': strokes})
 
     service = GenerationWorkflow(window.workspace, database)
-    legacy = service.generate(writer, source, 'v63', characters, workers=1, candidate_limit=4,
-                              preparation=lambda *_: None)
-    assert read(Path(legacy['output']) / 'protocol.json')['method'] == 'v6.3 exp'
-    state = service.state(writer, source)
-    profile = state['profiles']['v63']
-    paths = [Path(path) for path in (profile['path'], profile['connected']['path'], state['import']['index'],
-                                     service.state_path(writer, source))]
-    hashes = {path: sha256_file(path) for path in paths}
-    fresh = GenerationWorkflow(out / 'new-workspace', database)
-    fresh.update_samples(writer, source, 'v631')
-    fresh_profile = fresh.state(writer, source)['profiles']['v631']
-    assert fresh_profile['workflow_version'] == 'desktop-connected-v63-2'
-    assert fresh_profile['connected']['whole'] >= 1
-
-    outputs = []
-    score_results = []
-    for workers in (1, 2):
-        stages = []
-        result = service.generate(writer, source, 'v631', characters, workers=workers, candidate_limit=4,
-                                  source_score=True, diversity_score=True,
-                                  preparation=lambda stage, _: stages.append(stage))
-        assert '沿用档案' in stages and result['failed_count'] == 0
-        assert result['completed_count'] == len(characters)
-        folder = Path(result['output'])
-        protocol = read(folder / 'protocol.json')
-        assert protocol['method'] == 'v6.3.1' and protocol['version'] == ENGINE_VERSION
-        assert protocol['execution']['workers'] == workers and protocol['execution']['fallback'] is None, protocol['execution']
-        code = {name: digest for name, digest in protocol['code'].items() if name.startswith('v631/')}
-        package = Path(getattr(sys, '_MEIPASS', repo.path.parents[2] / 'src')) / 'inkstruct/v631'
-        assert code == {f'v631/{path.name}': sha256_file(path) for path in package.glob('*.py')}
-        assert 'v631/engine.py' in code
-        score_results.append(read(folder / "generation-scores.json"))
-        outputs.append(folder)
-    assert score_results[0] == score_results[1] and score_results[0]["covered_count"] == len(characters)
-
-    def character_files(folder):
-        return {path.name: sha256_file(path) for path in (folder / writer).glob('*.json*')}
-
-    serial, parallel = outputs
-    files = character_files(parallel)
-    assert len(files) == 2 * len(characters) and character_files(serial) == files
-    assert all(sha256_file(path) == digest for path, digest in hashes.items())
-    records = [record for record, *_ in generated_records(parallel, writer)]
-    assert len(records) > len(characters)
-    assert any(record.get('method') == 'same_character' and record.get('segments') for record in records)
-    assert any(not record.get('segments') for record in records)
-    font_path = out / 'v631.inkfont'
-    build_font(font_path, writer=writer, name='Synthetic v6.3.1', run=parallel)
-    font = FontPackage(font_path)
-    font.verify()
-    assets = list(font.glyphs())
-    assert {asset.font_metadata['summary']['generation_method'] for asset in assets} == {'v6.3.1'}
-    session = SourceSession(characters * 2)
-    resolver = AssetResolver(embedded=assets)
-    layout = layout_markdown(parse_markdown(session), resolver)
-    assert layout.exportable
-    path = out / 'v631.inkdoc'
-    save_package(path, session, resolver, PageProfile(), StyleProfile())
-    saved = load_package(path)
-    assert layout_markdown(parse_markdown(saved.session), saved.resolver) == layout
-    assert saved.resolver.selection_records() == resolver.selection_records()
-    window.tabs.setCurrentWidget(window.generator)
-    widget.writer.setText(writer)
-    assert widget.last_generated_run is None and widget.history_button.isEnabled()
-    widget.history_button.click()
-    history = widget.history_dialog
+    target = characters + '一林林相森木非'
+    result = service.generate(writer, source, 'v637', target, candidate_limit=4, preparation=lambda *_: None)
+    assert not result['failed_count'] and result['completed_count'] == len(set(target))
+    run = Path(result['output'])
+    batch = next(b for b in batch_history(service.root/'outputs') if b['path']==run)
+    assert list(inspect_candidates(batch, '明'))[0][1][0].raw_order == 1
+    from inkstruct.samples import sha256_file
+    protocol = read(run / 'protocol.json')
+    assert protocol['categories']['一'][0] == 'R'
+    assert protocol['schema'] == 'inkstruct_637_run_v1' and protocol['method'] == '6.3.7'
+    structure_digest = sha256_file(database.with_name('generation-v2.sqlite3'))
+    assert protocol['profile']['structure_v2_sha256'] == structure_digest
+    accepted = {}
+    for kinds in ('RP','RPAMS'):
+        rules = PublicationRules(generation_categories=frozenset(kinds))
+        file = out / (kinds + '.inkfont')
+        review = review_selection(writer,run,None,kinds,rules=rules)
+        build_font(file,writer=writer,name=kinds,run=run,rules=rules)
+        font = FontPackage(file)
+        assert review['coverage'] == candidate_coverage(font.records,font.provenance)
+        assert all(p['generation_category'] in kinds for p in font.provenance.values())
+        accepted[kinds] = len(font.records)
+    assert accepted['RP'] < accepted['RPAMS'] and set(result['categories']) <= set('RPAMS')
+    from inkstruct.capture_task_dialog import CaptureTaskDialog
+    from inkstruct.capture_management import CaptureCatalog
+    owner = QtWidgets.QWidget(window)
+    owner._capture_catalog = CaptureCatalog(out/'supplement-capture')
+    owner._capture_kind = "han"
+    owner.structures = repo
+    owner.writer_edit = QtWidgets.QLineEdit(writer, owner)
+    task = CaptureTaskDialog(owner)
     try:
-        assert history.isVisible() and not history.isModal()
-        wait(lambda: len(history.visible) == 3 and bool(history.strokes))
-        assert history.writers.currentData() == writer
-        history.search.setText('明')
-        wait(lambda: bool(history.strokes))
-        assert history.current_character() == '明' and history.candidate.count() > 1
-        history.search.clear()
-        history.character.setCurrentIndex(history.character_model.index(history.characters.index('林')))
-        wait(lambda: history.current_character() == '林' and bool(history.strokes))
-        history.character.setCurrentIndex(history.character_model.index(history.characters.index('明')))
-        wait(lambda: history.current_character() == '明' and bool(history.strokes))
-        joined = next(i for i, item in enumerate(history.candidates) if any(len(s.slots) > 1 for s in item[1]))
-        history.candidate.setCurrentIndex(joined)
-        wait(lambda: any(len(stroke.slots) > 1 for stroke in history.strokes))
-        row, stroke = next((i, s) for i, s in enumerate(history.strokes) if len(s.slots) > 1)
-        history.stroke_table.setCurrentCell(row, 0)
-        assert history.source_cards[stroke.key].preview.selected == stroke.raw_order - 1
-        assert history.recordings[stroke.key].status == '原录制'
-        history.copy.click()
-        assert ' + '.join(stroke.slots) in QtWidgets.QApplication.clipboard().text()
-        small = StrokeSource(('dot',), ((.2, .2), (.23, .23), (.24, .2)), '单笔拼接',
-                             '林', 'synthetic-dot', 'synthetic-dot', raw_order=1)
-        recording = Recording((((740, 110), (750, 122), (760, 110)), ((734, 80), (850, 165))),
-                              '原录制', (1600, 260))
-        history.show_strokes([stroke, small], {stroke.key: history.recordings[stroke.key], small.key: recording})
-        QtWidgets.QApplication.processEvents()
-        first, other = (history.source_cards[s.key] for s in (stroke, small))
-        assert first.isVisible() and other.isVisible()
-        assert other.preview.display_path(0).boundingRect().height() < other.preview.height() / 10
-        box_side = min(other.preview.width(), other.preview.height())
-        assert other.preview.display_path(1).boundingRect().width() > box_side / 2
-        assert other.preview.paths[0].elementAt(2).isCurveTo()
-        assert history.generated.paths[1].elementAt(2).isCurveTo()
-        history.stroke_table.setCurrentCell(1, 0)
-        assert other.button.isChecked() and other.preview.selected == 0 and not first.button.isChecked()
-        rect = QtCore.QRectF(history.generated.rect())
-        history.view.zoom_at(rect, history.generated.margin, rect.center(), 1)
-        assert history.zoom_button.text() == '120%' and other.preview.view.zoom == history.generated.view.zoom
-        history.zoom_button.click()
-        assert history.view.zoom == 1 and history.zoom_button.text() == '100%'
+        task.sources.setCurrentIndex(2)
+        task.supplement.path.setText(str(file))
+        task.supplement.count.setValue(8)
+        task.supplement.compute.click()
+        wait(lambda: task.supplement.job is None and bool(task.entries))
+        assert task.start.isEnabled() and len(task.entries) == 8 and task.source.endswith(font.manifest['release_id'])
+        task.accept()
+        assert task.result() == QtWidgets.QDialog.Accepted
     finally:
-        history.close()
-    return {'app_version': APP_VERSION, 'frozen': bool(getattr(sys, 'frozen', False)),
-            'method': 'v6.3.1', 'engine': ENGINE_VERSION, 'characters': len(characters),
-            'candidates': len(assets), 'implementation_hashes': code, 'workers': [1, 2], 'scoring_serial_parallel_exact': True,
-            'fallback': None, 'matching_character_files': len(files), 'old_archive_reused': True,
-            'fresh_archive_verified': True, 'frozen_document_reopened': True,
-            'generation_history': {'batches': 3, 'nonmodal': True, 'candidate_switch': True,
-                                   'connected_recording_highlight': True, 'copy_review': True,
-                                   'character_list': True, 'source_grid': True, 'shared_frame_zoom': True,
-                                   'wide_recording_framing': True, 'rounded_preview_paths': True}}
+        task.dispose()
+    extra = recommend(font, 8)
+    assert len(set(extra)) == 8 and not set(characters).intersection(extra)
+    return dict(app_version=APP_VERSION, frozen=bool(getattr(sys,'frozen',False)), method=protocol['method'],
+                structure_v2_sha256=structure_digest,
+                categories=result['categories'], sample_library_native_replay=True, review_matches_package=accepted, supplement=extra)
 
 
 def verify_score_replay(batch, output):
@@ -1783,11 +1812,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--font", type=Path)
     parser.add_argument("--samples", type=Path)
+    parser.add_argument("--drawing-model-workspace",type=Path,help="隔离的本地图片提线模型验收目录")
     parser.add_argument('--generation-profile', type=Path)
     parser.add_argument('--candidate-check', action='store_true')
     parser.add_argument('--math-settings-check', action='store_true')
     parser.add_argument('--windows-style-check', action='store_true')
-    parser.add_argument('--v631-check', action='store_true')
+    parser.add_argument('--v637-check', action='store_true')
     parser.add_argument('--large-font-check', action='store_true')
     parser.add_argument('--large-font', action='append', type=Path, default=[])
     parser.add_argument('--experience-resources', type=Path)
@@ -1803,12 +1833,12 @@ def main():
         parser.error('--math-settings-check is separate from the other checks')
     if args.experience_resources is not None:
         if any((args.font, args.samples, args.generation_profile, args.candidate_check, args.math_settings_check,
-                args.windows_style_check, args.v631_check, args.large_font_check, args.large_font, args.export_only)):
+                args.windows_style_check, args.v637_check, args.large_font_check, args.large_font, args.export_only)):
             parser.error('--experience-resources is a separate manual import check')
-    elif args.v631_check:
+    elif args.v637_check:
         if any((args.font, args.samples, args.generation_profile, args.candidate_check, args.math_settings_check,
                 args.windows_style_check, args.large_font_check, args.large_font, args.export_only)):
-            parser.error('--v631-check is a separate synthetic generation check')
+            parser.error('--v637-check is a separate synthetic generation check')
     elif args.windows_style_check:
         if sys.platform != "win32" or any((args.samples, args.generation_profile,
                                            args.candidate_check, args.math_settings_check,
@@ -1831,7 +1861,7 @@ def main():
         parser.error('--font and --samples are required unless --generation-profile is supplied')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    if (args.large_font_check or args.math_settings_check or args.windows_style_check or args.v631_check
+    if (args.large_font_check or args.math_settings_check or args.windows_style_check or args.v637_check
             or args.experience_resources):
         # Recovery files must be private too, not only Qt preferences/workspace.
         os.environ['INKSTRUCT_LAYOUT_PREVIEW_HOME'] = str(out / 'private')
@@ -1879,15 +1909,15 @@ def main():
             time.sleep(0.01)
         raise AssertionError((notices, w.editor.status.text()))
 
-    if args.v631_check:
+    if args.v637_check:
         try:
-            result = verify_v631(w, out, wait)
+            result = verify_v637(w, out, wait)
             (out / 'verification.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
         finally:
             w.close()
         return
     if args.windows_style_check:
-        verify_windows_style(w, app, out, wait, args.font)
+        verify_windows_style(w, app, out, wait, args.font,args.drawing_model_workspace)
         return
     if args.experience_resources:
         try:
@@ -2060,9 +2090,9 @@ def main():
     # Both pipelines start from real captures, using the actual UI worker handlers.
     workflow = w.generator.centralWidget()
     assert [workflow.method.itemData(i) for i in range(workflow.method.count())] == [
-        "v63", "v62", "v61", "v4", "v631"
+        "v637", "v637-strict"
     ]
-    assert workflow.method.currentData() == "v63"
+    assert workflow.method.currentData() == "v637"
     assert not workflow.generate_button.isEnabled()
     workflow.writer.setText(args.writer)
     workflow.samples.setText(str(args.samples))
@@ -2079,7 +2109,7 @@ def main():
     from inkstruct.assets.resolver import AssetResolver
     from inkstruct.document.editing import SourceSession
     generation_reports = {}
-    for method in ("v62", "v61", "v4"):
+    for method in ("v637",):
         workflow.method.setCurrentIndex(workflow.method.findData(method))
         assert workflow.generate_button.isEnabled(), workflow.log.toPlainText()
         workflow.last_generated_run = None
@@ -2094,6 +2124,8 @@ def main():
         assert w.library.writer.text() == args.writer
         w.library.name.setText("smoke " + method)
         w.library.symbols.clear()
+        for choice in w.library.generation_choices.values():
+            choice.setChecked(True)
         w.library.kind.setCurrentIndex(w.library.kind.findData("user"))
         wait(lambda: w.library.build_button.isEnabled(), 120)
         assert w.library.build_button.isEnabled()
@@ -2111,15 +2143,15 @@ def main():
     # User default is independent of last selection or old settings.
     from inkstruct.desktop import main as generator
     fresh = generator(["check"], create_only=True, workspace=out/"fresh", database=None)
-    assert fresh.centralWidget().method.currentData() == "v62"
+    assert fresh.centralWidget().method.currentData() == "v637"
     fresh.close()
     # Exercise the real library handler, including the worker-to-UI summary.
-    original_picker = QtWidgets.QFileDialog.getOpenFileName
-    QtWidgets.QFileDialog.getOpenFileName = lambda *a, **k: (str(args.font), '')
+    original_picker = QtWidgets.QFileDialog.getOpenFileNames
+    QtWidgets.QFileDialog.getOpenFileNames = lambda *a, **k: ([str(args.font)], '')
     try:
         w.library.import_font()
     finally:
-        QtWidgets.QFileDialog.getOpenFileName = original_picker
+        QtWidgets.QFileDialog.getOpenFileNames = original_picker
     import_progress = []
     import_start = time.monotonic()
     assert w.library.job is not None
@@ -2376,7 +2408,7 @@ def main():
         "preview_companion_process": True,
         "preview_cache_within_budget": editor.canvas.preview_cache.weight <= editor.canvas.preview_cache.max_weight,
         "generation": generation_reports,
-        "default_generation_method": "v62",
+        "default_generation_method": "v637",
         "source_font": str(args.font),
         "input_and_paste": True,
         "frozen_document_exact": True,

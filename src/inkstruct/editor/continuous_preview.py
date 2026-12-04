@@ -7,6 +7,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass, replace
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -14,6 +15,7 @@ from ..cache import BoundedCache
 from ..document.cancellation import LayoutCancelled
 from ..document.limits import validate_snapshot
 from ..global_defaults import GlobalDefaultsStore
+from .preview_changes import changed_bounds
 from .preview_process import PreviewProcess
 from .preview_wire import write_page
 from .label_drag_preview import DragOverlay, LabelPage, PrepareLabelPage
@@ -22,6 +24,15 @@ FULL = (-1, -1)
 TILE = 512  # Device pixels, independent of Windows display scaling.
 MAX_PAGE_IMAGE = 40 * 1024**2
 COLORS = {"good": "#24845c", "bad": "#c34444", "review": "#bb841b"}
+
+
+@dataclass(frozen=True)
+class PeriodRequest:
+    page_key: tuple
+    index: int
+    occurrence_id: str
+    revision: int
+    deadline: float
 
 
 class PreviewScrollArea(QtWidgets.QScrollArea):
@@ -92,12 +103,14 @@ class RasterWorker(QtCore.QRunnable):
 
 class ContinuousPageCanvas(QtWidgets.QWidget):
     selected = QtCore.Signal(object)
+    field_activated = QtCore.Signal(str)
     task_activated = QtCore.Signal(object)
     label_placed = QtCore.Signal(str, float, float)
     label_placement_cancelled = QtCore.Signal()
     label_selected = QtCore.Signal(str, str)
     label_moved = QtCore.Signal(str, str, float, float)
     first_page_painted = QtCore.Signal(object)
+    period_preview_updated = QtCore.Signal(int)
     margin = 12
     gap = 24
 
@@ -108,15 +121,21 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.snapshot = None
         self.page_index = 0
+        self.position_markers = None
         self.scale = 3.0
         self.render_acceleration = GlobalDefaultsStore.preview_acceleration_enabled()
         self.reviews, self.selected_id, self.show_marks = {}, None, True
+        self.field_regions = None
         self._label_placement = None
         self._label_highlight = None
         self._label_drag = None
         self._label_offset = QtCore.QPointF()
         self._overlay = None
-        self._label_page = self._label_page_key = self._label_worker = None
+        self.period_patch = None
+        self._period_restore = None
+        self._period_request = self._period_worker = None
+        self._ink_pages = OrderedDict()
+        self._label_worker = None
         self.label_position = None
         self._drag_anchor = None
         # Keys contain an epoch, not a page/snapshot: cached pixels never retain
@@ -126,6 +145,7 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
         self._first_painted_generation = -1
         self._startup_background = None
         self._page_tokens = []
+        self._tiled_pages = set()
         self._next_page_token = 0
         self._job = None
         self._process = PreviewProcess(self)
@@ -171,14 +191,21 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
         return QtCore.QRectF(QtCore.QRect(self.mapFrom(viewport, QtCore.QPoint()), viewport.size()))
 
     def clear_document(self):
-        self._overlay = self._label_page = self._label_page_key = None
+        self.period_patch = None
+        self._period_request = None
+        self._period_restore = None
+        self._overlay = None
+        self._ink_pages.clear()
         self._cancel_render()
         self._generation += 1
         self._page_tokens = []
+        self._tiled_pages = set()
         self._rects.clear()
         self._errors.clear()
         self._startup_background = None
         self.snapshot = self.selected_id = None
+        if self.position_markers:
+            self.position_markers.invalidate()
         self.highlight_image_label(None, None)
         self.cancel_label_interaction()
         self.page_index = 0
@@ -187,6 +214,10 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
 
     def load_page(self, snapshot, index, *, startup_image=None):
         if snapshot is not self.snapshot:
+            period = self.period_patch
+            self.period_patch = None
+            self._period_request = None
+            self._period_restore = None
             if self._overlay and (snapshot.document_id != self.snapshot.document_id
                                   or self._overlay.index >= len(snapshot.pages)
                                   or snapshot.revision != self._overlay.accepted_revision):
@@ -199,33 +230,58 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                   (first is not self._startup_background[0] or not snapshot.exportable)):
                 self._startup_background = None
             old = self.snapshot
-            reusable = {}
-            if (old is not None and repr(old.page_profile) == repr(snapshot.page_profile)
-                    and old.exportable == snapshot.exportable):
-                reusable = {id(p): (p, token) for p, token in zip(old.pages, self._page_tokens)}
-            tokens = []
-            for page in snapshot.pages:
-                previous = reusable.get(id(page))
-                if previous is not None and previous[0] is page:
-                    tokens.append(previous[1])
-                else:
-                    self._next_page_token += 1
-                    tokens.append(self._next_page_token)
+            comparable = (old is not None and old.document_id == snapshot.document_id
+                          and (old.page_profile.width_mm, old.page_profile.height_mm)
+                          == (snapshot.page_profile.width_mm, snapshot.page_profile.height_mm)
+                          and old.exportable == snapshot.exportable)
+            reusable = {id(p): token for p, token in zip(old.pages, self._page_tokens)} if comparable else {}
+            tokens, patches = [], []
+            for i, page in enumerate(snapshot.pages):
+                token = reusable.get(id(page))
+                if token is None:
+                    if comparable and i < len(old.pages):
+                        dirty = changed_bounds(old.pages[i], page)
+                        if dirty == ():
+                            token = self._page_tokens[i]
+                        elif dirty is not None:
+                            local = (period if period and period.index == i
+                                     and period.revision == snapshot.revision
+                                     and period.matches(old.pages[i], page) else None)
+                            patches.append((i, self._page_tokens[i], dirty, local))
+                    if token is None:
+                        self._next_page_token += 1
+                        token = self._next_page_token
+                tokens.append(token)
             self._page_tokens = tokens
+            self._tiled_pages.intersection_update(tokens)
             self._generation += 1
             self._cancel_render()
             self._rects.clear()
             self._errors.clear()
+            # Pixel reuse ignores occurrence IDs. Drag preparation must use current hit data.
+            self._ink_pages.clear()
+        else:
+            patches = ()
         self.margin = 24 if any(p.source_layout for p in snapshot.pages) else 12
         self.snapshot, self.page_index = snapshot, index
-        self.resize_page()
+        self.cancel_label_interaction()
+        for i, previous, dirty, patch in patches:
+            self._reuse_tiles(i, previous, dirty, patch)
+        self._resize_document()
+        if self.position_markers:
+            self.position_markers.refresh()
 
     def resize_page(self):
+        self.clear_period_preview()
+        self._period_restore = None
         if self._overlay and self._overlay.render_key != self._render_key():
             self._overlay = None
         self.cancel_label_interaction()
         self._cancel_render()
         self._rects.clear()
+        self._resize_document()
+
+    def _resize_document(self):
         if self.snapshot:
             width, height = self.page_size()
             self.setFixedSize(width + 2 * self.margin,
@@ -258,9 +314,34 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
         if image_id:
             self.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
 
+    def _update_overlays(self, group_for):
+        region = QtGui.QRegion()
+        if self.snapshot:
+            for index in self.pages_in_rect(self.viewport_rect()):
+                bounds = {}
+                for fragment, rect in self._geometry(index):
+                    group = group_for(fragment)
+                    if group is not None:
+                        bounds[group] = bounds.get(group, QtCore.QRectF()).united(rect)
+                for rect in bounds.values():
+                    region |= QtGui.QRegion(rect.adjusted(-5, -5, 5, 5).toAlignedRect())
+        if not region.isEmpty():
+            self.update(region)
+
+    def set_selected_id(self, occurrence_id):
+        previous = self.selected_id
+        self.selected_id = occurrence_id
+        if previous != occurrence_id:
+            changed = {previous, occurrence_id} - {None}
+            self._update_overlays(lambda f: f.fragment_id if f.occurrence_id in changed else None)
+
     def highlight_image_label(self, image_id, label_id):
+        previous = self._label_highlight
         self._label_highlight = (image_id, label_id) if image_id and label_id else None
-        self.update()
+        if previous != self._label_highlight:
+            changed = {previous, self._label_highlight} - {None}
+            self._update_overlays(lambda f: (f.image_label, f.repeated, f.line_index)
+                                  if f.image_label in changed else None)
 
     def cancel_label_interaction(self):
         if self._label_placement:
@@ -300,7 +381,10 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
             self._raster_settings_changed()
 
     def _raster_settings_changed(self):
-        self._overlay = self._label_page = self._label_page_key = None
+        self.clear_period_preview()
+        self._period_restore = None
+        self._overlay = None
+        self._ink_pages.clear()
         self._cancel_render()
         self._errors.clear()
         self.update()
@@ -312,17 +396,23 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
             self._process.cancel(self._job.token)
 
     def event(self, event):
+        if event.type() == QtCore.QEvent.Type.ToolTip and self.position_markers:
+            hint = self.position_markers.tooltip(event.pos())
+            if hint:
+                QtWidgets.QToolTip.showText(event.globalPos(), hint, self)
+                return True
         if event.type() == QtCore.QEvent.Type.DevicePixelRatioChange and hasattr(self, '_timer'):
             self._raster_settings_changed()
         return super().event(event)
 
-    def _tiles(self, index, rect):
+    def _tiles(self, index, rect, *, force=False):
         width, height, dpr = self._spec()
         page = self.page_rect(index)
         visible = page.intersected(rect)
         if visible.isEmpty():
             return ()
-        if math.ceil(width * dpr) * math.ceil(height * dpr) * 4 <= MAX_PAGE_IMAGE:
+        if (not force and self._page_tokens[index] not in self._tiled_pages
+                and math.ceil(width * dpr) * math.ceil(height * dpr) * 4 <= MAX_PAGE_IMAGE):
             return (FULL,)
         left = max(0, int((visible.left() - page.left()) * dpr // TILE))
         top = max(0, int((visible.top() - page.top()) * dpr // TILE))
@@ -331,6 +421,135 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
         bottom = min(math.ceil(height * dpr / TILE) - 1,
                      math.ceil((visible.bottom() - page.top()) * dpr / TILE) - 1)
         return tuple((col, row) for row in range(top, bottom + 1) for col in range(left, right + 1))
+
+    def _reuse_tiles(self, index, previous, dirty, patch=None):
+        page = self.page_rect(index)
+        profile = self.snapshot.page_profile
+        sx, sy = page.width() / profile.width_mm, page.height() / profile.height_mm
+        left, top, right, bottom = dirty
+        # Include antialiasing and the SVG coordinate serialization precision.
+        region = QtCore.QRectF(page.left() + left * sx, page.top() + top * sy,
+                              (right - left) * sx, (bottom - top) * sy)
+        fringe = max(2 / self.devicePixelRatioF(), max(sx, sy) * 1e-5)
+        dirty_tiles = set(self._tiles(index, region.adjusted(-fringe, -fringe, fringe, fringe), force=True))
+        render_key = self._render_key()
+        full = self.preview_cache.get((previous, render_key, FULL))
+        if patch and full is not None:
+            dpr = self.devicePixelRatioF()
+            if not patch.adding:
+                original = full.copy(round(patch.box.x() * dpr), round(patch.box.y() * dpr),
+                                     patch.image.width(), patch.image.height())
+                self._period_restore = replace(patch, image=original, adding=True)
+            image = self._composite_period(full, patch, QtCore.QPointF())
+            self.preview_cache.put((self._key(index, FULL),), image, image.sizeInBytes() + 128)
+            return
+        visible = page if full is not None else self.viewport_rect()
+        tiles = self._tiles(index, visible, force=True)
+        reused = False
+        for col, row in tiles:
+            tile = (col, row)
+            if tile in dirty_tiles and patch is None:
+                continue
+            if full is not None:
+                image = full.copy(col * TILE, row * TILE,
+                                  min(TILE, full.width() - col * TILE),
+                                  min(TILE, full.height() - row * TILE))
+                image.setDevicePixelRatio(self.devicePixelRatioF())
+            else:
+                image = self.preview_cache.get((previous, render_key, tile))
+            if image is not None and not image.isNull():
+                if tile in dirty_tiles:
+                    image = self._composite_period(image, patch,
+                                                   self._tile_rect(index, tile).topLeft() - page.topLeft())
+                self.preview_cache.put((self._key(index, tile),), image, image.sizeInBytes() + 128)
+                reused = True
+        if reused:
+            self._tiled_pages.add(self._page_tokens[index])
+
+    @staticmethod
+    def _composite_period(image, patch, origin):
+        result = image.copy()
+        painter = QtGui.QPainter(result)
+        painter.drawImage(patch.box.topLeft() - origin, patch.image)
+        painter.end()
+        return result
+
+    def _ink_key(self, index):
+        return self._generation, index, self._render_key()
+
+    def period_preview_revision(self):
+        if self.period_patch is not None:
+            return self.period_patch.revision
+        return self._period_request.revision if self._period_request is not None else None
+
+    def period_preview_wait_ms(self, revision):
+        request = self._period_request
+        if request is None or request.revision != revision:
+            return 0
+        return max(0, math.ceil((request.deadline - time.monotonic()) * 1000))
+
+    def preview_period_removal(self, index, occurrence_id, revision):
+        self.clear_period_preview()
+        key = self._ink_key(index)
+        prepared = self._ink_pages.get(key)
+        if prepared is not None and prepared.static is not None:
+            try:
+                self._show_period_patch(prepared.period_patch(revision, occurrence_id))
+            except (ValueError, MemoryError, OverflowError):
+                pass
+            return
+        # The edit may arrive just after scrolling, or on a secondary page.
+        # Render its small crop independently of the normal page raster queue.
+        self._period_request = PeriodRequest(key, index, occurrence_id, revision,
+                                             time.monotonic() + .4)
+        self._start_period_patch()
+
+    def _start_period_patch(self):
+        if self._closed or self._period_worker or self._period_request is None:
+            return
+        request = self._period_request
+        worker = PrepareLabelPage(self.snapshot, request.index, request, self._spec(),
+                                  self.render_acceleration, period=(request.revision, request.occurrence_id))
+        self._period_worker = worker
+        worker.signals.result.connect(self._period_patch_ready)
+        QtCore.QThreadPool.globalInstance().start(worker, 1)
+
+    @QtCore.Slot(object, object)
+    def _period_patch_ready(self, request, patch):
+        self._period_worker = None
+        if not self._closed and self._period_request == request:
+            self._period_request = None
+            if self._ink_key(request.index) == request.page_key:
+                self._show_period_patch(patch)
+        self._start_period_patch()
+
+    def _show_period_patch(self, patch):
+        if patch is not None:
+            dirty = patch.box.translated(self.page_rect(patch.index).topLeft())
+            if dirty.intersects(self.viewport_rect()):
+                self.period_patch = patch
+                self.update(dirty.toAlignedRect())
+                self.period_preview_updated.emit(patch.revision)
+
+    def preview_period_restore(self, occurrence_id, revision):
+        patch = self._period_restore
+        if patch and patch.occurrence_id == occurrence_id:
+            self._show_period_patch(replace(patch, revision=revision))
+
+    def clear_period_preview(self):
+        self._period_request = None
+        patch = self.period_patch
+        if patch is not None:
+            self.period_patch = None
+            self.update(patch.box.translated(self.page_rect(patch.index).topLeft()).toAlignedRect())
+
+    def _tile_rect(self, index, tile):
+        page = self.page_rect(index)
+        if tile == FULL:
+            return page
+        step = TILE / self.devicePixelRatioF()
+        return page.intersected(QtCore.QRectF(page.left() + tile[0] * step, page.top() + tile[1] * step,
+                                              step, step))
 
     def _key(self, index, tile):
         return (self._page_tokens[index], self._render_key(), tile)
@@ -374,6 +593,8 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
         visible = self.viewport_rect()
         indices = sorted(self.pages_in_rect(visible), key=lambda i: abs(i - self.page_at(visible.center().y())))
         requests = [(i, visible) for i in indices]
+        if indices and self.viewport_ready():
+            self._prepare_labels(indices)
         # At most one neighbouring page, in the direction of scrolling. Avoid
         # endlessly swapping two prefetched neighbours under a bounded budget.
         if indices:
@@ -411,36 +632,52 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                 self._job.signals.finished.connect(self._prepared)
                 QtCore.QThreadPool.globalInstance().start(self._job)
             break
-        else:
-            if indices:
-                self._prepare_labels(indices[0])
 
-    def _prepare_labels(self, index):
-        key = self._key(index, FULL)
-        if self._label_worker or self._label_page_key == key:
+    def _remember_ink_page(self, key, page):
+        self._ink_pages[key] = page
+        self._ink_pages.move_to_end(key)
+        while len(self._ink_pages) > 2:
+            self._ink_pages.popitem(last=False)
+
+    def _prepare_labels(self, indices):
+        if self._label_worker:
             return
-        self._label_page_key, self._label_page = key, None
-        if not any(f.image_label for f in self.snapshot.pages[index].fragments):
-            return
-        job = PrepareLabelPage(self.snapshot, index, key, self._spec(), self.render_acceleration)
-        self._label_worker = job
-        job.signals.result.connect(self._labels_ready)
-        QtCore.QThreadPool.globalInstance().start(job)
+        count = 2 if self._tile_bytes(FULL) <= MAX_PAGE_IMAGE // 2 else 1
+        keys = tuple(self._ink_key(i) for i in indices[:count])
+        # Protect the visible working set when both pages can be prepared.
+        for key in keys:
+            if key in self._ink_pages:
+                self._ink_pages.move_to_end(key)
+        while len(self._ink_pages) > count:
+            self._ink_pages.popitem(last=False)
+        for key in keys:
+            if key in self._ink_pages:
+                continue
+            index = key[1]
+            if not any(f.image_label or (self.snapshot.exportable and f.text == "。")
+                       for f in self.snapshot.pages[index].fragments):
+                self._remember_ink_page(key, None)
+                continue
+            job = PrepareLabelPage(self.snapshot, index, key, self._spec(), self.render_acceleration)
+            self._label_worker = job
+            job.signals.result.connect(self._labels_ready)
+            QtCore.QThreadPool.globalInstance().start(job)
+            break
 
     @QtCore.Slot(object, object)
     def _labels_ready(self, key, page):
         self._label_worker = None
-        if not self._closed and key == self._label_page_key and self.snapshot:
-            self._label_page = page
+        if not self._closed and self.snapshot and key == self._ink_key(key[1]):
+            self._remember_ink_page(key, page)
         self._queue()
 
     def _begin_label_preview(self, index, label):
-        key = self._key(index, FULL)
+        key = self._ink_key(index)
         try:
-            page = self._label_page if key == self._label_page_key else None
+            page = self._ink_pages.get(key)
             if page is None:
                 page = LabelPage(self.snapshot, index, self._spec(), self.render_acceleration)
-                self._label_page_key, self._label_page = key, page
+                self._remember_ink_page(key, page)
             layers = page.layers(label)
         except (ValueError, MemoryError, OverflowError):
             return
@@ -494,7 +731,11 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
             self.receive_seconds += result['receive_seconds']
             self.packed_bytes += result['packed_bytes']
             self.reused_pages += result['page_reused']
-            self.update(self.page_rect(index).toAlignedRect())
+            if 'error' in result:
+                self.update(self.page_rect(index).toAlignedRect())
+            else:
+                for tile, _ in result['images']:
+                    self.update(self._tile_rect(index, tile).toAlignedRect())
         self._queue()
 
     def paintEvent(self, event):
@@ -534,8 +775,9 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                 painted = True
             else:
                 for tile in self._tiles(index, dirty):
-                    image = (overlay.tiles.get(tile) if overlay and overlay.generation != self._generation
-                             else self.preview_cache.get(self._key(index, tile)))
+                    image = self.preview_cache.get(self._key(index, tile))
+                    if image is None and overlay and overlay.generation != self._generation:
+                        image = overlay.tiles.get(tile)
                     if image is not None:
                         x, y = (0, 0) if tile == FULL else (tile[0] * TILE / dpr, tile[1] * TILE / dpr)
                         painter.drawImage(QtCore.QPointF(page.left() + x, page.top() + y), image)
@@ -553,6 +795,9 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                 painter.drawImage(origin, overlay.clean)
                 painter.drawImage(origin + overlay.offset, overlay.ink)
                 painter.restore()
+            period = self.period_patch
+            if painted and period and period.index == index:
+                painter.drawImage(page.topLeft() + period.box.topLeft(), period.image)
             reviews = self.reviews if self.show_marks else {}
             geometry = tuple((fragment, self.rect_for(fragment, page))
                              for fragment in self.snapshot.pages[index].fragments
@@ -585,6 +830,15 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                     painter.setPen(QtGui.QPen(QtGui.QColor('#3c6bd9'), 2))
                     painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                     painter.drawRect(rect.adjusted(-2, -2, 2, 2))
+            if painted and self.isEnabled() and self.field_regions:
+                for _, rect, empty in self.field_regions(index, page):
+                    if empty and rect.height() >= 12 and rect.width() >= 44:
+                        painter.save()
+                        painter.setPen(QtGui.QColor("#425c73"))
+                        painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, "未填写")
+                        painter.restore()
+            if self.position_markers:
+                self.position_markers.paint(painter, index, page)
         painter.end()
         if first_painted:
             self._first_painted_generation = self._generation
@@ -628,6 +882,17 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                 }:
                     self.task_activated.emit(fragment)
                 return
+
+    def mouseDoubleClickEvent(self, event):
+        if (self.snapshot and self.isEnabled() and self.field_regions
+                and event.button() == QtCore.Qt.MouseButton.LeftButton and not self._label_placement):
+            index = self.page_at(event.position().y())
+            page = self.page_rect(index)
+            for field_id, rect, _ in self.field_regions(index, page):
+                if rect.contains(event.position()):
+                    self.field_activated.emit(field_id)
+                    return
+        super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
         if self._label_drag:

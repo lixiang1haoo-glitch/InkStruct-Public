@@ -20,12 +20,19 @@ MAX_FLOW_TEMPLATE_BYTES = 16 * 1024 * 1024
 
 def import_reference_image(path):
     """Normalize a local reference image without altering the source file."""
-    from PIL import Image, ImageOps
+    return pack_reference_image(decode_reference_image(read_image_bytes(path)))
 
+
+def read_image_bytes(path):
     with Path(path).open("rb") as stream:
         raw = stream.read(20 * 1024 * 1024 + 1)
     if len(raw) > 20 * 1024 * 1024:
         raise ValueError("底图文件不能超过 20 MiB")
+    return raw
+
+
+def decode_reference_image(raw):
+    from PIL import Image, ImageOps
     try:
         with Image.open(io.BytesIO(raw)) as source:
             if source.format not in {"PNG", "JPEG"} or source.width * source.height > 20_000_000:
@@ -33,7 +40,7 @@ def import_reference_image(path):
             image = ImageOps.exif_transpose(source).convert("RGBA")
     except Image.DecompressionBombError as error:
         raise ValueError("底图像素数超出限制") from error
-    return pack_reference_image(image)
+    return image
 
 
 def pack_reference_image(image):

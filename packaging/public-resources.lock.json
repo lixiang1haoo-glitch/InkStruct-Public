@@ -60,5 +60,12 @@
     "content_sha256": "f31adbeea5fc033928d180438fb1180cb1b510586a836b110e5cbf7a5cc05b2c",
     "file_sha256": "ce2cd626d287a20e8cca13971d921132767b5d54a735611878a1de5776b859b1",
     "characters": 9574
+  },
+  "generation_structure": {
+    "version": "6.3.7",
+    "source": "InkStruct structure v2, reviewed outline roles revision 4",
+    "snapshot_sha256": "a68a7accc535cb37b746943a771c21800e2aa5f09a3e170b00c4c4f75c461c76",
+    "packed_sha256": "e58f4c3c366aadf063df4686b4860f0569294b08f2396e477c96b6280243a80f",
+    "file_sha256": "f8dcc8568642e795e214fbabbeb7293a9191090d8cf3fa73cd9e47bacf805dfc"
   }
 }

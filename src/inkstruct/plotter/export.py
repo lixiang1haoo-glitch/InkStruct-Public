@@ -14,7 +14,7 @@ from .routing import optimize_paths, travel_distance
 from .schema import PlotPage, PlotPlan, Point
 from .svg import page_svg
 
-ROUTING_VERSION = "routing_v2"
+ROUTING_VERSION = "routing_v3"
 COST_MODEL = "euclidean_pen_up_from_start_no_return"
 ROUTE_CACHE_VERSION = "endpoint-order-cache-v1"
 
@@ -53,7 +53,7 @@ def route_page(
         raise ValueError("Plot start must have two finite coordinates")
     paths = tuple(s.points for s in page.strokes)
     key = route_key(page, optimize, start) if cache is not None else None
-    cached = cache.get(key) if cache is not None else None
+    cached = cache.get(key) if key is not None else None
     before = travel_distance(paths, start)
     indices, reversals = [], []
     current = start
@@ -84,7 +84,7 @@ def route_page(
         indices = list(range(len(strokes)))
         reversals = [False] * len(strokes)
         after = before
-    if cache is not None and cached is None:
+    if key is not None and cached is None:
         cache.put((key,), RouteOrder(tuple(indices), tuple(reversals)), 256 + len(paths) * 512)
     return RoutedPage(
         replace(page, strokes=strokes), tuple(indices), tuple(reversals), before, after, start

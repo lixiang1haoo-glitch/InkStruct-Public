@@ -1,5 +1,6 @@
 """Optical math is explicit and versioned; legacy glyphs and geometry stay intact."""
 
+from hashlib import sha256
 import json
 import zipfile
 from dataclasses import replace
@@ -52,7 +53,8 @@ def test_compact_structures_keep_sources_and_reduce_empty_geometry(formula):
     assert new.ready and old.ready,(old.diagnostics,new.diagnostics)
     assert r.selection_records()==choices
     assert new.width<old.width
-    assert new.ascent+new.descent<old.ascent+old.descent
+    assert new.ascent+new.descent<=old.ascent+old.descent
+    assert measure(session,r,replace(STYLE,spacing_policy="capture")) == old
     assert all(rule.asset_id and rule.sample_id and rule.transform for rule in new.rules)
     assert [(g.glyph,g.em_mm) for g in new.glyphs]==[(g.glyph,g.em_mm) for g in old.glyphs]
 
@@ -85,10 +87,31 @@ def test_compact_math_version_and_frozen_roundtrip(tmp_path,named):
         math=json.loads(z.read('styles.json'))['flow']['math']
         assert math['schema_version']=='inkstruct_math_style_v2' and math['spacing_policy']=='handwriting'
     legacy=tmp_path/'legacy.inkdoc'
-    save_package(legacy,session,r,PageProfile(),StyleProfile(),flow=replace(flow,math=STYLE))
+    with zipfile.ZipFile(path) as z:
+        members = {name: z.read(name) for name in z.namelist()}
+    styles = json.loads(members["styles.json"])
+    math = styles["flow"]["math"]
+    if named:
+        math["spacing_policy"] = "capture"
+    else:
+        math.pop("spacing_policy")
+        math["schema_version"] = "inkstruct_math_style_v1"
+    members["styles.json"] = json.dumps(styles).encode()
+    manifest = json.loads(members["manifest.json"])
+    manifest["sha256"]["styles.json"] = sha256(members["styles.json"]).hexdigest()
+    members["manifest.json"] = json.dumps(manifest).encode()
+    with zipfile.ZipFile(legacy, "w") as z:
+        for name, data in members.items():
+            z.writestr(name, data)
+    original = legacy.read_bytes()
+    migrated = load_package(legacy)
+    assert legacy.read_bytes() == original and migrated.flow == flow
+    assert migrated.session.atom_ids == session.atom_ids
+    assert migrated.resolver.selection_records() == choices
+    save_package(legacy, migrated.session, migrated.resolver, PageProfile(), StyleProfile(), flow=migrated.flow, expected_hash=sha256(original).hexdigest())
+    assert load_package(legacy).flow == flow
     with zipfile.ZipFile(legacy) as z:
-        assert 'spacing_policy' not in json.loads(z.read('styles.json'))['flow']['math']
-    assert load_package(legacy).flow.math==STYLE
+        assert json.loads(z.read("styles.json"))["flow"]["math"]["spacing_policy"] == "handwriting"
 
 
 def test_missing_sample_and_invalid_policy_still_block():

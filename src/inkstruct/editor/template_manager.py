@@ -1,6 +1,7 @@
 """Reusable-template catalog and selectors, separate from document and defaults."""
 
 import json
+import re
 from pathlib import Path
 
 from PySide6 import QtCore, QtWidgets
@@ -68,9 +69,18 @@ def export_template_json(parent, template):
             stream.write(template_json(template))
 
 
+def template_filename(name):
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip().rstrip('. ')
+    if stem.lower().endswith('.json'):
+        stem = stem[:-5].rstrip('. ')
+    if re.match(r'^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)', stem, re.I):
+        stem = '_' + stem
+    return (stem or '模板') + '.json'
+
+
 def copy_template_as(parent, editor, template):
     path, _ = QtWidgets.QFileDialog.getSaveFileName(
-        parent, '另存为新模板', '', '模板 (*.json)'
+        parent, '另存为新模板', template_filename(template.name), '模板 (*.json)'
     )
     if path:
         save_reusable_template(editor, path, template)
@@ -267,7 +277,7 @@ def perform_template_action(editor, action, template, *, target=None, save_revis
     if modern:
         dialog = FlowTemplateDesigner(
             template, editor, editor=editor, document_mode=action == "document",
-            save_revision=save_revision, initial_blank=initial_blank,
+            save_revision=save_revision, initial_blank=initial_blank, create_mode=action == "create",
         )
     else:
         dialog = TemplateDesignerDialog(template, editor)

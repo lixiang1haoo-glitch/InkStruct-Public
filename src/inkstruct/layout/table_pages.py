@@ -39,13 +39,13 @@ def group_overflow(measured, first, end, required, available):
     cells = [cell.cell for cell in measured.cells if first <= cell.cell.row < end]
     span = group_span(measured, first, end)
     merged = any(cell.rowspan > 1 for cell in cells)
-    kind = "Header rows" if end <= measured.model.header_rows else "Atomic rows"
-    reason = " linked by rowspan" if merged else ""
+    kind = "表头" if end <= measured.model.header_rows else "连续行"
+    reason = "（含跨行合并）" if merged else ""
     return Diagnostic(
         "table-group-height-overflow",
-        f"{kind} {first + 1}–{end}{reason}, including any required header, need {required:.3f} mm; "
-        f"available page height is {available:.3f} mm. Cell contents are not split across pages. "
-        "Increase usable page height, reduce table dimensions, or divide the source table while preserving merged cells.",
+        f"{kind}第 {first + 1}–{end} 行{reason}连同所需表头共需 {required:.3f} mm，"
+        f"页面可用高度为 {available:.3f} mm。单元格内容不能跨页拆分。"
+        "请增加页面可用高度、缩小表格，或在保留合并单元格的前提下拆分原表格。",
         span,
     )
 

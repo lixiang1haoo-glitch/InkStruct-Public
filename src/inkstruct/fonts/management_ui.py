@@ -10,6 +10,7 @@ from PySide6 import QtCore, QtSvgWidgets, QtWidgets
 
 from ..app_shell import line_icon
 from ..resource_catalog import FontMetadata
+from ..settings_pages import section
 from ..ui_behavior import open_containing_folder
 from .library import fingerprint
 from .management import GROUPS, inspect_font, summarize
@@ -131,7 +132,9 @@ class FontManagement:
         self.search.setAccessibleName('搜索字体')
         self.search.setPlaceholderText('搜索字体、书写者或内容版本')
         side.addWidget(self.search)
-        filters = QtWidgets.QHBoxLayout()
+        filter_panel = QtWidgets.QWidget()
+        filters = QtWidgets.QVBoxLayout(filter_panel)
+        filters.setContentsMargins(4, 0, 0, 0)
         self.writer_filter = QtWidgets.QComboBox()
         self.writer_filter.setAccessibleName('按书写者筛选字体')
         self.writer_filter.addItem('全部书写者', '')
@@ -140,7 +143,7 @@ class FontManagement:
         self.show_archived = QtWidgets.QCheckBox('已移出')
         filters.addWidget(self.show_history)
         filters.addWidget(self.show_archived)
-        side.addLayout(filters)
+        self.filter_toggle = section(side, "筛选", filter_panel)
         self.library_count = QtWidgets.QLabel()
         self.library_count.setObjectName('font_library_count')
         side.addWidget(self.library_count)
@@ -165,7 +168,10 @@ class FontManagement:
         self.font_meta.setObjectName('font_selected_meta')
         self.font_meta.setTextFormat(QtCore.Qt.PlainText)
         self.font_meta.setWordWrap(True)
-        header_col.addWidget(self.font_title)
+        title_row = QtWidgets.QHBoxLayout()
+        title_row.addWidget(self.font_title, 1)
+        title_row.addWidget(self.use_button)
+        header_col.addLayout(title_row)
         header_col.addWidget(self.font_meta)
         right_col.addWidget(self.font_header)
         self.detail_stack = QtWidgets.QStackedWidget()
@@ -183,6 +189,10 @@ class FontManagement:
         self.empty_text.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         empty_col.addWidget(self.empty_title)
         empty_col.addWidget(self.empty_text)
+        self.retry_button = QtWidgets.QPushButton("重新读取")
+        self.retry_button.clicked.connect(self.retry_font_reads)
+        empty_col.addWidget(self.retry_button, 0, QtCore.Qt.AlignLeft)
+        self.retry_button.hide()
         empty_col.addStretch(2)
         self.detail_stack.addWidget(empty)
         self.empty_page = empty
@@ -200,10 +210,10 @@ class FontManagement:
         self.preview_mode.addItem('公式示例', 'formula')
         self.preview_mode.addItem('自定义试写', 'custom')
         preview_row.addWidget(self.preview_mode)
-        preview_row.addStretch()
         self.edit_preview_button = QtWidgets.QPushButton('编辑试写…')
         self.edit_preview_button.clicked.connect(self.edit_current_preview)
         preview_row.addWidget(self.edit_preview_button)
+        preview_row.addStretch()
         preview_col.addLayout(preview_row)
         self.preview_text = QtWidgets.QPlainTextEdit('123 Abc，。 ∶ ∘')
         self.custom_preview_text = self.preview_text.toPlainText()
@@ -234,15 +244,20 @@ class FontManagement:
         self.detail.hide()
         self.resource_state = QtWidgets.QLabel()
         self.resource_state.setWordWrap(True)
-        preview_col.addWidget(self.resource_state)
-        state_row = QtWidgets.QHBoxLayout()
-        note = QtWidgets.QLabel('独立试写，不改变当前文档及冻结选样。')
+        note = QtWidgets.QLabel("独立试写，当前文档的选字保留。")
         note.setWordWrap(True)
-        state_row.addWidget(note, 1)
-        self.preview_details_button = QtWidgets.QPushButton('查看提示…')
-        self.preview_details_button.clicked.connect(self.show_preview_details)
-        state_row.addWidget(self.preview_details_button)
-        preview_col.addLayout(state_row)
+        preview_col.addWidget(note)
+        hints = QtWidgets.QWidget()
+        hints_layout = QtWidgets.QVBoxLayout(hints)
+        hints_layout.setContentsMargins(4, 0, 0, 0)
+        hints_layout.addWidget(self.resource_state)
+        self.preview_details_text = QtWidgets.QPlainTextEdit()
+        self.preview_details_text.setReadOnly(True)
+        self.preview_details_text.setAccessibleName("字体与预览提示")
+        self.preview_details_text.setMaximumHeight(120)
+        hints_layout.addWidget(self.preview_details_text)
+        self.preview_details_button = section(preview_col, "查看提示…", hints)
+        self.preview_details_button.toggled.connect(self.update_preview_details)
         self.details_tabs.addTab(preview_page, '预览')
         characters = QtWidgets.QWidget()
         char_col = QtWidgets.QVBoxLayout(characters)
@@ -292,18 +307,30 @@ class FontManagement:
         self.version_list = QtWidgets.QListWidget()
         self.version_list.setAccessibleName('同一字体的其他版本')
         self.version_list.itemClicked.connect(self.choose_version)
+        self.version_list.itemActivated.connect(self.choose_version)
         version_col.addWidget(self.version_list, 1)
         self.details_tabs.addTab(version_page, '来源与版本')
         self.file_info = QtWidgets.QPlainTextEdit()
         self.file_info.setAccessibleName('字体文件详情')
         self.file_info.setReadOnly(True)
-        self.details_tabs.addTab(self.file_info, '文件信息')
+        file_page = QtWidgets.QWidget()
+        file_layout = QtWidgets.QVBoxLayout(file_page)
+        file_layout.addWidget(self.file_info, 1)
+        self.file_verify = QtWidgets.QPushButton("完整验证")
+        self.file_verify.clicked.connect(self.verify)
+        file_layout.addWidget(self.file_verify, 0, QtCore.Qt.AlignLeft)
+        self.selection_buttons.append(self.file_verify)
+        self.details_tabs.addTab(file_page, '文件信息')
         self.detail_stack.addWidget(self.details_tabs)
         right_col.addWidget(self.detail_stack, 1)
-        split.addWidget(right)
-        split.setSizes([360, 650])
+        self.detail_scroll = QtWidgets.QScrollArea()
+        self.detail_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setWidget(right)
+        split.addWidget(self.detail_scroll)
+        split.setSizes([275, 725])
         split.setStretchFactor(1, 2)
-        layout.insertWidget(1, split, 1)
+        layout.insertWidget(layout.indexOf(self.migration_tip) + 1, split, 1)
         self.preview_timer = QtCore.QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(220)
@@ -319,30 +346,34 @@ class FontManagement:
         self.character_search.textChanged.connect(self.character_query)
         self.character_group.currentIndexChanged.connect(self.character_query)
         self.character_list.itemClicked.connect(self.choose_character)
-        self.list.itemDoubleClicked.connect(lambda *_: self.show_details())
+        self.character_list.itemActivated.connect(self.choose_character)
+        self.list.itemActivated.connect(lambda *_: self.show_details())
+        management = QtWidgets.QWidget()
+        controls = QtWidgets.QGridLayout(management)
+        controls.setContentsMargins(4, 0, 0, 0)
+        self.more_button = section(right_col, '更多操作', management)
         self.default_button = QtWidgets.QPushButton('设为新文档默认')
-        self.default_button.setToolTip('只改变以后新建文档的默认字体；当前文档不变。')
-        self.default_button.clicked.connect(self.default_font)
-        self.actions.insertWidget(1, self.default_button)
-        self.selection_buttons.append(self.default_button)
-        self.buttons.append(self.default_button)
-        self.more_button = QtWidgets.QToolButton()
-        self.more_button.setText('更多操作')
-        self.more_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
-        menu = QtWidgets.QMenu(self.more_button)
-        self.convert_action = menu.addAction('转换并保留原包…', lambda: self.convert_installed(self.selected()))
-        self.folder_action = menu.addAction('打开字体包所在文件夹', self.open_font_folder)
-        self.rename_action = menu.addAction('修改库内显示名称…', self.rename_font)
-        self.archive_action = menu.addAction('移出字体库 / 恢复', self.archive_font)
-        menu.addAction('刷新资源列表', self.retry_font_reads)
-        self.more_button.setMenu(menu)
-        self.actions.addWidget(self.more_button)
-        # Explicit order within the browser; hidden controls are skipped by Qt.
-        order = [self.import_button, self.create_button, self.search, self.writer_filter,
-                 self.show_history, self.show_archived, self.list, self.details_tabs,
-                 self.preview_mode, self.edit_preview_button, self.preview_text,
-                 self.preview_details_button, self.use_button, self.default_button,
-                 *self.selection_buttons[1:-1], self.more_button]
+        self.default_button.setToolTip('只改变以后新建文档的默认字体。')
+        self.export_button = QtWidgets.QPushButton('导出字体包…')
+        self.verify_button = QtWidgets.QPushButton('完整验证')
+        self.convert_action = QtWidgets.QPushButton('转换并保留原包…')
+        self.folder_action = QtWidgets.QPushButton('打开字体包所在文件夹')
+        self.rename_action = QtWidgets.QPushButton('修改库内显示名称…')
+        self.archive_action = QtWidgets.QPushButton('移出字体库 / 恢复')
+        self.refresh_button = QtWidgets.QPushButton('刷新资源列表')
+        actions = ((self.default_button, self.default_font), (self.export_button, self.export_user),
+                   (self.verify_button, self.verify), (self.convert_action, lambda: self.convert_installed(self.selected())),
+                   (self.folder_action, self.open_font_folder), (self.rename_action, self.rename_font),
+                   (self.archive_action, self.archive_font), (self.refresh_button, self.retry_font_reads))
+        for index, (button, action) in enumerate(actions):
+            button.clicked.connect(action)
+            controls.addWidget(button, index // 2, index % 2)
+        self.selection_buttons.extend((self.default_button, self.export_button, self.verify_button))
+
+        order = [self.import_button, self.create_button, self.search, self.filter_toggle, self.writer_filter,
+                 self.show_history, self.show_archived, self.list, self.use_button, self.details_tabs,
+                 self.preview_mode, self.edit_preview_button, self.preview_text, self.preview_details_button,
+                 self.more_button, *(button for button, _ in actions)]
         for first, second in pairwise(order):
             QtWidgets.QWidget.setTabOrder(first, second)
 
@@ -362,6 +393,8 @@ class FontManagement:
             label.clear()
             label.setToolTip('')
         self.font_header.hide()
+        self.retry_button.hide()
+        self.preview_details_text.clear()
         self.character_list.clear()
         self.version_info.clear()
         self.version_list.clear()
@@ -370,6 +403,7 @@ class FontManagement:
     def show_font_message(self, title, message):
         self.empty_title.setText(title)
         self.empty_text.setText(message)
+        self.empty_text.setToolTip("")
         self.detail_stack.setCurrentWidget(self.empty_page)
 
     def show_unselected_font(self):
@@ -497,6 +531,7 @@ class FontManagement:
         self.preview_display.setCurrentWidget(self.preview_message)
         self.preview_state.setText(detail)
         self.preview_state.setToolTip('')
+        self.update_preview_details()
 
     def edit_preview_text(self):
         self.custom_preview_text = self.preview_text.toPlainText()
@@ -528,23 +563,10 @@ class FontManagement:
         self.preview_text.setFocus()
         self.preview_text.selectAll()
 
-    def show_preview_details(self):
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle('字体与预览提示')
-        dialog.resize(650, 450)
-        col = QtWidgets.QVBoxLayout(dialog)
-        text = QtWidgets.QPlainTextEdit()
-        text.setReadOnly(True)
-        text.setAccessibleName('完整字体与预览提示')
-        text.setPlainText('\n\n'.join(p for p in (
-            self.detail.text(), self.resource_state.text(), self.preview_state.text(),
-            self.preview_state.toolTip(), self.catalog_error) if p))
-        col.addWidget(text)
-        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
-        buttons.rejected.connect(dialog.reject)
-        col.addWidget(buttons)
-        dialog.exec()
-        dialog.deleteLater()
+    def update_preview_details(self):
+        if self.preview_details_button.isChecked():
+            self.preview_details_text.setPlainText('\n\n'.join(p for p in (
+                self.detail.text(), self.preview_state.text(), self.preview_state.toolTip(), self.catalog_error) if p))
 
     def character_query(self, *_):
         self.character_offset = self.inspection_sample = 0
@@ -624,6 +646,7 @@ class FontManagement:
         self.preview_state.setText(label + (' · 缺字：' + result['missing'] if result['missing'] else '') +
                                   ('\n' + '\n'.join(result.get('diagnostics', ())) if result.get('diagnostics') else ''))
         self.preview_state.setToolTip('\n'.join(p for p in (result.get('preview_note', ''), result.get('diagnostic_details', '')) if p))
+        self.update_preview_details()
         self.sample_count.setText(result['source'] or '选择单字可切换其所有样本。')
         with QtCore.QSignalBlocker(self.character_list):
             self.character_list.clear()
@@ -643,9 +666,9 @@ class FontManagement:
         data = self.catalog.get(path.name, {})
         summary = self.metadata_for(path)
         if not summary:
-            self.font_title.clear()
-            self.font_meta.clear()
-            self.font_header.hide()
+            self.font_title.setText(data.get('alias') or path.stem)
+            self.font_meta.setText("正在读取字体信息…")
+            self.font_header.show()
             self.resource_state.setText('目录摘要正在读取；尚未声明完整验证通过。' + data.get('error', '') + self.catalog_error)
         else:
             manifest = summary['manifest']
@@ -669,7 +692,7 @@ class FontManagement:
                 '\n同一 font_id 按入库文件时间展示最近项；不按名称猜测版本，不自动升级文档。')
             self.file_info.setPlainText('路径：' + str(path) + '\n包类型：' + manifest['package_kind'] +
                 '\n字体格式：' + ('统一 v1' if manifest['package_kind'] == 'exchange' else 'InkStruct 1.0') + '\nfont_id：' + manifest['font_id'] +
-                '\nrelease_id：' + manifest['release_id'] + '\npackage_id：' + manifest['package_id'])
+                '\n读取与验证：' + self.resource_state.text() + '\n发布标识：' + manifest['release_id'] + '\n字体包标识：' + manifest['package_id'])
             self.version_list.clear()
             for name, entry in self.catalog.items():
                 other = entry.get('summary', {}).get('manifest', {})

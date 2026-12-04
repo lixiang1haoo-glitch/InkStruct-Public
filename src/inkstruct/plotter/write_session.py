@@ -5,12 +5,10 @@ from hashlib import sha256
 import json
 from math import dist, isfinite
 from pathlib import Path
+from time import monotonic
 
 from ..resource_catalog import atomic_json
 from .export import ROUTING_VERSION
-
-LEGACY_ROUTE = "independent-runs-v1"
-
 
 def lengths(strokes, start=None):
     travel = ink = 0.
@@ -20,39 +18,6 @@ def lengths(strokes, start=None):
         ink += sum(dist(a, b) for a, b in zip(stroke.points, stroke.points[1:]))
         start = stroke.points[-1]
     return travel, ink
-
-
-def route_page(page):
-    """Only reorder adjacent runs of explicitly identified geometric strokes."""
-    strokes = list(page.strokes)
-    i = 0
-    while i < len(strokes):
-        first = strokes[i]
-        if not first.independent:
-            i += 1
-            continue
-        end = i + 1
-        while (end < len(strokes) and end - i < 64 and strokes[end].independent
-               and strokes[end].execution_domain == first.execution_domain):
-            end += 1
-        original = strokes[i:end]
-        previous = strokes[i - 1].points[-1] if i else first.points[0]
-        position = previous
-        pending = original.copy()
-        ordered = []
-        while pending:
-            _, index, reverse = min((dist(position, stroke.points[side]), k, side == -1)
-                                    for k, stroke in enumerate(pending) for side in (0, -1))
-            stroke = pending.pop(index)
-            if reverse:
-                stroke = replace(stroke, points=stroke.points[::-1])
-            ordered.append(stroke)
-            position = stroke.points[-1]
-        following = strokes[end:end + 1]
-        if lengths(ordered + following, previous)[0] < lengths(original + following, previous)[0] - .001:
-            strokes[i:end] = ordered
-        i = end
-    return replace(page, strokes=tuple(strokes))
 
 
 def motion_seconds(distance, count, feed):
@@ -70,7 +35,19 @@ class ProgressFile:
     total: int
     optimized: bool = True
     placement: dict | None = None
-    route_version: str = ROUTING_VERSION
+
+    elapsed_before: float = 0.
+    clock_start: float | None = None
+    partial_time: bool = False
+
+    def elapsed(self):
+        return self.elapsed_before + (monotonic() - self.clock_start if self.clock_start is not None else 0.)
+
+    def restore_time(self, record):
+        seconds = record.get("elapsed_seconds")
+        if type(seconds) in (int, float) and 0 <= seconds < 1e12:
+            return replace(self, elapsed_before=seconds, partial_time=bool(record.get("partial_time")))
+        return replace(self, elapsed_before=0., partial_time=bool(record.get("completed") or record.get("check_stroke")))
 
     @classmethod
     def for_page(cls, folder, document, page, background, device):
@@ -96,9 +73,26 @@ class ProgressFile:
             raise ValueError("本页续写记录无效，请核对纸面。")
         return done, pending
 
+    def review_through(self):
+        if not self.path.exists():
+            return 0
+        data = json.loads(self.path.read_bytes())
+        completed = data["completed"]
+        end = data.get("review_through", completed + int(data["check_stroke"]))
+        if type(end) is not int or not completed <= end <= self.total:
+            raise ValueError("续写笔序范围无效。")
+        return end
+
     def save(self, done, pending):
-        atomic_json(self.path, {"total": self.total, "completed": done, "check_stroke": pending,
-                                "optimized": self.optimized, "route_version": self.route_version, "placement": self.placement})
+        self.save_range(done, done + int(pending))
+
+    def save_range(self, done, possible):
+        timing = {}
+        if self.clock_start is not None or self.elapsed_before or self.partial_time:
+            timing = {"elapsed_seconds": self.elapsed(), "partial_time": self.partial_time}
+        atomic_json(self.path, {**timing, "total": self.total, "completed": done, "check_stroke": possible > done,
+                                "review_through": possible,
+                                "optimized": self.optimized, "route_version": ROUTING_VERSION, "placement": self.placement})
 
 
 def timing_factor(path):

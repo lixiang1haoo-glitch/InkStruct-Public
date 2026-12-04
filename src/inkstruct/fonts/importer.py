@@ -93,6 +93,10 @@ def generated_records(run, writer, *, character=None):
     protocol = _read(root / "protocol.json")
     characters = protocol["characters"]
     selected = characters if character is None else (character,) if character in characters else ()
+    if protocol.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1", "inkstruct_637_run_v1"}:
+        from ..v634.workflow import records
+        yield from records(root, writer, protocol, selected)
+        return
     yield from protocol_records(root, writer, protocol, selected, include_sources=character is not None)
 
 
@@ -155,6 +159,9 @@ def protocol_records(root, writer, protocol, characters, *, include_sources=Fals
 
 
 def make_generated(glyph, row, payload, protocol):
+    if protocol and protocol.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1", "inkstruct_637_run_v1"}:
+        from ..v634.workflow import adapt
+        return adapt(glyph)
     if payload.get("grouped") or (protocol and protocol.get("schema_version") == "inkstruct_v63_grouped_run_v1"):
         from ..v63_package import make_grouped
         return make_grouped(glyph)
@@ -296,18 +303,20 @@ def make_generated(glyph, row, payload, protocol):
 
 def font_candidate_priority(summary):
     whole_replay = summary.get("generation_mode") == "same_character" and "v63_standard_slots" in summary
-    priority = 0 if summary["source_kind"] == "recorded" or whole_replay else 1
+    priority = 0 if summary["source_kind"] == "recorded" or whole_replay or summary.get("generation_category") == "R" else 1
     if (summary.get("symbol_construction", {}).get("rule") == "hbar-from-h-and-minus"
             and summary["symbol_construction"]["sources"][1]["character"] == "-"):
         priority += 1
     return priority
 
 
-def symbol_records(path):
+def symbol_records(path, *, progress=None):
+    from .review_progress import counted
+
     path = Path(path)
     if path.is_dir():
         files = sorted(path.rglob("*.json"))
-        for f in files:
+        for f in counted(files, "读取采集文件", progress):
             raw = f.read_bytes()
             if len(raw) > MAX_MEMBER:
                 raise ValueError("样本过大")
@@ -323,7 +332,7 @@ def symbol_records(path):
             ]
             if len(items) > 10_000 or sum(i.file_size for i in items) > 256 * 1024**2:
                 raise ValueError("符号包过大")
-            for item in sorted(items, key=lambda i: i.filename):
+            for item in counted(sorted(items, key=lambda i: i.filename), "读取 ZIP 样本", progress):
                 if item.file_size > MAX_MEMBER:
                     raise ValueError("样本过大")
                 with z.open(item) as f:
@@ -394,10 +403,11 @@ def make_symbol(raw, value):
     return t, metrics, summary
 
 
-def _append_symbols(writer, symbols, groups, append, diagnostics, rules, evidence, authorize_symbols):
+def _append_symbols(writer, symbols, groups, append, diagnostics, rules, evidence, authorize_symbols, review_progress):
     from ..capture_management import valid_writer
     from ..symbol_reuse import REUSE_POLICY, declarations, reuse_options
     from ..writer_links import SymbolScope
+    from .review_progress import counted
     from .publication import symbol_group, symbol_input
 
     def selected(group):
@@ -411,7 +421,7 @@ def _append_symbols(writer, symbols, groups, append, diagnostics, rules, evidenc
 
     by_id = {}
     writers = set()
-    for raw, value in symbol_records(symbol_input(symbols, writer)):
+    for raw, value in symbol_records(symbol_input(symbols, writer), progress=review_progress):
         source_writer = value.get("writer_id")
         if not valid_writer(source_writer):
             raise ValueError("扩展样本含有无效书写者身份")
@@ -449,7 +459,7 @@ def _append_symbols(writer, symbols, groups, append, diagnostics, rules, evidenc
         return prepared[sample_id]
 
     recorded = []
-    for sid, (raw, value) in by_id.items():
+    for sid, (raw, value) in counted(by_id.items(), "检查采集笔迹", review_progress):
         character = value["character"]
         style = value.get("variant", {}).get("letter_style", "unspecified")
         group = symbol_group(character, style)
@@ -586,7 +596,7 @@ class _MemberSlice:
 def build_font(
     output, *, writer, name, run=None, symbols=None, package_kind="developer", progress=None,
     symbol_groups=None, diagnostics=None, phase=None, rules=PublicationRules(), rule_evidence=None,
-    authorize_symbols=None, local_capacity=False,
+    authorize_symbols=None, local_capacity=False, review_progress=None,
 ):
     """Prepare the same candidates for review (output=None) or for packaging."""
     from .publication import symbol_group
@@ -647,6 +657,8 @@ def build_font(
         if run:
             for glyph, row, payload, protocol in generated_records(run, writer):
                 t, m, s = make_generated(glyph, row, payload, protocol)
+                if s.get("generation_category") and s["generation_category"] not in rules.generation_categories:
+                    continue
                 append(
                     t,
                     m,
@@ -661,7 +673,7 @@ def build_font(
                 )
                 protocol_record = protocol
         if symbols:
-            _append_symbols(writer, symbols, symbol_groups, append, diagnostics, rules, rule_evidence, authorize_symbols)
+            _append_symbols(writer, symbols, symbol_groups, append, diagnostics, rules, rule_evidence, authorize_symbols, review_progress)
         from .symbol_rules import POLICY as CONSTRUCTION_POLICY
         from .symbol_rules import constructions
 
@@ -671,6 +683,8 @@ def build_font(
             trajectory = trajectories[path] if preview else decode(members[path].read_bytes())
             return trajectory, metrics[cid], provenance[cid]
 
+        if review_progress:
+            review_progress("正在核对复用与合成规则", 0, 0)
         disabled = {target for kind, target in rules.disabled if kind == "constructed"}
         for t, m, s, key in constructions(candidates, load_candidate, diagnostics=diagnostics,
                                           skip_invalid=diagnostics is not None, disabled=disabled):

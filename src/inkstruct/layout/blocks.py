@@ -28,6 +28,7 @@ from .continuation import (
     suffix_boundary,
     suffix_checkpoints,
 )
+from .flow_regions import ordinary_body_bounds
 from .glyph_corrections import corrected_layout
 from .images import measure_image
 from .inline import (
@@ -48,7 +49,7 @@ from .table_pages import (
 )
 from .tables import measure_table
 
-LAYOUT_VERSION = "markdown-mixed-mm-v4/code-grid-v1/marker-identity-v2/page-frame-breaks-v2/justify-natural-v2/image-labels-v1"
+LAYOUT_VERSION = "markdown-mixed-mm-v4/code-grid-v1/marker-identity-v2/handwriting-flow-v1/page-frame-breaks-v2/justify-natural-v2/image-labels-v1"
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,9 @@ class BodyBlock:
     first_indent: float = 0
     task: SemanticNode | None = None
     paragraph_align: str = ""
+    cell_align: str = ""
+    cell_first_indent: int = 0
+    cell_indent: int = 0
 
 
 def marker_occurrence(block, index, character, resolver):
@@ -104,6 +108,7 @@ def body_blocks(document: MarkdownDocument, flow=None, *, frame_breaks=False):
                 block, node=replace(block.node, node_id=identity, span=span), runs=tuple(part),
                 marker=block.marker if first else "", task=block.task if first else None,
                 first_indent=block.first_indent if first else 0,
+                cell_first_indent=block.cell_first_indent if first else 0,
             ))
             part.clear()
             first = False
@@ -117,7 +122,13 @@ def body_blocks(document: MarkdownDocument, flow=None, *, frame_breaks=False):
             result.append(BodyBlock(SemanticNode(o.node_id, run.kind, o.span), ()))
         flush()
 
-    def visit(node, indent=0, quote=0, marker=""):
+    def visit(node, depth=0, quote=0, marker=""):
+        indent = depth * flow.list_indent_mm + quote * flow.quote_indent_mm
+        cell_indent = depth * flow.grid_list_indent + quote * flow.grid_quote_indent
+
+        def frame_block(*args, **kwargs):
+            return BodyBlock(*args, cell_indent=cell_indent, **kwargs)
+
         if node.kind in {"paragraph", "heading"}:
             children = node.children[0].children if len(node.children) == 1 else ()
             if (
@@ -128,7 +139,7 @@ def body_blocks(document: MarkdownDocument, flow=None, *, frame_breaks=False):
             ):
                 image = children[0]
                 result.append(
-                    BodyBlock(
+                    frame_block(
                         image,
                         tuple(r for child in image.children if child.kind != "image_label" for r in inline_runs(child)),
                         indent,
@@ -151,7 +162,7 @@ def body_blocks(document: MarkdownDocument, flow=None, *, frame_breaks=False):
             scoped_alignment = attrs.get("paragraph_align")
             alignment = (scoped_alignment or flow.paragraph_align) if node.kind == "paragraph" else ""
             append_text(
-                BodyBlock(
+                frame_block(
                     node,
                     runs,
                     indent,
@@ -166,11 +177,14 @@ def body_blocks(document: MarkdownDocument, flow=None, *, frame_breaks=False):
                         else 0
                     ),
                     paragraph_align=alignment,
+                    cell_align=(scoped_alignment or flow.grid_align) if alignment else "",
+                    cell_first_indent=(flow.grid_first_indent if alignment and scoped_alignment is None and
+                                       not depth and not quote and not marker else 0),
                 )
             )
         elif node.kind == "blockquote":
             for child in node.children:
-                visit(child, indent + flow.quote_indent_mm, quote + 1)
+                visit(child, depth, quote + 1)
         elif node.kind in {"bullet_list", "ordered_list"}:
             start = int(dict(node.attributes).get("start", "1"))
             for index, item in enumerate(node.children):
@@ -179,26 +193,27 @@ def body_blocks(document: MarkdownDocument, flow=None, *, frame_breaks=False):
                 while first < len(item.children) and item.children[first].kind in {
                     "pagebreak", "framebreak", "break_command_error",
                 }:
-                    visit(item.children[first], indent + flow.list_indent_mm, quote)
+                    visit(item.children[first], depth + 1, quote)
                     first += 1
                 children = item.children[first:]
                 if (not item.children or (children and children[0].kind not in {
                     "paragraph", "heading", "math_block",
                 })):
-                    result.append(BodyBlock(item, (), indent + flow.list_indent_mm, quote, label))
+                    result.append(BodyBlock(item, (), indent + flow.list_indent_mm, quote, label,
+                                            cell_indent=cell_indent + flow.grid_list_indent))
                 for n, child in enumerate(children):
-                    visit(child, indent + flow.list_indent_mm, quote, label if n == 0 else "")
+                    visit(child, depth + 1, quote, label if n == 0 else "")
         elif node.kind == "break_command_error":
             return
         elif node.kind in FLOW_BREAK_KINDS:
             attrs = dict(node.attributes)
             if (node.kind == "pagebreak" or frame_breaks) and attrs.get("blocked") != "true" and attrs.get("strength", "4") == "4":
-                result.append(BodyBlock(node, ()))
+                result.append(frame_block(node, ()))
         elif node.kind == "math_block":
-            result.append(BodyBlock(node, tuple(inline_runs(node)), indent, quote, marker))
+            result.append(frame_block(node, tuple(inline_runs(node)), indent, quote, marker))
         elif node.kind in {"fence", "code_block"}:
             result.append(
-                BodyBlock(
+                frame_block(
                     node,
                     tuple(
                         InlineRun(o, "hardbreak" if o.text == "\n" else "code_block")
@@ -210,9 +225,9 @@ def body_blocks(document: MarkdownDocument, flow=None, *, frame_breaks=False):
                 )
             )
         elif node.kind == "hr":
-            result.append(BodyBlock(node, (), indent, quote, marker, rule=True))
+            result.append(frame_block(node, (), indent, quote, marker, rule=True))
         elif node.kind == "table":
-            result.append(BodyBlock(node, (), indent, quote, marker))
+            result.append(frame_block(node, (), indent, quote, marker))
         else:
             o = Occurrence(
                 node.node_id + ":unsupported",
@@ -221,7 +236,7 @@ def body_blocks(document: MarkdownDocument, flow=None, *, frame_breaks=False):
                 node.raw_content[:24] or node.kind,
             )
             result.append(
-                BodyBlock(
+                frame_block(
                     node, (InlineRun(o, "unsupported"),), indent, quote, marker, unsupported=True
                 )
             )
@@ -248,7 +263,7 @@ def layout_markdown(
     page, style = page or PageProfile(), style or StyleProfile()
     flow = flow or FlowStyle()
     if flow.content_mode == "plain-text":
-        flow = replace(flow, paragraph_gap_mm=0, first_line_indent_mm=0, paragraph_align="left")
+        flow = replace(flow, paragraph_gap_mm=0, first_line_indent_mm=0, paragraph_align="left", grid_first_indent=0, grid_align="left")
     if flow.named_fields and _regions is None:
         from .flow_templates import layout_flow_template
         return layout_flow_template(document,resolver,page=page,style=style,flow=flow,cancelled=cancelled)
@@ -265,21 +280,20 @@ def layout_markdown(
                 if node.kind == "framebreak" and dict(node.attributes).get("blocked") != "true":
                     diagnostics.append(Diagnostic(
                         "frame-break-inactive",
-                        "Frame breaks only advance the template body text-frame flow",
+                        "换框指令只适用于模板正文框",
                         node.span, "warning",
                     ))
     blocks = body_blocks(document, flow, frame_breaks=_regions is not None)
     template = flow.template
     if template:
         page = template.page
-    margin, radius = page.margin_mm, style.stroke_width_mm / 2
+    radius = style.stroke_width_mm / 2
 
     def page_bounds(index):
-        return (
-            _regions.bounds(index) if _regions else template.bounds(index)
-            if template or _regions
-            else (margin, margin, page.width_mm - margin, page.height_mm - margin)
-        )
+        if _regions:
+            return _regions.bounds(index)
+        margins = (0, 0, 0, 0) if _fixed_field else flow.body_margins
+        return ordinary_body_bounds(template, page, index, margins, style.stroke_width_mm)
 
     region_left, region_top, region_right, region_bottom = page_bounds(0)
     grid = _regions.grid if _regions else None
@@ -287,11 +301,11 @@ def layout_markdown(
     continuation_bounds = page_bounds(1)
     content_height = continuation_bounds[3] - continuation_bounds[1]
     frame_widths = (
-        tuple(f.region.width_mm for p in _regions.template.effective_layouts for f in p.body_frames)
+        tuple(f.region.width_mm for frames in _regions.frames.values() for f in frames)
         if _regions else (content_width, continuation_bounds[2] - continuation_bounds[0])
     )
     if not grid and min(content_width, content_height, region_bottom - region_top) <= style.stroke_width_mm:
-        raise ValueError("The brush leaves no usable page area")
+        raise ValueError("笔宽过大，页面没有可用区域")
     measured = []
     measured_tables = {}
     measured_images = {}
@@ -332,7 +346,7 @@ def layout_markdown(
                 diagnostics.append(
                     Diagnostic(
                         "table-page-width-overflow",
-                        "Table exceeds page content width; change table or page settings",
+                        "表格超出正文区域宽度，请调整表格或页面设置",
                         block.node.span,
                     )
                 )
@@ -391,7 +405,7 @@ def layout_markdown(
                 diagnostics.append(
                     Diagnostic(
                         "task-checkbox-too-small",
-                        "Task checkbox is too small for the current pen width",
+                        "任务复选框太小，当前笔宽无法书写",
                         block.task.span,
                     )
                 )
@@ -417,9 +431,9 @@ def layout_markdown(
                 han_spacing=flow.han_spacing,
                 han_variation=flow.han_variation,
             )
-        if width <= 0:
+        if width <= 0 and not _regions:
             diagnostics.append(
-                Diagnostic("indent-overflow", "Nested blocks leave no line width", block.node.span)
+                Diagnostic("indent-overflow", "嵌套层级过深，正文行没有可用宽度", block.node.span)
             )
         if is_code:
             lines, issues, continued = measure_code(
@@ -530,20 +544,21 @@ def layout_markdown(
             content_width=region_right-region_left
             content_height=region_bottom-region_top
 
-    def seek_fit(width, height, *, line=None, padding=0, fits_frame=None):
-        target = _regions.fits_later(width, height, line=line, padding=padding, fits_frame=fits_frame)
+    def seek_fit(width, height, *, line=None, grid_height=None, fits_frame=None):
+        target = _regions.fits_later(width, height, line=line, grid_height=grid_height, fits_frame=fits_frame)
         while (_regions.page_index,_regions.frame_index)!=target:
             new_page()
 
     def block_end(required):
         return grid.block_end(required) if grid else required
 
-    def line_geometry(start, metric, *, align_baseline, padding, previous=None):
+    def line_geometry(start, metric, *, align_baseline, previous=None):
         ascent, descent, height = metric
         if grid and align_baseline:
             return grid.line(start, ascent, descent, previous=previous)
-        inset = padding if grid else 0
-        return start + inset + (height - ascent - descent) / 2 + ascent, block_end(start + height + 2 * inset)
+        if grid and ascent + descent > 0:
+            height = ascent + descent
+        return start + (height - ascent - descent) / 2 + ascent, block_end(start + height)
 
     if _regions:
         def capture_partial():
@@ -554,6 +569,18 @@ def layout_markdown(
             ), tuple(diagnostics)
 
         _regions.capture_partial = capture_partial
+
+    def frame_indent(block, measured_indent, prefix):
+        if not grid or not grid.cell_width:
+            return measured_indent
+        cells = block.cell_indent
+        if block.marker:
+            # Reserve at least enough cells for the drawn bullet/number or checkbox.
+            marker_width = (sum(b.advance for b in prefix) + 1.5 if prefix else 3) + radius
+            if block.task:
+                marker_width += style.em_mm * .55 + 1.5
+            cells += max(0, ceil(marker_width / grid.cell_width) - flow.grid_list_indent)
+        return cells * grid.cell_width
 
     def rewrap(block,lines,metrics,pos,indent):
         """Reflow unconsumed measured boxes, never truncate or reparse Markdown."""
@@ -570,7 +597,8 @@ def layout_markdown(
                 diagnostics.extend(issues)
         if grid and grid.cell_width and block.node.kind != 'math_block':
             from .cell_lines import cell_lines
-            tail = cell_lines(remaining, grid, width, style.stroke_width_mm, cancelled)
+            tail = cell_lines(remaining, grid, width, style.stroke_width_mm, cancelled,
+                              first_indent=block.cell_first_indent if pos == 0 else 0)
             sizes = []
             for line in tail:
                 height = max([grid.cell_height] + [b.ascent + b.descent for b in line if b.math])
@@ -671,7 +699,7 @@ def layout_markdown(
                 or ink[3] > region_bottom + 1e-9
             ):
                 diagnostics.append(
-                    Diagnostic("ink-overflow", "Ink exceeds the content area", o.span)
+                    Diagnostic("ink-overflow", "笔迹超出正文区域", o.span)
                 )
             for stroke in glyph.strokes:
                 ops[-1].append(
@@ -749,6 +777,7 @@ def layout_markdown(
             checkpoints.append(state)
         block, lines, metrics, indent, prefix = measured[block_index]
         original_indent = indent
+        indent = frame_indent(block, original_indent, prefix)
         if block.node.kind in FLOW_BREAK_KINDS:
             # Page controls skip remaining frames on this physical page. Empty
             # pages and trailing controls do not create spurious blank output.
@@ -816,7 +845,7 @@ def layout_markdown(
                 diagnostics.append(
                     Diagnostic(
                         "image-height-overflow",
-                        "Image and caption exceed the empty page region",
+                        "图片与图题超出空白页面的可用区域",
                         block.node.span,
                     )
                 )
@@ -924,7 +953,7 @@ def layout_markdown(
                 caption_y += height
                 line_index += 1
             for depth in range(block.quote_depth):
-                qx = region_left + depth * flow.quote_indent_mm + radius
+                qx = region_left + depth * (grid.cell_width * flow.grid_quote_indent if grid and grid.cell_width else flow.quote_indent_mm) + radius
                 ops[-1].append(
                     PaintOp(
                         f"{block.node.node_id}:quote:{depth}",
@@ -981,7 +1010,7 @@ def layout_markdown(
                     cancelled=cancelled,
                 )
                 for depth in range(block.quote_depth):
-                    qx = region_left + depth * flow.quote_indent_mm + radius
+                    qx = region_left + depth * (grid.cell_width * flow.grid_quote_indent if grid and grid.cell_width else flow.quote_indent_mm) + radius
                     ops[-1].append(
                         PaintOp(
                             f"{block.node.node_id}:quote:{depth}:{len(fragments)}",
@@ -994,9 +1023,6 @@ def layout_markdown(
             previous_heading_page = None
             continue
         pos = 0
-        minimum_height = (flow.code.line_height_mm if block.node.kind in {'fence', 'code_block'}
-                          else style.line_height_mm * block.scale)
-        padding = flow.paragraph_gap_mm / 2 if block.node.kind == "math_block" else 0
         while pos < len(lines):
             check_cancel(cancelled)
             line_bottom = grid.line_bottom if grid and align_baseline else region_bottom
@@ -1004,45 +1030,35 @@ def layout_markdown(
                 seek_fit(0, metrics[pos][2])
                 continue
             if _regions and not block.rule:
-                indent = (ceil(original_indent / grid.cell_width - 1e-9) * grid.cell_width
-                          if grid and grid.cell_width else original_indent)
+                indent = frame_indent(block, original_indent, prefix)
                 lines,metrics=rewrap(block,lines,metrics,pos,indent)
-                required_width=sum(b.advance for b in lines[pos])+indent+(block.first_indent if pos==0 and not (grid and grid.cell_width) else 0)
-                end = line_geometry(y, metrics[pos], align_baseline=align_baseline, padding=padding,
+                first_indent = block.cell_first_indent * grid.cell_width if grid and grid.cell_width else block.first_indent
+                required_width = sum(b.advance for b in lines[pos]) + indent + (first_indent if pos == 0 else 0)
+                end = line_geometry(y, metrics[pos], align_baseline=align_baseline,
                                     previous=previous_grid_line)[1]
                 if required_width > content_width + 1e-8 or end > line_bottom + 1e-8:
                     empty_end = line_geometry(
-                        region_top, metrics[pos], align_baseline=align_baseline, padding=padding
+                        region_top, metrics[pos], align_baseline=align_baseline
                     )[1]
                     if y > region_top and required_width <= content_width + 1e-8 and empty_end <= line_bottom + 1e-8:
                         new_page()
                     else:
                         seek_fit(required_width, metrics[pos][2],
-                                 line=metrics[pos] if align_baseline else None, padding=padding)
+                                 line=metrics[pos] if align_baseline else None, grid_height=sum(metrics[pos][:2]))
                     continue
             count, candidate_start = 0, y
             candidate_previous = previous_grid_line
             while pos + count < len(lines):
                 candidate_baseline, candidate_bottom = line_geometry(
-                    candidate_start, metrics[pos + count], align_baseline=align_baseline, padding=padding,
+                    candidate_start, metrics[pos + count], align_baseline=align_baseline,
                     previous=candidate_previous,
                 )
                 if candidate_bottom > line_bottom + 1e-9:
                     break
                 candidate_start = candidate_bottom
                 if grid and align_baseline:
-                    candidate_previous = (candidate_baseline, minimum_height)
+                    candidate_previous = candidate_baseline
                 count += 1
-            remaining = len(lines) - pos
-            if (
-                not _regions
-                and remaining - count == 1
-                and count >= 2
-                and y > region_top
-                and sum(m[2] for m in metrics[pos:]) <= content_height
-            ):
-                new_page()
-                continue
             if count == 0 and (
                 y > region_top
                 or (
@@ -1053,18 +1069,6 @@ def layout_markdown(
             ):
                 new_page()
                 continue
-            # At least two body lines on either side of a page boundary when feasible.
-            if (
-                not _regions
-                and count == 1
-                and remaining > 1
-                and y > region_top
-                and sum(m[2] for m in metrics[pos : pos + 2]) <= content_height
-            ):
-                new_page()
-                continue
-            if remaining - count == 1 and count > 2 and not (grid and grid.cell_width):
-                count -= 1
             if count == 0 and grid:
                 _regions.stop("正文行无法放入纸张行格，排版已停止。")
             if count == 0:
@@ -1073,17 +1077,17 @@ def layout_markdown(
                 line = lines[local]
                 ascent, descent, height = metrics[local]
                 baseline, end = line_geometry(
-                    y, metrics[local], align_baseline=align_baseline, padding=padding,
+                    y, metrics[local], align_baseline=align_baseline,
                     previous=previous_grid_line,
                 )
-                if not (grid and align_baseline) and height > region_bottom - region_top + 1e-9:
+                if not grid and height > region_bottom - region_top + 1e-9:
                     diagnostics.append(
                         Diagnostic(
-                            "line-height-overflow", "Line exceeds empty page", block.node.span
+                            "line-height-overflow", "整行超出空白页面的可用高度", block.node.span
                         )
                     )
                 cells = grid and grid.cell_width and align_baseline
-                first_indent = block.first_indent if local == 0 and not cells else 0
+                first_indent = (block.cell_first_indent * grid.cell_width if cells else block.first_indent) if local == 0 else 0
                 line_width = sum(b.advance for b in line)
                 if line_width > content_width - indent - first_indent + 1e-9:
                     code_line = block.node.kind in {"fence", "code_block"}
@@ -1097,7 +1101,7 @@ def layout_markdown(
                     diagnostics.append(
                         Diagnostic(
                             "code-line-width-overflow" if code_line else "line-width-overflow",
-                            "Unbreakable run exceeds line",
+                            "无法拆分的内容超出一行宽度",
                             span,
                         )
                     )
@@ -1113,19 +1117,20 @@ def layout_markdown(
                     diagnostics.append(
                         Diagnostic(
                             "forbidden-line-boundary",
-                            "Punctuation at forbidden boundary",
+                            "标点出现在不允许的换行位置",
                             block.node.span,
                         )
                     )
                 x = region_left + indent + first_indent
-                if block.paragraph_align in {"center", "right"}:
+                alignment = block.cell_align if cells else block.paragraph_align
+                if alignment in {"center", "right"}:
                     trailing = len(line)
                     while trailing and line[trailing - 1].status in {"space", "line-break", "break-hint"}:
                         trailing -= 1
                     used = line_width - sum(box.advance for box in line[trailing:])
                     line = [*line[:trailing], *(replace(box, advance=0) for box in line[trailing:])]
-                    spare = max(0, content_width - indent - used)
-                    offset = spare / 2 if block.paragraph_align == "center" else spare
+                    spare = max(0, content_width - indent - first_indent - used)
+                    offset = spare / 2 if alignment == "center" else spare
                     x += int(offset / grid.cell_width + 1e-9) * grid.cell_width if cells else offset
                 if local in code_continuations.get(block.node.node_id, ()):
                     cy = baseline - flow.code.em_mm * 0.35
@@ -1265,7 +1270,7 @@ def layout_markdown(
                         )
                     )
                 for depth in range(block.quote_depth):
-                    qx = region_left + depth * flow.quote_indent_mm + radius
+                    qx = region_left + depth * (grid.cell_width * flow.grid_quote_indent if grid and grid.cell_width else flow.quote_indent_mm) + radius
                     ops[-1].append(
                         PaintOp(
                             f"{block.node.node_id}:quote:{depth}:{line_index}",
@@ -1275,10 +1280,12 @@ def layout_markdown(
                     )
                 y = end
                 if grid and align_baseline:
-                    previous_grid_line = (baseline, minimum_height)
+                    previous_grid_line = baseline
                 line_index += 1
             pos += count
             if pos < len(lines):
+                if _regions and lines[pos]:
+                    _regions.span = lines[pos][0].run.occurrence.span
                 new_page()
         previous_heading_page = len(fragments) - 1 if block.keep_next else None
     if prepared and not suffix_reused:
