@@ -1,14 +1,81 @@
 """Guided commissioning of one connected plotter."""
 from dataclasses import replace
+import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..plotter.grbl import MAX_Z_FEED, PenDrive, Z_TOLERANCE_MM, manual_z_feed
-from .position_nudge import PositionNudge
+from ..plotter.grbl import PenDrive, Z_TOLERANCE_MM, manual_z_feed
+from .position_nudge import PositionNudge, ZFeedSpinBox
 
 from ..plotter.physical import WorkArea
 from ..settings_pages import label, scroll_page
 from .machine_panel import field, pair_widget
+
+
+def guidance_animation_enabled():
+    if sys.platform != "win32":
+        return True
+    from ctypes import byref, windll
+    from ctypes.wintypes import BOOL
+
+    enabled = BOOL(True)
+    windll.user32.SystemParametersInfoW(0x1042, 0, byref(enabled), 0)  # SPI_GETCLIENTAREAANIMATION
+    return bool(enabled.value)
+
+
+class GuidancePulse(QtWidgets.QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.target = None
+        self.brightness = 1.
+        self.animate = guidance_animation_enabled()
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.fade = QtCore.QVariantAnimation(self, duration=1700, loopCount=-1)
+        self.fade.setStartValue(0.)
+        self.fade.setKeyValueAt(.5, 1.)
+        self.fade.setEndValue(0.)
+        self.fade.setEasingCurve(QtCore.QEasingCurve.Type.InOutSine)
+        self.fade.valueChanged.connect(self.repaint_border)
+        self.hide()
+
+    def point_at(self, button):
+        if button is self.target:
+            return
+        self.fade.stop()
+        self.hide()
+        if self.target is not None:
+            self.target.removeEventFilter(self)
+        self.target = button
+        if button is not None:
+            self.setParent(button)
+            button.installEventFilter(self)
+            self.repaint_border(1.)
+            self.show()
+            self.raise_()
+            if self.animate:
+                self.fade.start()
+
+    def eventFilter(self, watched, event):
+        if watched is self.target and event.type() == QtCore.QEvent.Type.Resize:
+            self.setGeometry(watched.rect())
+        return super().eventFilter(watched, event)
+
+    def repaint_border(self, brightness):
+        self.brightness = brightness
+        if self.target is not None:
+            self.setGeometry(self.target.rect())
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#006c9e"), 3.))
+        painter.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(2, 2, -2, -2), 5, 5)
+        accent = QtGui.QColor("#6bddff")
+        accent.setAlphaF(.25 + .75 * self.brightness)
+        painter.setPen(QtGui.QPen(accent, 1.5))
+        painter.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(2, 2, -2, -2), 5, 5)
 
 
 class InitializationDialog(QtWidgets.QDialog):
@@ -54,11 +121,7 @@ class InitializationDialog(QtWidgets.QDialog):
         for step in (.1, .5, 1.):
             self.z_step.addItem(f"{step:g} mm", step)
         right.addWidget(pair_widget((label("升降步长"), self.z_step)))
-        self.z_feed = QtWidgets.QSpinBox()
-        self.z_feed.setRange(59, MAX_Z_FEED)
-        self.z_feed.setSpecialValueText("自动")
-        self.z_feed.setSuffix(" mm/min")
-        self.z_feed.setAccessibleName("Z 轴速度")
+        self.z_feed = ZFeedSpinBox()
         self.z_feed.setValue(panel.profile.writing_z_feed or self.z_feed.minimum())
         right.addWidget(pair_widget((label("Z 轴速度"), self.z_feed)))
         self.z_feed.valueChanged.connect(self.change_z_feed)
@@ -151,6 +214,7 @@ class InitializationDialog(QtWidgets.QDialog):
         self.advance.setProperty("inkRole", "primary")
         self.back = panel.button("上一步", self.previous)
         layout.addWidget(pair_widget((self.stop, self.back, self.cancel, self.advance)))
+        self.guidance = GuidancePulse(self)
         panel.worker.succeeded.connect(self.trial_finished)
         panel.machine_state.connect(self.refresh)
         panel.machine_error.connect(self.show_error)
@@ -230,11 +294,10 @@ class InitializationDialog(QtWidgets.QDialog):
             feed = self.nudge.feed.currentData()
             self.panel.setup_profile = replace(self.panel.setup_profile, feed=feed)
 
-    def change_z_feed(self, value):
+    def change_z_feed(self, _value):
         profile = self.panel.setup_profile
         if profile is not None:
-            speed = None if value == self.z_feed.minimum() else value
-            self.panel.setup_profile = replace(profile, writing_z_feed=speed)
+            self.panel.setup_profile = replace(profile, writing_z_feed=self.z_feed.speed())
 
     def move_z(self, value, *, relative=False, observe=False):
         # The direction in this wizard may differ from the saved profile.
@@ -493,13 +556,10 @@ class InitializationDialog(QtWidgets.QDialog):
             else:
                 unlocked = True
             button.setEnabled(available and unlocked)
-            active = guiding and vector == ((1, 0), (0, 1), (0, 0))[self.axis]
-            button.setStyleSheet("border: 2px solid #258ac7" if active else "")
         can_test_lift = available and (heights or guiding and self.axis == 2)
         self.z_step.setEnabled(can_test_lift)
-        self.z_feed.setEnabled(can_test_lift)
+        self.z_feed.setEnabled(available)
         self.z_up.setEnabled(can_test_lift)
-        self.z_up.setStyleSheet("border: 2px solid #258ac7" if guiding and self.axis == 2 else "")
         self.z_down.setEnabled(bool(available and heights))
         self.raise_pen.setEnabled(bool(available and not guiding and self.up is not None))
         self.lower_pen.setEnabled(bool(available and not guiding and self.down is not None))
@@ -521,7 +581,7 @@ class InitializationDialog(QtWidgets.QDialog):
                 self.heading.setText(f"1 / 4   核对方向 · {current}")
                 hint = ("先让笔尖离纸，四周留出试动空间。" if self.axis == 0 else "")
                 if self.axis == 2:
-                    hint = "动作不明显时，可在右栏增大「升降步长」。"
+                    hint = "如果只听见声音或看不清动作，可在右栏调整「Z 轴速度」和「升降步长」。"
                 self.instructions.setText(self.fault or hint + f"点右栏的「{current}」，看笔尖实际往哪边动。"
                                           + (" 可以再点一次看清楚。" if self.observed else ""))
                 confirmed = ("确实向右", "确实向下", "确实抬起")[self.axis]
@@ -556,6 +616,23 @@ class InitializationDialog(QtWidgets.QDialog):
         self.cancel.setEnabled(idle)
         self.stop.setEnabled(panel.is_moving and panel.stop_button.isEnabled())
         self.back.setEnabled(available and not self.direct_height and (not guiding or self.axis > 0))
+        target = self.advance
+        if available:
+            if guiding and not self.observed:
+                target = (self.nudge.buttons[(1, 0)], self.nudge.buttons[(0, 1)], self.z_up)[self.axis]
+            elif heights and not self.advance.isEnabled():
+                target = self.z_down if self.down is None else self.z_up
+            elif calibrating and trial.trial_axes is None and self.trial_button.isEnabled():
+                target = self.trial_button
+        self.guidance.point_at(target if self.isVisible() and idle and target.isEnabled() else None)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
+
+    def hideEvent(self, event):
+        self.guidance.point_at(None)
+        super().hideEvent(event)
 
     def reject(self):
         if self.panel.busy is not None:

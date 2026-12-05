@@ -77,7 +77,8 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves)
         before = len(controller.commands)
         assert w.nudge.isVisible() and not w.trial_button.isVisible()
         assert not w.nudge.buttons[(0, 1)].isEnabled() and not w.lower_pen.isEnabled()
-        assert not w.z_step.isEnabled() and not w.z_feed.isEnabled()
+        assert not w.z_step.isEnabled() and w.z_feed.isEnabled() != startup_moves
+        assert w.guidance.target is (w.advance if startup_moves else w.nudge.buttons[(1, 0)])
         assert w.advance.isEnabled() == startup_moves
         def act(button):
             assert button.isEnabled(), (button.text(), w.instructions.text(), panel.report.text())
@@ -89,7 +90,10 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves)
             assert not w.z_up.isEnabled()
             act(w.advance)
             assert set(controller.commands[before:]) <= {b"?"}
+            assert w.z_feed.isEnabled()
+            w.z_feed.setValue(10000)
         act(w.nudge.buttons[(1, 0)])
+        assert w.guidance.target is w.advance
         assert controller.commands[before:].count(b"$J=G91 G21 X1 F60\n") == 1
         assert panel.profile.control_evidence is None
         act(w.advance)
@@ -98,12 +102,11 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves)
         assert not w.advance.isEnabled()
         act(w.nudge.buttons[(0, 1)])
         assert controller.position[1] == origin[1]
-        assert not w.z_step.isEnabled() and not w.z_feed.isEnabled()
+        assert not w.z_step.isEnabled() and w.z_feed.isEnabled()
         act(w.advance)
         assert w.z_step.isEnabled() and w.z_feed.isEnabled() and not w.z_down.isEnabled()
-        assert w.z_feed.text() == "自动"
-        if startup_moves:
-            w.z_feed.setValue(10000)
+        assert w.z_feed.speed() == (10000 if startup_moves else None)
+        assert w.guidance.target is w.z_up
         assert w.z_step.currentData() == .1
         step = .5 if startup_moves else 1.
         w.z_step.setCurrentIndex(w.z_step.findData(step))

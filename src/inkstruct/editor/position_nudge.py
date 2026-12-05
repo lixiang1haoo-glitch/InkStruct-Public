@@ -7,6 +7,21 @@ STEP_PRESETS = (.1, .5, 1, 2, 5, 10, 20, 50, 100)
 FEED_PRESETS = (200, 500, 1000, 2000, 2500, 3500, 5000)
 
 
+class ZFeedSpinBox(QtWidgets.QSpinBox):
+    def __init__(self):
+        super().__init__()
+        from ..plotter.grbl import MAX_Z_FEED
+
+        self.setRange(59, MAX_Z_FEED)
+        self.setSpecialValueText("自动")
+        self.setSuffix(" mm/min")
+        self.setAccessibleName("Z 轴速度")
+        self.setToolTip("设置这台写字机的升降笔进给速度。")
+
+    def speed(self):
+        return None if self.value() == self.minimum() else self.value()
+
+
 class DirectionButton(QtWidgets.QToolButton):
     def __init__(self, title, angle):
         super().__init__()

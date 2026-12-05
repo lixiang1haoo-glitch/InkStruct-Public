@@ -215,6 +215,7 @@ class MotionControl:
     requested_height: float | None = None
     accepting_manual: bool = True
     drive: PenDrive = PenDrive()
+    z_feed: int | None = None
     manual_reference_lost: bool = False
     preview_report: tuple | None = None
 
@@ -334,7 +335,9 @@ class GrblLink:
         self.packet_bytes = 120
 
     def send(self, text: str):
-        data = text.encode("ascii")
+        self.send_bytes(text.encode("ascii"))
+
+    def send_bytes(self, data: bytes):
         if self.trace:
             self.trace.record("TX", data)
         self.serial.write(data)
@@ -697,7 +700,7 @@ class GrblLink:
 
     def pen(self, height, control, feed=None):
         if feed is None:
-            feed = manual_z_feed(self.drive.positive)
+            feed = (control.z_feed if control is not None else None) or manual_z_feed(self.drive.positive)
         try:
             self.command(f"G1 Z{height:g} F{feed}", control)
         except CommandRejected as error:

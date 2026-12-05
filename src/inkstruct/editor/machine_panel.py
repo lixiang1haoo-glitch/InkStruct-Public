@@ -649,7 +649,7 @@ class MachinePanel(QtWidgets.QWidget):
         evidence = self.worker.measured_control
         if not self.needs_control_probe or self.busy or evidence is None:
             raise ValueError("请先完成本次连接的检测。")
-        profile = self.profile
+        profile = self.control_profile
         previous = profile.control_evidence
         old_scale = previous.measured_scale if previous else evidence.declared_scale
         if (old_scale != evidence.measured_scale or
@@ -1382,11 +1382,11 @@ class MachinePanel(QtWidgets.QWidget):
             self.communication.record("操作被拦截", f"{kind} · 当前操作 {self.busy} · 窗口关闭中 {self.closing}")
             return False
         retained = getattr(self.worker, "retained_port", None)
-        if retained and kind not in {"connect", "disconnect"}:
+        if retained and kind not in {"connect", "disconnect", "debug-console"}:
             self.communication.record("操作被拦截", f"{kind} · 请先重新读取 {retained} 状态")
             return False
-        motion = kind not in {"startup-rest", "connect", "disconnect", "position-datum", "position-read", "position-height"}
-        if self.startup_pending and kind not in {"connect", "disconnect", "startup-rest"}:
+        motion = kind not in {"startup-rest", "connect", "disconnect", "position-datum", "position-read", "position-height", "debug-console"}
+        if self.startup_pending and kind not in {"connect", "disconnect", "startup-rest", "debug-console"}:
             self.message("请在设备管理或初始化向导确认开机动作已结束。", error=True)
             return False
         trial = self.dock_trial
@@ -1476,6 +1476,8 @@ class MachinePanel(QtWidgets.QWidget):
         if kind == "connect":
             args = (*args, self.control_profile.pen_drive, self.control_profile.control_evidence,
                     bool(self.profile.datum and self.profile.datum.boot_mode == "moving"))
+        if hasattr(self.worker, "z_feed"):
+            self.worker.z_feed = self.control_profile.writing_z_feed if self.control_profile else None
         if not self.worker.submit(kind, *args):
             if kind == "connect" and not retained:
                 self.release_session_lock()
@@ -1854,7 +1856,12 @@ class MachinePanel(QtWidgets.QWidget):
                    "return": "笔尖已抬起并到达目标位置。",
                    "page-return": "本页已写完，笔尖已抬起并回停靠点，可以取纸。",
                    "pen": "设备回报已到达抬笔高度。" if self.pen_raised else "设备回报已到达落笔高度。",
-                   "axis-trial": "X/Y 试画完成。设备已抬笔。"}.get(kind, "已记录位置。")
+                   "axis-trial": "X/Y 试画完成。设备已抬笔。",
+                   "debug-console": "已退出高级调试。"}.get(kind, "已记录位置。")
+        if kind == "debug-console" and self.worker.control.manual_reference_lost:
+            self.dock_trial = None
+            self.invalidate_datum()
+            message += " 自定义指令可能更改位置或坐标，请恢复停靠点。"
         if kind == "startup-rest":
             self.startup_pending = False
             message = "开机动作已结束。请核对笔尖的实际位置。"

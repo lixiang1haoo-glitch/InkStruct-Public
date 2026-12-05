@@ -68,7 +68,7 @@ def test_stop_from_sidebar(tmp_path, monkeypatch, scenario):
         elif scenario == "dock-missed" and cmd.startswith(b"G1 X") and wire.position[:2] == list(dock):
             wire.position[0] += 2.
     try:
-        profile = DeviceProfile("fixture", "测试", "test", pen_drive=drive)
+        profile = DeviceProfile("fixture", "测试", "test", pen_drive=drive, writing_z_feed=9000 if scenario == "com4" else None)
         panel.save_profile(replace(wire.verified_profile(profile),
                                    datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="manual")))
         panel.refresh_ports()
@@ -109,6 +109,8 @@ def test_stop_from_sidebar(tmp_path, monkeypatch, scenario):
             tail = wire.commands[stop:]
             assert tail.count(b"\x18") == 1 and b"~" not in tail
             assert next(c for c in tail if c.startswith(b"G1 ")).startswith(f"G1 Z{drive.up:g} ".encode())
+            if scenario == "com4":
+                assert b"G1 Z2 F9000\n" in tail
             assert not any(c.startswith(b"G1 G90 Z") for c in tail)
         if scenario != "dry":
             completed, uncertain = panel.journal.read()

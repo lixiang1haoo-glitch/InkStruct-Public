@@ -9,6 +9,8 @@ from ..plotter.grbl import PenDrive
 from ..plotter.physical import WorkArea
 from ..plotter.profiles import DeviceProfile
 from ..settings_pages import label, scroll_page
+from .machine_diagnostics import DiagnosticDialog
+from .position_nudge import ZFeedSpinBox
 
 class LogExport(QtCore.QObject):
     finished = QtCore.Signal(str)
@@ -59,7 +61,7 @@ class AddDeviceDialog(QtWidgets.QDialog):
         with QtCore.QSignalBlocker(self.ports):
             self.ports.clear()
             groups = {}
-            for key in ("已识别的写字机", "待识别设备", "其他串口"):
+            for key in ("已识别的写字机", "待识别设备", "蓝牙串口", "其他串口"):
                 group = QtWidgets.QTreeWidgetItem(self.ports, [key])
                 group.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled)
                 groups[key] = group
@@ -91,7 +93,10 @@ class AddDeviceDialog(QtWidgets.QDialog):
         if self.selection and self.selection[2] != "其他串口":
             known = self.selection[2] == "已识别的写字机"
             name = "炽写 N1" if known else "写字机 " + self.selection[0]
-            self.hint.setText("连接时核对设备。" if known else "请确认此串口连接的是写字机，连接时将核对协议。")
+            if self.selection[2] == "蓝牙串口":
+                self.hint.setText("请选择 Windows 中该写字机对应的出站蓝牙 COM 口。连接时将核对协议。")
+            else:
+                self.hint.setText("连接时核对设备。" if known else "请确认此串口连接的是写字机，连接时将核对协议。")
         else:
             self.hint.setText("请选择写字机或待识别设备。" if self.panel.port_records else "未发现串口。连接设备后点击「刷新」。")
         self.name.setPlaceholderText(name)
@@ -100,12 +105,12 @@ class AddDeviceDialog(QtWidgets.QDialog):
     def update_button(self):
         button = self.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
         button.setEnabled(bool(self.selection and self.selection[2] != "其他串口"))
-        button.setText("添加待识别设备" if self.selection and self.selection[2] == "待识别设备" else "添加")
+        button.setText("添加待识别设备" if self.selection and self.selection[2] in {"待识别设备", "蓝牙串口"} else "添加")
 
     def profile(self):
         port, serial, category = self.selection
         profile = DeviceProfile.create(self.name.text().strip() or self.name.placeholderText(), port, serial)
-        return replace(profile, pen_drive=PenDrive(positive=category == "待识别设备"))
+        return replace(profile, pen_drive=PenDrive(positive=category in {"待识别设备", "蓝牙串口"}))
 
 
 class DeviceDialog(QtWidgets.QDialog):
@@ -115,6 +120,8 @@ class DeviceDialog(QtWidgets.QDialog):
 
         self.panel = panel
         self.range_context = None
+        self.speed_context = None
+        self.diagnostics = None
         self.setWindowTitle("写字机设备管理")
         self.resize(850, 680)
         col = QtWidgets.QVBoxLayout(self)
@@ -134,6 +141,7 @@ class DeviceDialog(QtWidgets.QDialog):
         rail.addWidget(pair_widget((self.rename_button, self.remove_button)))
         self.link = panel.button("连接", self.toggle_connection)
         rail.addWidget(self.link)
+        rail.addWidget(panel.button("通信与高级调试…", self.open_diagnostics))
         self.export_log = panel.button("导出通信日志…", self.choose_log)
         rail.addWidget(self.export_log)
 
@@ -171,6 +179,11 @@ class DeviceDialog(QtWidgets.QDialog):
         self.datum_reset = panel.button("重新恢复位置", panel.invalidate_datum)
         locate.addWidget(pair_widget((self.datum_park, self.datum_reset)))
         options.addWidget(locating)
+        motion = QtWidgets.QGroupBox("升降笔设置")
+        speeds = QtWidgets.QFormLayout(motion)
+        self.z_feed = ZFeedSpinBox()
+        speeds.addRow("Z 轴速度", self.z_feed)
+        options.addWidget(motion)
         protocol = QtWidgets.QGroupBox("设备回报格式")
         fields = QtWidgets.QFormLayout(protocol)
         self.z_axis = QtWidgets.QComboBox()
@@ -284,6 +297,10 @@ class DeviceDialog(QtWidgets.QDialog):
         retained = bool(getattr(self.panel.worker, "retained_port", None))
         idle = self.panel.busy is None
         profile = self.panel.profile
+        speed_context = (profile.id, profile.writing_z_feed) if profile else (None, None)
+        if self.speed_context != speed_context:
+            self.speed_context = speed_context
+            self.z_feed.setValue(speed_context[1] or self.z_feed.minimum())
         trial = self.panel.dock_trial
         datum = profile.datum if profile and profile.datum and profile.datum.boot_mode else None
         located = self.panel.datum_located
@@ -405,6 +422,17 @@ class DeviceDialog(QtWidgets.QDialog):
         self.error.setText("日志包含串口收发和运动坐标，可在分享前查看。")
         chooser.show()
 
+    def open_diagnostics(self):
+        if self.diagnostics is None:
+            self.diagnostics = DiagnosticDialog(self)
+            self.diagnostics.finished.connect(self.diagnostics_closed)
+        self.diagnostics.show()
+        self.diagnostics.raise_()
+        self.diagnostics.activateWindow()
+
+    def diagnostics_closed(self):
+        self.diagnostics = None
+
     def save_log(self, path):
         panel = self.panel
         log = panel.communication
@@ -434,7 +462,7 @@ class DeviceDialog(QtWidgets.QDialog):
             old = self.panel.profile
             enabled = self.use_range.isChecked()
             drive = replace(old.pen_drive, last_axis=bool(self.z_axis.currentIndex()))
-            profile = replace(old, limit_area_enabled=enabled, pen_drive=drive)
+            profile = replace(old, limit_area_enabled=enabled, pen_drive=drive, writing_z_feed=self.z_feed.speed())
             connected_frame = self.panel.connection_id is not None and (not old.datum or self.panel.datum_located)
             edited = tuple(spin.value() for spin in self.bounds) != self.original_bounds
             entering = enabled and not old.limit_area_enabled
@@ -457,6 +485,8 @@ class DeviceDialog(QtWidgets.QDialog):
         self.panel.submit("device-jog", profile.axes.map(x, y), self.panel.confirmed_area, profile.feed)
 
     def reject(self):
+        if self.diagnostics is not None and self.diagnostics.active:
+            self.diagnostics.reject()
         if not self.panel.closing and self.panel.is_moving:
             self.error.setText("请先完成或停止设备运动。")
             return

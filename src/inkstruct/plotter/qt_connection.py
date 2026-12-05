@@ -23,8 +23,9 @@ def port_category(info):
     if ids == (0x28E9, 0x018A):
         return "已识别的写字机"
     description = info.description().strip().casefold()
-    if not any(ids) and (description in {"通信端口", "通讯端口", "communications port"}
-                         or "bluetooth" in description or "蓝牙" in description):
+    if not any(ids) and ("bluetooth" in description or "蓝牙" in description):
+        return "蓝牙串口"
+    if not any(ids) and description in {"通信端口", "通讯端口", "communications port"}:
         return "其他串口"
     return "待识别设备"
 
@@ -113,6 +114,8 @@ class N1Worker(QtCore.QThread):
         self.measured_control = None
         self.pen_observed = None
         self.requests = Queue()
+        self.diagnostic_requests = Queue()
+        self.z_feed = None
         self.jog_fault_path = None
         self.startup_guarded = False
         self.startup_anchor = None
@@ -126,9 +129,52 @@ class N1Worker(QtCore.QThread):
     def submit(self, kind, *arguments):
         if self.closing:
             return False
-        self.control = MotionControl(drive=self.drive)
+        self.control = MotionControl(drive=self.drive, z_feed=self.z_feed)
         self.requests.put((kind, arguments, self.control))
         return True
+
+    def diagnostic_session(self, link, control):
+        """Exchange raw data on the existing serial handle until the console closes."""
+        readonly = {b"?", b"$$", b"$I", b"$G", b"$#", b"$N", b"$"}
+        reread_settings = False
+        while not control.stop_requested.is_set():
+            try:
+                data = self.diagnostic_requests.get_nowait()
+            except Empty:
+                data = b""
+            if data is None:
+                break
+            if data:
+                lines = [line.strip().upper() for line in data.splitlines() if line.strip()]
+                if any(line not in readonly for line in lines):
+                    control.manual_reference_lost = True
+                    link.referenced_idle_xy = None
+                # A settings write can change units, scaling, or pin mapping.
+                # Refresh negotiation before the regular controls can use the link again.
+                reread_settings |= b"\x18" in data or any(line.startswith(b"$") and b"=" in line for line in lines)
+                link.send_bytes(data)
+            line = link.serial.readline(.04)
+            if line and not getattr(link.serial, "trace_raw", False):
+                self.trace.record("RX", line)
+        if control.stop_requested.is_set() or self.retained_port:
+            return None
+        if reread_settings:
+            raise MachineError("调试期间已发送固件设置或复位命令，请重新读取设备设置。")
+        link.responses.clear()
+        if control.manual_reference_lost:
+            link.native_offset = None
+        state = link.startup_idle(link.status(control), control) if control.manual_reference_lost else link.require_idle(control)
+        if state.offset is None and control.manual_reference_lost:
+            deadline = monotonic() + 3.
+            while state.offset is None and monotonic() < deadline:
+                state = link.status(control)
+            if state.offset is None:
+                raise MachineError("调试结束后设备未确认工作坐标偏置。")
+        if state.position is None:
+            raise MachineError("调试结束后设备未报告有效坐标。")
+        state = link.verify_rest(control, state)
+        link.responses.clear()
+        return state
 
     def accept_control(self, evidence):
         self.requests.put(("accept-control", (evidence,), None))
@@ -214,11 +260,11 @@ class N1Worker(QtCore.QThread):
                 if link is not None:
                     link.preview_observer = control.observe_for_preview
                 try:
-                    if self.observe_first_idle and kind not in {"connect", "disconnect", "startup-rest"} and not kind.startswith("position"):
+                    if self.observe_first_idle and kind not in {"connect", "disconnect", "startup-rest", "debug-console"} and not kind.startswith("position"):
                         self.observe_first_idle = False
                         self.startup_anchor = None
                     if (link and self.startup_guarded and not self.retained_port
-                            and kind not in {"connect", "disconnect", "startup-rest"}):
+                            and kind not in {"connect", "disconnect", "startup-rest", "debug-console"}):
                         if self.startup_anchor is None:
                             raise ValueError("请先确认开机自检和移动已结束。")
                         self.check_startup_anchor(link, control)
@@ -281,6 +327,11 @@ class N1Worker(QtCore.QThread):
                         self.startup_guarded = False
                         link = result = None
                         self.retained_port = None
+                    elif kind == "debug-console":
+                        result = self.diagnostic_session(link, control)
+                        if control.manual_reference_lost:
+                            self.startup_anchor = None
+                            self.observe_first_idle = self.startup_guarded = False
                     elif self.retained_port:
                         raise ValueError("请先重新读取设备状态。")
                     elif kind == "startup-rest":
@@ -384,7 +435,7 @@ class N1Worker(QtCore.QThread):
                         except PageStopped as stop:
                             # The page cancellation stays latched. The return is a new,
                             # independently stoppable motion on the same serial session.
-                            control = MotionControl(drive=self.drive, returning_after_stop=True)
+                            control = MotionControl(drive=self.drive, z_feed=control.z_feed, returning_after_stop=True)
                             self.control = control
                             if self.closing:
                                 raise Stopped("设备正在关闭。")
@@ -403,7 +454,7 @@ class N1Worker(QtCore.QThread):
                                                   " 已原地抬笔。请核对停靠点和工作范围。")
                     else:
                         raise ValueError(f"无法识别的设备操作：{kind}")
-                    if link is not None:
+                    if link is not None and kind != "debug-console":
                         while not control.finish_unless_paused():
                             result = link.manual_at_rest(result, control)
                         link.motion_active = False
@@ -465,6 +516,9 @@ class N1Worker(QtCore.QThread):
                     self.trace.record("处理结果", detail)
                     self.failed.emit(kind, detail, session_lost)
                 finally:
+                    if kind == "debug-console":
+                        while not self.diagnostic_requests.empty():
+                            self.diagnostic_requests.get_nowait()
                     self.trace.end()
         finally:
             if link is not None:

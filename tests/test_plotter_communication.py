@@ -165,7 +165,7 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
     panel = MachinePanel(None, ports=lambda: [port],
                          worker_factory=lambda parent: N1Worker(parent, serial_factory=lambda _: serial))
     panel.set_workspace(tmp_path)
-    panel.save_profile(replace(device(), pen_drive=PenDrive(True), writing_z_feed=2340))
+    panel.save_profile(replace(device(), pen_drive=PenDrive(True)))
     panel.confirm = lambda *_: True
     panel.show()
     def wait(predicate):
@@ -180,6 +180,7 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
         labels = [button.text() for button in dialog.findChildren(QtWidgets.QPushButton)]
         assert not any("调整升降笔" in text or "笔具试写" in text for text in labels)
         dialog.z_axis.setCurrentIndex(1)
+        dialog.z_feed.setValue(2340)
         dialog.save_button.click()
         assert panel.store.devices()[0].job_z_feed == panel.profile.job_z_feed == 2340
         assert panel.profile.pen_drive == PenDrive(True, True)
@@ -203,6 +204,31 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
         panel.pen_button.click()
         wait(lambda: panel.busy is None)
         assert not panel.pen_height_uncertain and panel.pen_raised
+        dialog.show()
+        dialog.open_diagnostics()
+        console = dialog.diagnostics
+        session = panel.connection_id
+        console.take_control.click()
+        wait(lambda: console.active)
+        assert not panel.submit("jog", (1, 0), None)
+        console.hex_mode.setChecked(True)
+        console.entry.setPlainText("3f")
+        before = len(serial.commands)
+        console.send_entry()
+        wait(lambda: b"?" in serial.commands[before:])
+        console.take_control.click()
+        wait(lambda: panel.busy is None)
+        assert panel.connection_id == session and not serial.closed
+        console.take_control.click()
+        console.hex_mode.setChecked(False)
+        console.entry.setPlainText("G1 G90 Z0 F8750")
+        console.send_entry()
+        wait(lambda: b"G1 G90 Z0 F8750\n" in serial.commands)
+        wait(lambda: "G1 G90 Z0 F8750" in console.trace.toPlainText())
+        assert console.follow.isChecked() and console.trace.textCursor().atEnd()
+        console.reject()
+        wait(lambda: panel.busy is None)
+        assert panel.connection_id != session and not serial.closed
         panel.link_button.click()
         wait(lambda: panel.busy is None and panel.device is None)
         from PySide6.QtTest import QTest

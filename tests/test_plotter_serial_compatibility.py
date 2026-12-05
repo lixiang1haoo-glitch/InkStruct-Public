@@ -134,7 +134,8 @@ def test_connection_waits_for_offset_and_checks_saved_identity(monkeypatch, offs
         assert not any(cmd.startswith(b"G1") for cmd in serial.commands)
 
 
-def test_add_and_refresh_unidentified_port_only_opens_explicit_selection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("description", ["USB serial", "Standard Serial over Bluetooth link"])
+def test_add_and_refresh_unidentified_port_only_opens_explicit_selection(tmp_path, monkeypatch, description):
     from PySide6 import QtWidgets
     from inkstruct.editor.machine_devices import DeviceDialog
     from inkstruct.editor.machine_panel import MachinePanel
@@ -152,11 +153,11 @@ def test_add_and_refresh_unidentified_port_only_opens_explicit_selection(tmp_pat
     def choose(dialog):
         ok = dialog.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
         assert not ok.isEnabled()
-        available.append(SimpleNamespace(portName=lambda: "COM9", description=lambda: "Legacy UART", serialNumber=lambda: ""))
+        available.append(SimpleNamespace(portName=lambda: "COM9", description=lambda: description, serialNumber=lambda: ""))
         next(b for b in dialog.findChildren(QtWidgets.QPushButton) if b.text() == "刷新").click()
         assert not ok.isEnabled()
-        entry = dialog.ports.topLevelItem(1).child(0)
-        assert entry.text(0) == "COM9 · Legacy UART"
+        entry = dialog.ports.topLevelItem(2 if "Bluetooth" in description else 1).child(0)
+        assert entry.text(0) == f"COM9 · {description}"
         dialog.ports.setCurrentItem(entry)
         assert ok.isEnabled() and ok.text() == "添加待识别设备"
         ok.click()
@@ -198,11 +199,11 @@ def test_serial_port_groups_and_refresh_preserve_explicit_choice(tmp_path):
     panel.set_workspace(tmp_path)
     dialog = AddDeviceDialog(panel, panel)
     try:
-        groups = [dialog.ports.topLevelItem(i) for i in range(3)]
-        assert [g.text(0) for g in groups] == ["已识别的写字机", "待识别设备", "其他串口"]
+        groups = [dialog.ports.topLevelItem(i) for i in range(4)]
+        assert [g.text(0) for g in groups] == ["已识别的写字机", "待识别设备", "蓝牙串口", "其他串口"]
         assert dialog.profile().name == "炽写 N1" and dialog.profile().port == "COM3"
         assert (dialog.profile().writing_height, dialog.profile().job_z_feed) == (-1.6, 5000)
-        assert not groups[2].child(0).flags() & QtCore.Qt.ItemFlag.ItemIsEnabled
+        assert not groups[3].child(0).flags() & QtCore.Qt.ItemFlag.ItemIsEnabled
         dialog.ports.setCurrentItem(groups[1].child(0))
         dialog.name.setText("备用机")
         dialog.refresh_ports()
