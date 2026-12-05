@@ -1259,7 +1259,10 @@ def verify_plotter_controls(panel, out):
             assert [pad.step.itemData(i) for i in range(pad.step.count())] == [.1,.5,1,2,5,10,20,50,100]
             assert [pad.feed.itemData(i) for i in range(7)] == [200,500,1000,2000,2500,3500,5000]
             assert not pad.step.isEditable() and not pad.feed.isEditable()
-        assert not dialog.use_range.isChecked()
+        groups = {group.title() for group in dialog.findChildren(QtWidgets.QGroupBox)}
+        assert not groups.intersection({"安全工作范围", "设备回报格式", "升降笔设置"})
+        assert all(button.text() != "保存设备设置" for button in dialog.findChildren(QtWidgets.QPushButton))
+        assert dialog.nudge.feed.accessibleName() == "XY 运动速度" and not dialog.z_feed.keyboardTracking()
     finally:
         dialog.deleteLater()
     with TemporaryDirectory(dir=out) as directory:
@@ -1269,11 +1272,13 @@ def verify_plotter_controls(panel, out):
         datum = replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")
         profile = replace(profile, datum=datum, feed=200)
         store.save(profile)
+        store.save_device_jog_step(profile.id, 2)
         mark = PageAlignment((15, 15))
         store.save_sheet(profile, "sheet", mark.a, (30., 45.), 1)
         reloaded = PlotterProfiles(directory)
         profile, = reloaded.devices()
         assert profile.feed == 200 and not profile.limit_area_enabled
+        assert reloaded.device_jog_step(profile.id) == 2
         record = reloaded.sheet(profile, "sheet")
         assert record["generation"] == profile.datum.id and record["mark"] == [15., 15.]
         assert profile.datum.to_work(record["virtual"], (-4., 2.)) == (26., 47.)

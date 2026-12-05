@@ -263,11 +263,24 @@ class PlotterProfiles:
         if identifier not in data["devices"]:
             raise ValueError("该写字机档案已移除。")
         del data["devices"][identifier]
-        for section in ("paper_marks", "reconnect_positions"):
+        for section in ("paper_marks", "reconnect_positions", "device_jog_steps"):
             data.get(section, {}).pop(identifier, None)
         if data["selected"] == identifier:
             data["selected"] = next(iter(data["devices"]), "")
         atomic_json(self.path, data)
+
+    def device_jog_step(self, identifier):
+        return self.read().get("device_jog_steps", {}).get(identifier, 1)
+
+    @catalog_write
+    def save_device_jog_step(self, identifier, step):
+        data = self.read()
+        if identifier not in data["devices"]:
+            raise ValueError("该写字机档案已移除。")
+        steps = data.setdefault("device_jog_steps", {})
+        if steps.get(identifier, 1) != step:
+            steps[identifier] = step
+            atomic_json(self.path, data)
 
     @catalog_write
     def import_marks(self, profile, marks):

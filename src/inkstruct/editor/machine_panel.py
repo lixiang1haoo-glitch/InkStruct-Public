@@ -17,7 +17,7 @@ from ..plotter.adapters import adapt_page, can_export_with_image_omission
 from ..plotter.export import ROUTING_VERSION
 from ..plotter.communication import CommunicationLog
 from ..plotter.grbl import DEFAULT_WRITE_FEED, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM
-from ..plotter.physical import PaperRegistration, WorkArea, machine_point, position_page
+from ..plotter.physical import PaperRegistration, machine_point, position_page
 from ..plotter.profiles import DeviceDatum, PageAlignment, PlotterProfiles
 from ..plotter.qt_connection import N1Worker, serial_ports
 from ..plotter.schema import PlotPage
@@ -245,8 +245,8 @@ class MachinePanel(QtWidgets.QWidget):
         connect_layout.addWidget(self.position_label)
         self.connection_hint = label(PLOTTER_MOVEMENT_HINT)
         connect_layout.addWidget(self.connection_hint)
-        self.confirm_range_button = self.button("初始化或恢复停靠点…", self.recovery_options)
-        connect_layout.addWidget(self.confirm_range_button)
+        self.initialize_button = self.button("初始化或恢复停靠点…", self.recovery_options)
+        connect_layout.addWidget(self.initialize_button)
         controls.addWidget(self.connection)
 
         writing = QtWidgets.QGroupBox("书写页")
@@ -387,7 +387,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.profiles.append(profile)
         self.reload_profiles()
 
-    def save_profile(self, profile, *, confirm_range=False):
+    def save_profile(self, profile):
         if self.busy is not None:
             raise ValueError("请先完成当前设备操作。")
         if self.device is not None and (not self.profile or self.profile.id != profile.id):
@@ -397,7 +397,6 @@ class MachinePanel(QtWidgets.QWidget):
                 (old.axes != profile.axes or old.serial != profile.serial or
                  (not old.serial and old.port != profile.port))):
             profile = replace(profile, datum=None, area=None, offset=None)
-            confirm_range = False
         if old and old.id == profile.id and (old.serial, old.port) != (profile.serial, profile.port):
             profile = replace(profile, control_evidence=None)
         if old and old.id == profile.id and old.pen_drive != profile.pen_drive:
@@ -410,23 +409,12 @@ class MachinePanel(QtWidgets.QWidget):
         same_coordinates = same_datum or (same_axes and not profile.datum and not old.datum)
         if self.device is not None and (old.serial, old.port) != (profile.serial, profile.port):
             raise ValueError("请断开设备后更改 USB 标识。")
-        if confirm_range and (self.connection_id is None or profile.area is None):
-            raise ValueError("请连接后核对实际工作范围。")
-        if confirm_range:
-            profile = replace(profile, limit_area_enabled=True)
-        if profile.datum and confirm_range:
-            if not same_datum or not self.datum_located:
-                raise ValueError("请先恢复停靠点。")
-            area = profile.datum.to_body_area(profile.area, self.frame)
-            profile = replace(profile, datum=replace(profile.datum, area=area))
         self._persist_profile(profile)
         if not same_datum:
             self.frame = None
             if old and old.datum and self.connection_id:
                 self.connection_id = uuid4().hex
-        retain_area = (same_coordinates and self.confirmed_area is not None and profile.limit_area_enabled
-                       and old.area == profile.area)
-        self.apply_profile(activate=confirm_range or retain_area, keep_alignment=same_coordinates)
+        self.apply_profile(keep_alignment=same_coordinates)
 
     def _persist_profile(self, profile):
         self.store.save(profile)
@@ -464,14 +452,11 @@ class MachinePanel(QtWidgets.QWidget):
             return False
         return True
 
-    def apply_profile(self, *, activate=False, keep_alignment=False):
+    def apply_profile(self, *, keep_alignment=False):
         self.confirmed_area = None
-        if activate and self.profile and self.profile.limit_area_enabled:
-            if self.profile.datum:
-                if self.datum_located and self.profile.datum.area:
-                    self.confirmed_area = self.profile.datum.to_work_area(self.profile.datum.area, self.frame)
-            else:
-                self.confirmed_area = self.profile.area
+        # Old work-coordinate rectangles alone cannot be verified after a restart.
+        if self.datum_located and self.profile.limit_area_enabled and self.profile.datum.area is not None:
+            self.confirmed_area = self.profile.datum.to_work_area(self.profile.datum.area, self.frame)
         self.import_legacy_marks()
         self.show_position()
         if not keep_alignment:
@@ -480,10 +465,6 @@ class MachinePanel(QtWidgets.QWidget):
             self.request_session()
         else:
             self.invalidate_registration()
-
-    @property
-    def range_ready(self):
-        return self.profile is not None and (not self.profile.limit_area_enabled or self.confirmed_area is not None)
 
     @property
     def has_dock(self):
@@ -531,19 +512,23 @@ class MachinePanel(QtWidgets.QWidget):
 
     def begin_dock_trial(self, status):
         point = self._require_datum_reading(status)
+        area = self.confirmed_area
+        if area is not None:
+            area.require(point, "停靠点")
         self.invalidate_datum()
-        self.dock_trial = DockTrial(self.connection_id, point)
+        self.dock_trial = DockTrial(self.connection_id, point, area=area)
         self.refresh_buttons()
 
     def cancel_dock_trial(self):
         self.dock_trial = None
         self.invalidate_datum()
 
-    def initialize_axes(self, axes, area):
+    def initialize_axes(self, axes):
         trial = self.dock_trial
         if not (trial and trial.connection == self.connection_id
                 and trial.trial_axes is not None and self.device and self.pen_raised):
             raise ValueError("请先确认停靠点并完成 X/Y 试画，再保存方向和比例。")
+        area = trial.area
         profile = replace(self.control_profile, axes=axes, datum=None,
                           area=area, offset=self.offset, limit_area_enabled=area is not None)
         observed_startup = getattr(self.worker, "startup_guarded", False)
@@ -566,10 +551,10 @@ class MachinePanel(QtWidgets.QWidget):
         self.temporary = None
         self.registration = self.job = self.inherited_placement = None
         self.worker.restore_idle_reference(self.device.position[:2] if origin is not None else None)
-        self.apply_profile(activate=origin is not None)
+        self.apply_profile()
 
     def park_at_datum(self):
-        if not self.datum_located or not self.range_ready:
+        if not self.datum_located:
             return False
         if self.confirmed_area and not all(
             self.confirmed_area.contains(p) for p in (self.device.position[:2], self.frame)
@@ -1242,8 +1227,6 @@ class MachinePanel(QtWidgets.QWidget):
             return "请连接所选写字机。", None
         if not self.datum_located:
             return "请初始化或恢复停靠点。", None
-        if not self.range_ready:
-            return "请确认本次工作范围。", None
         if not document_ready or self.page_list.currentRow() < 0:
             return "请打开文档并选定要书写的一页。", None
         if self.progress_error:
@@ -1286,7 +1269,7 @@ class MachinePanel(QtWidgets.QWidget):
         canceling = moving and self.worker.control.stop_requested.is_set()
         available = connected and not busy
         positioning = available
-        safe = positioning and self.datum_located and self.range_ready
+        safe = positioning and self.datum_located
         ready = self.current_page_ready()
         document_ready = self.candidate is not None and self.candidate[0] is self.snapshot
         self.refresh_control_sections(retained)
@@ -1299,13 +1282,12 @@ class MachinePanel(QtWidgets.QWidget):
         self.link_button.setEnabled(not busy and
                                     (retained or connected or self.available_port() is not None))
         needs_datum = connected and not self.datum_located
-        self.confirm_range_button.setVisible(bool(connected and (needs_datum or not self.range_ready)))
+        self.initialize_button.setVisible(needs_datum)
         self.connection_hint.setVisible(self.profile is not None)
-        self.confirm_range_button.setText(
-            ("恢复停靠点…" if self.has_dock else "开始初始化…") if needs_datum else "确认工作范围…")
+        self.initialize_button.setText("恢复停靠点…" if self.has_dock else "开始初始化…")
         if self.needs_control_probe:
-            self.confirm_range_button.setText("开始设备识别…")
-        self.confirm_range_button.setEnabled(positioning)
+            self.initialize_button.setText("开始设备识别…")
+        self.initialize_button.setEnabled(positioning)
         self.align_button.setEnabled(bool(ready and available and not self.dock_trial and not self.startup_pending))
         self.align_button.setText("用本页恢复停靠点…" if needs_datum else "设置纸面原点…")
         self.temp_button.setText("取消临时对位" if self.temporary else "临时对位…")
@@ -1416,7 +1398,7 @@ class MachinePanel(QtWidgets.QWidget):
             except ValueError as error:
                 self.message(str(error), error=True)
                 return False
-        area = self.confirmed_area
+        area = trial.area if commissioning else self.confirmed_area
         if kind in {"device-jog", "jog"}:
             if self.profile is None or self.device is None:
                 return False
@@ -1428,27 +1410,10 @@ class MachinePanel(QtWidgets.QWidget):
                     self.message("点动路径超出已确认的工作范围。", error=True)
                     return False
             args = offset, area, feed, area is None
-        elif kind in {"return", "page-return", "axis-trial", "write", "dry"}:
-            if not self.range_ready and not (kind == "axis-trial" and commissioning):
-                self.message("请先确认已启用的工作范围。", error=True)
-                return False
-            if kind == "axis-trial":
-                axes, draft, feed, _ = args
-                self.trial_axes_sent = axes
-                # A draft can narrow a registered device's area. It must not
-                # expand the work area or bypass it by unchecking the field.
-                effective = draft
-                if self.profile.limit_area_enabled and effective is None:
-                    self.message("请核对初始化试画的安全范围。", error=True)
-                    return False
-                if area is not None and draft is not None:
-                    try:
-                        effective = WorkArea(max(area.left, draft.left), max(area.top, draft.top),
-                                             min(area.right, draft.right), min(area.bottom, draft.bottom))
-                    except ValueError:
-                        self.message("试画范围与已确认的工作范围没有重合区域。", error=True)
-                        return False
-                args = axes, effective, feed, area, self.control_profile.writing_height, self.control_profile.job_z_feed
+        elif kind == "axis-trial":
+            axes, feed = args
+            self.trial_axes_sent = axes
+            args = axes, area, feed, area, self.control_profile.writing_height, self.control_profile.job_z_feed
         # Clear any proof left by older versions and lock the profile while connected.
         if kind == "connect" and not retained:
             # Keep the consume/open/close/save sequence exclusive across app
@@ -1519,8 +1484,8 @@ class MachinePanel(QtWidgets.QWidget):
         else:
             self.submit("disconnect")
 
-    def motion_controls(self, move):
-        pad = PositionNudge("抬笔点动", unit="mm", minimum=.1, maximum=100, plotter=True)
+    def motion_controls(self, move, *, z_feed=None):
+        pad = PositionNudge("抬笔点动", unit="mm", minimum=.1, maximum=100, plotter=True, z_feed=z_feed)
         pad.moved.connect(move)
         pad.feed.currentIndexChanged.connect(lambda _: self.change_feed(pad.feed.currentData()))
         return pad
@@ -1530,14 +1495,18 @@ class MachinePanel(QtWidgets.QWidget):
         can_edit = bool(self.profile and self.busy is None and not self.closing)
         pad.show_motion_settings(feed, can_move=can_move and not self.needs_control_probe, can_edit=can_edit)
 
-    def change_feed(self, value):
-        if not self.profile or self.busy or self.closing or self.profile.feed == value:
+    def change_feed(self, value, *, z=False):
+        if not self.profile or self.busy or self.closing:
+            return
+        field = "writing_z_feed" if z else "feed"
+        if getattr(self.profile, field) == value:
             return
         try:
-            self._persist_profile(replace(self.profile, feed=value))
+            self._persist_profile(replace(self.profile, **{field: value}))
             self.update_estimate()
         except (OSError, ValueError) as error:
-            self.message(f"运动速度未能保存。{error}", error=True)
+            axis = "Z 轴" if z else "XY 运动"
+            self.message(f"{axis}速度未能保存。{error}", error=True)
         self.refresh_buttons()
 
     def jog(self, x, y):
@@ -1614,8 +1583,6 @@ class MachinePanel(QtWidgets.QWidget):
     def start_writing(self):
         if self.job is None or not self.pen_raised or not self.current_page_ready():
             return
-        if not self.range_ready:
-            return
         if self.confirmed_area is not None:
             try:
                 self.job.check(self.confirmed_area, self.device.position[:2])
@@ -1668,7 +1635,7 @@ class MachinePanel(QtWidgets.QWidget):
         position = self.device.position[:2]
         local_area = None
         checkbox = None
-        if not self.profile.limit_area_enabled and self.confirmed_area is None:
+        if self.confirmed_area is None:
             local_area = job.clearance_box(position, PIN_INTERIOR_MM, return_target=return_target)
             text += (f"\n\n本页运动范围（含笔间移动及边缘余量），相对当前笔尖："
                      f"\n设备 X 方向 {local_area.left - position[0]:+.1f} 至 {local_area.right - position[0]:+.1f} mm"
@@ -1688,9 +1655,9 @@ class MachinePanel(QtWidgets.QWidget):
     def run_job(self, kind, *, start=0, local_area=None):
         job = self.job
         area = self.confirmed_area
-        if kind == "write" and self.profile and not self.profile.limit_area_enabled and area is None:
+        if kind == "write" and area is None:
             area = local_area
-        if (job is None or not self.range_ready or self.device is None or
+        if (job is None or self.device is None or
                 not self.current_page_ready()):
             return False
         target = self.frame if kind == "write" else None

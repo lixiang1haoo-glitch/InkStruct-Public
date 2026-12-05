@@ -67,7 +67,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves)
 
     def no_trial():
         before = list(controller.commands)
-        assert not panel.submit("axis-trial", panel.profile.axes, None, panel.profile.feed, None)
+        assert not panel.submit("axis-trial", panel.profile.axes, panel.profile.feed)
         assert controller.commands == before
         assert all(b.text() != "试画 X/Y" for b in manager.findChildren(QtWidgets.QPushButton)
                    if b.isVisible())

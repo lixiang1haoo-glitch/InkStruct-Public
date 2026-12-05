@@ -169,7 +169,7 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
         assert panel.capture_position(panel.begin_dock_trial, datum=True)
         wait()
         assert panel.dock_trial.origin == (0, 0) and not panel.datum_located
-        assert panel.submit("axis-trial", panel.profile.axes, None, panel.profile.feed, None)
+        assert panel.submit("axis-trial", panel.profile.axes, panel.profile.feed)
         wait()
         old = panel.store.path.read_bytes()
         def denied(*_args):
@@ -177,9 +177,9 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
         with monkeypatch.context() as m:
             m.setattr(panel.store, "save", denied)
             with pytest.raises(PermissionError):
-                panel.initialize_axes(panel.profile.axes, None)
+                panel.initialize_axes(panel.profile.axes)
         assert not panel.datum_located and panel.store.path.read_bytes() == old
-        panel.initialize_axes(panel.profile.axes, None)
+        panel.initialize_axes(panel.profile.axes)
         assert panel.datum_located and panel.frame == (0, 0)
         assert panel.store.devices()[0].datum.boot_mode == "manual"
         assert not panel.write_button.isEnabled()

@@ -165,7 +165,7 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
     panel = MachinePanel(None, ports=lambda: [port],
                          worker_factory=lambda parent: N1Worker(parent, serial_factory=lambda _: serial))
     panel.set_workspace(tmp_path)
-    panel.save_profile(replace(device(), pen_drive=PenDrive(True)))
+    panel.save_profile(replace(device(), pen_drive=PenDrive(True, True)))
     panel.confirm = lambda *_: True
     panel.show()
     def wait(predicate):
@@ -177,12 +177,28 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
     dialog = DeviceDialog(panel)
     try:
         dialog.show()
+        app.processEvents()
         labels = [button.text() for button in dialog.findChildren(QtWidgets.QPushButton)]
         assert not any("调整升降笔" in text or "笔具试写" in text for text in labels)
-        dialog.z_axis.setCurrentIndex(1)
-        dialog.z_feed.setValue(2340)
-        dialog.save_button.click()
+        assert not any(group.title() in {"安全工作范围", "设备回报格式", "升降笔设置"}
+                       for group in dialog.findChildren(QtWidgets.QGroupBox))
+        controls = (dialog.nudge.step, dialog.nudge.feed, dialog.z_feed)
+        assert all(control.parentWidget() is dialog.nudge for control in controls)
+        bounds = [control.geometry() for control in controls]
+        assert len({rect.left() for rect in bounds}) == len({rect.width() for rect in bounds}) == 1
+        assert all(upper.bottom() < lower.top() for upper, lower in zip(bounds, bounds[1:]))
+        assert "保存设备设置" not in labels
+        assert dialog.datum_register.width() == dialog.nudge.width() < dialog.editor.width()
+        init_edge = dialog.datum_register.mapTo(dialog, dialog.datum_register.rect().topRight()).x()
+        assert init_edge == dialog.z_feed.mapTo(dialog, dialog.z_feed.rect().topRight()).x()
+        from PySide6.QtTest import QTest
+        dialog.z_feed.setFocus()
+        dialog.z_feed.selectAll()
+        QTest.keyClicks(dialog.z_feed.lineEdit(), "2340")
+        assert panel.store.devices()[0].writing_z_feed is None
+        QTest.keyClick(dialog.z_feed.lineEdit(), QtCore.Qt.Key.Key_Return)
         assert panel.store.devices()[0].job_z_feed == panel.profile.job_z_feed == 2340
+        assert dialog.isVisible()
         assert panel.profile.pen_drive == PenDrive(True, True)
         dialog.link.click()
         wait(lambda: panel.busy is None and panel.device is not None)
@@ -231,7 +247,6 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
         assert panel.connection_id != session and not serial.closed
         panel.link_button.click()
         wait(lambda: panel.busy is None and panel.device is None)
-        from PySide6.QtTest import QTest
         QTest.mouseClick(panel.pen_button, QtCore.Qt.MouseButton.LeftButton)
         dialog.show()
         before = list(serial.commands)

@@ -5,7 +5,7 @@ from math import dist
 
 from ..document.schema import digest
 from .grbl import PEN_UP, STATIONARY_TOLERANCE_MM, Z_TOLERANCE_MM
-from .physical import machine_point
+from .physical import WorkArea, machine_point
 
 
 def idle_xy(status, up=PEN_UP):
@@ -24,6 +24,7 @@ class DockTrial:
     connection: str
     origin: tuple
     trial_axes: object = None
+    area: WorkArea | None = None
 
 
 def reconnect_key(profile):

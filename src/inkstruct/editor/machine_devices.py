@@ -6,7 +6,6 @@ from datetime import datetime
 from PySide6 import QtCore, QtWidgets
 
 from ..plotter.grbl import PenDrive
-from ..plotter.physical import WorkArea
 from ..plotter.profiles import DeviceProfile
 from ..settings_pages import label, scroll_page
 from .machine_diagnostics import DiagnosticDialog
@@ -116,14 +115,14 @@ class AddDeviceDialog(QtWidgets.QDialog):
 class DeviceDialog(QtWidgets.QDialog):
     def __init__(self, panel, parent=None):
         super().__init__(parent or panel)
-        from .machine_panel import PLOTTER_MOVEMENT_HINT, field, pair_widget
+        from .machine_panel import PLOTTER_MOVEMENT_HINT, pair_widget
 
         self.panel = panel
-        self.range_context = None
-        self.speed_context = None
+        self.step_device = None
+        self.saved_step = 1
         self.diagnostics = None
         self.setWindowTitle("写字机设备管理")
-        self.resize(850, 680)
+        self.resize(700, 510)
         col = QtWidgets.QVBoxLayout(self)
         layout = QtWidgets.QHBoxLayout()
         col.addLayout(layout, 1)
@@ -161,12 +160,20 @@ class DeviceDialog(QtWidgets.QDialog):
         locate.addWidget(self.position)
         self.movement_hint = label(PLOTTER_MOVEMENT_HINT)
         locate.addWidget(self.movement_hint)
-        self.nudge = panel.motion_controls(self.move)
-        locate.addWidget(self.nudge)
+        motion = QtWidgets.QWidget()
+        motion_layout = QtWidgets.QVBoxLayout(motion)
+        motion_layout.setContentsMargins(0, 0, 0, 0)
+        locate.addWidget(motion, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
+        self.z_feed = ZFeedSpinBox()
+        self.z_feed.setKeyboardTracking(False)
+        self.z_feed.valueChanged.connect(lambda _: panel.change_feed(self.z_feed.speed(), z=True))
+        self.nudge = panel.motion_controls(self.move, z_feed=self.z_feed)
+        self.nudge.step.currentIndexChanged.connect(self.save_jog_step)
+        motion_layout.addWidget(self.nudge)
         self.raise_button = panel.button("抬笔", panel.raise_pen)
-        locate.addWidget(self.raise_button)
+        motion_layout.addWidget(self.raise_button)
         self.datum_register = panel.button("开始初始化…", lambda: panel.open_initialization(self))
-        locate.addWidget(self.datum_register)
+        motion_layout.addWidget(self.datum_register)
         self.check_directions = panel.button("核对设备方向…", lambda: panel.open_initialization(self, section="directions"))
         self.adjust_height = panel.button("调整抬笔和落笔…", lambda: panel.open_initialization(self, section="heights"))
         locate.addWidget(pair_widget((self.check_directions, self.adjust_height)))
@@ -179,50 +186,20 @@ class DeviceDialog(QtWidgets.QDialog):
         self.datum_reset = panel.button("重新恢复位置", panel.invalidate_datum)
         locate.addWidget(pair_widget((self.datum_park, self.datum_reset)))
         options.addWidget(locating)
-        motion = QtWidgets.QGroupBox("升降笔设置")
-        speeds = QtWidgets.QFormLayout(motion)
-        self.z_feed = ZFeedSpinBox()
-        speeds.addRow("Z 轴速度", self.z_feed)
-        options.addWidget(motion)
-        protocol = QtWidgets.QGroupBox("设备回报格式")
-        fields = QtWidgets.QFormLayout(protocol)
-        self.z_axis = QtWidgets.QComboBox()
-        self.z_axis.addItems(["第三轴（X/Y/Z 或 X/Y/Z/A）", "末轴（X/Y/Y2/Z）"])
-        fields.addRow("状态回包中的笔高", self.z_axis)
-        options.addWidget(protocol)
-
-        limits = QtWidgets.QGroupBox("安全工作范围")
-        ranges = QtWidgets.QFormLayout(limits)
-        self.use_range = QtWidgets.QCheckBox("启用安全工作范围")
-        ranges.addRow(self.use_range)
-        self.range_help = label("")
-        ranges.addRow(self.range_help)
-        self.range_form = ranges
-        self.bounds = [field() for _ in range(4)]
-        ranges.addRow("最小角 X / Y", pair_widget(self.bounds[:2]))
-        ranges.addRow("最大角 X / Y", pair_widget(self.bounds[2:]))
-        self.record_buttons = [panel.button(text, lambda i=i: self.record_bound(i)) for i, text in enumerate(
-            ("记当前笔位为最小角", "记当前笔位为最大角")
-        )]
-        ranges.addRow(pair_widget(self.record_buttons))
-        self.range_confirm = panel.button("确认本次工作范围", lambda: self.save(confirm_range=True))
-        ranges.addRow(self.range_confirm)
-        options.addWidget(limits)
-        self.save_button = panel.button("保存设备设置", self.save)
-        self.save_button.setProperty("inkRole", "primary")
-        options.addWidget(self.save_button)
 
         form.addStretch()
         self.error = label("")
         col.addWidget(self.error)
         close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        close_button = close.button(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        close_button.setAutoDefault(False)
+        close_button.setDefault(False)
         close.rejected.connect(self.reject)
         self.stop = panel.button("停止", panel.stop)
         self.stop.setProperty("inkRole", "danger")
         close.addButton(self.stop, QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
         col.addWidget(close)
         self.devices.currentItemChanged.connect(self.select)
-        self.use_range.toggled.connect(self.refresh)
         panel.machine_state.connect(self.refresh)
         panel.profiles_changed.connect(self.reload_devices)
         panel.shutting_down.connect(self.close)
@@ -297,50 +274,16 @@ class DeviceDialog(QtWidgets.QDialog):
         retained = bool(getattr(self.panel.worker, "retained_port", None))
         idle = self.panel.busy is None
         profile = self.panel.profile
-        speed_context = (profile.id, profile.writing_z_feed) if profile else (None, None)
-        if self.speed_context != speed_context:
-            self.speed_context = speed_context
-            self.z_feed.setValue(speed_context[1] or self.z_feed.minimum())
+        feed = (profile.writing_z_feed if profile else None) or self.z_feed.minimum()
+        if self.z_feed.value() != feed:
+            with QtCore.QSignalBlocker(self.z_feed):
+                self.z_feed.setValue(feed)
         trial = self.panel.dock_trial
         datum = profile.datum if profile and profile.datum and profile.datum.boot_mode else None
         located = self.panel.datum_located
         waiting = datum is not None and not located and not trial
         area = self.panel.confirmed_area
-        context = (self.panel.connection_id, profile.id if profile else None,
-                   profile.limit_area_enabled if profile else False, datum.id if datum else None,
-                   self.panel.frame, area, profile.pen_drive if profile else None)
-        if self.range_context != context:
-            self.range_context = context
-            self.z_axis.setCurrentIndex(int(bool(profile and profile.pen_drive.last_axis)))
-            shown = area or (profile.area if profile and not datum else None)
-            if shown is None and datum and datum.area and located:
-                shown = datum.to_work_area(datum.area, self.panel.frame)
-            if shown:
-                values = (shown.left, shown.top, shown.right, shown.bottom)
-            elif datum and connected:
-                values = self.panel.device.position[:2] * 2
-            else:
-                values = (0, 0, 100, 100)
-            for spin, value in zip(self.bounds, values, strict=True):
-                spin.setValue(value)
-            self.original_bounds = tuple(spin.value() for spin in self.bounds)
-            with QtCore.QSignalBlocker(self.use_range):
-                self.use_range.setChecked(bool(profile and profile.limit_area_enabled))
-        enabled = self.use_range.isChecked()
         ready = connected and idle and bool(profile)
-        if not enabled:
-            self.range_help.setText("关闭后按作业路径移动。范围设置保存后生效。")
-        elif waiting:
-            self.range_help.setText("请先恢复停靠点。")
-        elif area is None:
-            self.range_help.setText("核对本次连接的两个角点后确认范围。坐标单位为 mm。")
-        else:
-            self.range_help.setText("本次连接的范围已确认，修改两角后请保存设备设置。坐标单位为 mm。")
-        for row in (2, 3, 4):
-            self.range_form.setRowVisible(row, enabled and not waiting)
-        self.range_confirm.setVisible(enabled and not waiting and area is None and
-                                      bool(profile and profile.limit_area_enabled))
-        self.range_confirm.setEnabled(ready)
         readable = ready and self.panel.pen_raised
         self.raise_button.setVisible(ready and not self.panel.pen_raised)
         status_text = "停靠点已定位。" if located else "请恢复停靠点。" if datum else "设备尚未初始化。"
@@ -356,7 +299,7 @@ class DeviceDialog(QtWidgets.QDialog):
         if pending:
             status_text = "等设备完成开机自检和所有移动，亲眼确认停稳后再继续。"
         elif physical:
-            status_text = "请抬笔，点动至原物理停靠点，再确认位置。也可用已实测的纸面标记恢复。"
+            status_text = "请抬笔，点动到原停靠点后确认。也可用已实测的纸面标记恢复。"
         self.boot_rest.setVisible(pending)
         self.boot_rest.setEnabled(idle)
         self.physical_dock.setText("开机动作已结束，笔尖已在原物理停靠点" if pending else "笔尖已在原物理停靠点，确认位置")
@@ -371,16 +314,14 @@ class DeviceDialog(QtWidgets.QDialog):
             button.setVisible(datum is not None)
             button.setEnabled(ready and not trial and not self.panel.needs_control_probe)
         self.datum_park.setVisible(located)
-        self.datum_park.setEnabled(readable and located and (not profile.limit_area_enabled or
-                                   (area is not None and area.contains(self.panel.frame)
-                                    and area.contains(self.panel.device.position[:2]))))
+        self.datum_park.setEnabled(readable and located and (area is None or
+                                   (area.contains(self.panel.frame) and area.contains(self.panel.device.position[:2]))))
         self.datum_reset.setVisible(located)
         self.devices.setEnabled(idle and not connected and not retained and not trial)
         self.add_button.setEnabled(not self.panel.closing)
         self.rename_button.setEnabled(bool(profile and idle and not trial))
         self.remove_button.setEnabled(bool(profile and self.devices.isEnabled()))
         self.editor.setEnabled(idle and bool(profile) and not retained)
-        self.z_axis.setEnabled(not connected and not trial)
         self.link.setEnabled(idle and bool(profile))
         self.link.setText(self.panel.link_button.text())
         self.position.setText(self.coordinate_text())
@@ -389,9 +330,15 @@ class DeviceDialog(QtWidgets.QDialog):
         self.stop.setEnabled(self.panel.stop_button.isEnabled())
         self.raise_button.setEnabled(not pending)
         self.panel.refresh_motion_controls(self.nudge, ready and not pending)
-        for button in self.record_buttons:
-            button.setEnabled(ready and not waiting)
-        self.save_button.setEnabled(idle and not retained and not trial)
+        self.z_feed.setEnabled(idle and bool(profile) and not retained and not trial)
+        device = profile.id if profile else None
+        if device != self.step_device:
+            self.step_device = device
+            try:
+                self.show_jog_step(self.panel.store.device_jog_step(device) if device else 1)
+            except (OSError, ValueError) as error:
+                self.show_jog_step(1)
+                self.error.setText(f"点动步长未能读取。{error}")
 
     def coordinate_text(self):
         panel = self.panel
@@ -446,39 +393,25 @@ class DeviceDialog(QtWidgets.QDialog):
     def toggle_connection(self):
         self.panel.toggle_connection()
 
-    def draft_area(self):
-        if self.use_range.isChecked():
-            return WorkArea(*(spin.value() for spin in self.bounds))
-        return None
+    def show_jog_step(self, step):
+        combo = self.nudge.step
+        index = combo.findData(step)
+        with QtCore.QSignalBlocker(combo):
+            combo.setCurrentIndex(index if index >= 0 else combo.findData(1))
+        self.saved_step = combo.currentData()
 
-    def record_bound(self, index):
-        def captured(status):
-            for spin, value in zip(self.bounds[2*index:2*index + 2], status.position[:2], strict=True):
-                spin.setValue(value)
-        self.panel.capture_position(captured)
-
-    def save(self, *, confirm_range=False):
+    def save_jog_step(self):
+        step = self.nudge.step.currentData()
+        if self.step_device is None or step is None or step == self.saved_step:
+            return
         try:
-            old = self.panel.profile
-            enabled = self.use_range.isChecked()
-            drive = replace(old.pen_drive, last_axis=bool(self.z_axis.currentIndex()))
-            profile = replace(old, limit_area_enabled=enabled, pen_drive=drive, writing_z_feed=self.z_feed.speed())
-            connected_frame = self.panel.connection_id is not None and (not old.datum or self.panel.datum_located)
-            edited = tuple(spin.value() for spin in self.bounds) != self.original_bounds
-            entering = enabled and not old.limit_area_enabled
-            active = self.panel.confirmed_area
-            if confirm_range and not (enabled and connected_frame):
-                raise ValueError("请连接设备并核对当前坐标后确认范围。")
-            confirm = enabled and connected_frame and (confirm_range or entering or edited or active is not None)
-            if confirm:
-                bounds = active if active is not None and not edited else self.draft_area()
-                profile = replace(profile, area=bounds, offset=self.panel.offset)
-            elif enabled and not old.datum and (entering or edited):
-                profile = replace(profile, area=self.draft_area())
-            self.panel.save_profile(profile, confirm_range=confirm)
-            self.error.setText("已保存设备设置。")
+            self.panel.store.save_device_jog_step(self.step_device, step)
         except (OSError, ValueError) as error:
-            self.error.setText(str(error))
+            self.show_jog_step(self.saved_step)
+            self.error.setText(f"点动步长未能保存。{error}")
+            return
+        self.saved_step = step
+        self.error.setText(self.panel.report.text())
 
     def move(self, x, y):
         profile = self.panel.profile

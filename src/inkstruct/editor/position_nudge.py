@@ -50,7 +50,7 @@ class DirectionButton(QtWidgets.QToolButton):
 class PositionNudge(QtWidgets.QWidget):
     moved = QtCore.Signal(float, float)
 
-    def __init__(self, title, *, unit, minimum, maximum, step=1., decimals=3, plotter=False):
+    def __init__(self, title, *, unit, minimum, maximum, step=1., decimals=3, plotter=False, z_feed=None):
         super().__init__()
         self.setObjectName("position_nudge")
         self.setAccessibleName(title)
@@ -90,13 +90,24 @@ class PositionNudge(QtWidgets.QWidget):
             for value in STEP_PRESETS:
                 self.step.addItem(f"{value:g} mm", value)
             self.step.setCurrentIndex(STEP_PRESETS.index(step))
-            self.add_setting(settings, "点动步长", self.step)
             self.feed = QtWidgets.QComboBox()
             self.feed.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
             for value in FEED_PRESETS:
                 self.feed.addItem(f"{value} mm/min", value)
             self.feed.setToolTip("保存到当前设备，点动、空走和书写共用此速度。")
-            self.add_setting(settings, "运动速度", self.feed)
+            if z_feed is None:
+                self.add_setting(settings, "点动步长", self.step)
+                self.add_setting(settings, "运动速度", self.feed)
+            else:
+                fields = QtWidgets.QGridLayout()
+                fields.setHorizontalSpacing(12)
+                fields.setVerticalSpacing(4)
+                controls = (("点动步长", self.step), ("XY 运动速度", self.feed), ("Z 轴速度", z_feed))
+                for index, (caption, control) in enumerate(controls):
+                    control.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
+                    fields.addWidget(self.setting_label(caption, control), index, 0)
+                    fields.addWidget(control, index, 1)
+                settings.addLayout(fields)
         else:
             self.step = QtWidgets.QDoubleSpinBox()
             self.step.setDecimals(decimals)
@@ -111,11 +122,14 @@ class PositionNudge(QtWidgets.QWidget):
         row.addStretch()
 
     @staticmethod
-    def add_setting(layout, title, control):
+    def setting_label(title, control):
         caption = QtWidgets.QLabel(title)
         caption.setBuddy(control)
         control.setAccessibleName(title)
-        layout.addWidget(caption)
+        return caption
+
+    def add_setting(self, layout, title, control):
+        layout.addWidget(self.setting_label(title, control))
         layout.addWidget(control)
 
     def move_one_step(self, direction):

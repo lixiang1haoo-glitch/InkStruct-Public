@@ -416,7 +416,7 @@ try:
     setup.link.click()
     wait()
     assert panel.device is not None and not panel.confirmed_area
-    assert not setup.use_range.isChecked() and panel.nudge.isEnabled()
+    assert panel.nudge.isEnabled()
     def values(combo):
         return [combo.itemData(i) for i in range(combo.count())]
     def choose(combo, value):
@@ -427,7 +427,7 @@ try:
     assert values(panel.nudge.step) == [.1,.5,1,2,5,10,20,50,100]
     assert setup.nudge.feed.currentData() == panel.profile.feed == 2500
     assert panel.nudge.step.currentData() == 1
-    assert [c for c in setup.findChildren(QtWidgets.QComboBox) if c.accessibleName()=="运动速度"] == [setup.nudge.feed]
+    assert [c for c in setup.findChildren(QtWidgets.QComboBox) if c.accessibleName()=="XY 运动速度"] == [setup.nudge.feed]
     from dataclasses import replace
     before = list(transport.commands)
     panel.save_profile(replace(panel.profile, feed=1800))
@@ -454,6 +454,7 @@ try:
     wait()
     assert transport.position == [35., 30., 0.]
     choose(setup.nudge.step, 50)
+    assert panel.store.device_jog_step(panel.profile.id) == 50
     setup.nudge.buttons[(1, 0)].click()
     wait()
     assert transport.position == [85., 30., 0.]
@@ -480,19 +481,7 @@ try:
     wait()
     assert transport.position == [36., 30., 0.]
     assert not any(command.startswith(b"G1 Z-") for command in transport.commands)
-    setup.use_range.setChecked(True)
-    setup.record_buttons[0].click()
-    wait()
-    assert [spin.value() for spin in setup.bounds[:2]] == [36., 30.]
-    for spin, value in zip(setup.bounds, (0, 0, 100, 100), strict=True):
-        spin.setValue(value)
-    setup.save_button.click()
-    assert panel.profile.limit_area_enabled and panel.confirmed_area == panel.profile.area
-    # Commissioning jogs are bounded and do not establish a paper measurement.
-    choose(setup.nudge.step, 100)
-    before = list(transport.commands)
-    setup.nudge.buttons[(-1, 0)].click()
-    assert before == transport.commands and "超出" in panel.report.text()
+    # Commissioning jogs do not establish a paper measurement.
     assert not panel.datum_located and not panel.return_button.isEnabled()
     setup.close()
 finally:
@@ -776,7 +765,8 @@ def test_stop_clears_queued_motion():
     assert serial.commands.count(b"G1 Z-1.6 F5000\n") == 0
 
 
-def test_qt_panel_writes_without_dry_run_and_disconnect_invalidates_registration(tmp_path):
+@pytest.mark.parametrize("anchored_range", [True, False])
+def test_qt_panel_writes_without_dry_run_and_disconnect_invalidates_registration(tmp_path, anchored_range):
     code = r"""
 import sys
 from pathlib import Path
@@ -786,7 +776,6 @@ sys.path.insert(0, str(Path.cwd()/'tests'))
 from test_plotter_machine import SimulatedGrbl
 from PySide6 import QtWidgets
 from inkstruct.document.schema import PageProfile
-from inkstruct.editor.machine_devices import DeviceDialog
 from inkstruct.editor.machine_panel import MachinePanel
 from inkstruct.plotter.physical import WorkArea
 from inkstruct.plotter.profiles import DeviceAxes, DeviceProfile, PageAlignment
@@ -807,7 +796,10 @@ profile = DeviceProfile("device", "N1", "COM-test", axes=DeviceAxes(mirror_x=Tru
                         area=WorkArea(0, 0, 100, 100), limit_area_enabled=True)
 from dataclasses import replace
 from inkstruct.plotter.profiles import DeviceDatum
-profile = replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="retained"))
+datum = DeviceDatum.create(profile, "停靠点")
+anchored_range = sys.argv[2] == "True"
+body_area = datum.to_body_area(profile.area, (20., 20.)) if anchored_range else None
+profile = replace(profile, datum=replace(datum, boot_mode="retained", area=body_area))
 profile = transport.verified_profile(profile)
 dialog.save_profile(profile)
 dialog.confirm = lambda *_: True
@@ -828,18 +820,18 @@ try:
     wait_for(lambda: dialog.device is not None and dialog.busy is None)
     assert transport.commands == [b"?", b"$$\n", b"$I\n", b"?", b"?"]
     assert dialog.nudge.isEnabled() and dialog.confirmed_area is None
-    assert dialog.confirm_range_button.isVisible()
+    assert dialog.initialize_button.isVisible()
     dialog.apply_fixture()
     assert not dialog.job and not dialog.dry_button.isEnabled() and not dialog.write_button.isEnabled()
     assert not dialog.return_button.isEnabled()
     dialog._set_frame((20., 20.))
-    settings = DeviceDialog(dialog)
-    assert settings.use_range.isChecked()
-    for spin, value in zip(settings.bounds, (0, 0, 100, 100)):
-        spin.setValue(value)
-    settings.range_confirm.click()
-    assert dialog.nudge.isEnabled() and dialog.confirmed_area == profile.area
-    settings.close()
+    assert dialog.nudge.isEnabled() and not dialog.initialize_button.isVisible()
+    assert dialog.confirmed_area == (profile.area if anchored_range else None)
+    if anchored_range:
+        dialog.nudge.step.setCurrentIndex(dialog.nudge.step.findData(100))
+        before = list(transport.commands)
+        dialog.nudge.buttons[(1, 0)].click()
+        assert transport.commands == before and "超出" in dialog.report.text()
     dialog.nudge.step.setCurrentIndex(dialog.nudge.step.findData(2))
     dialog.nudge.buttons[(1, 0)].click()
     assert not dialog.nudge.isEnabled() and dialog.stop_button.isVisible()
@@ -874,7 +866,7 @@ finally:
     dialog.shutdown()
     dialog.close()
 """
-    result = run([sys.executable, "-c", code, str(tmp_path)],
+    result = run([sys.executable, "-c", code, str(tmp_path), str(anchored_range)],
                  env={**os.environ, "QT_QPA_PLATFORM": os.environ.get("INKSTRUCT_TEST_QT_PLATFORM", "offscreen"),
                       "PYTHONUTF8": "1"},
                  capture_output=True, text=True, encoding="utf-8", timeout=30)
@@ -920,7 +912,7 @@ p.set_workspace(Path(sys.argv[1]))
 profile = DeviceProfile("device", "N1", "COM-test", area=WorkArea(0, 0, 100, 100),
                         limit_area_enabled=True)
 from inkstruct.plotter.profiles import DeviceDatum
-profile = replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero"))
+profile = replace(profile, datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero", area=profile.area))
 profile = transport.verified_profile(profile)
 p.save_profile(profile)
 p.confirm = lambda *_: True
@@ -975,7 +967,6 @@ try:
     wait_for(lambda: p.pen_raised and p.busy is None)
     assert p.pen_button.isVisible() and p.pen_button.text() == "落笔"
     p._set_frame(transport.position[:2])
-    p.save_profile(profile, confirm_range=True)
     p.measure_sheet(p.sheet_context()[0], PageAlignment((0, 0)), p.device)
     p.dry_button.click()
     wait_for(lambda: "抬笔试走完成" in p.report.text() and p.busy is None)

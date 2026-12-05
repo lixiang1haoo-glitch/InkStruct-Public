@@ -7,7 +7,6 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..plotter.grbl import PenDrive, Z_TOLERANCE_MM, manual_z_feed
 from .position_nudge import PositionNudge, ZFeedSpinBox
 
-from ..plotter.physical import WorkArea
 from ..settings_pages import label, scroll_page
 from .machine_panel import field, pair_widget
 
@@ -177,14 +176,6 @@ class InitializationDialog(QtWidgets.QDialog):
             spin.setSuffix(" mm")
             self.scales.append(spin)
             axes.addRow(name, spin)
-        self.bounds = []
-        if panel.profile.limit_area_enabled:
-            area = panel.confirmed_area or panel.profile.area
-            axes.addRow(label("请按本次连接的读数核对试画和停靠使用的安全工作范围（mm）。"))
-            for value in ((area.left, area.top, area.right, area.bottom) if area else (0, 0, 0, 0)):
-                self.bounds.append(field(value))
-            axes.addRow("最小角 X / Y", pair_widget(self.bounds[:2]))
-            axes.addRow("最大角 X / Y", pair_widget(self.bounds[2:]))
         self.trial_button = panel.button("试画 X/Y", self.draw)
         axes.addRow(self.trial_button)
         form.addWidget(self.calibration)
@@ -354,11 +345,6 @@ class InitializationDialog(QtWidgets.QDialog):
         except ValueError as error:
             self.show_error(str(error))
 
-    def area(self):
-        if self.bounds:
-            return WorkArea(*(spin.value() for spin in self.bounds))
-        return None
-
     def move(self, x, y):
         axes = self.draft_axes()
         if self.stage == "directions":
@@ -379,13 +365,8 @@ class InitializationDialog(QtWidgets.QDialog):
     def draw(self):
         self.fault = ""
         self.refresh()
-        try:
-            area = self.area()
-            if self.panel.confirm("试画 X/Y", "确认已固定测试纸，笔尖右方和下方各 100 mm 内均可书写？"):
-                self.panel.submit("axis-trial", self.draft_axes(), area, self.panel.control_profile.feed,
-                                  self.panel.confirmed_area)
-        except ValueError as error:
-            self.show_error(str(error))
+        if self.panel.confirm("试画 X/Y", "确认已固定测试纸，笔尖右方和下方各 100 mm 内均可书写？"):
+            self.panel.submit("axis-trial", self.draft_axes(), self.panel.control_profile.feed)
 
     def show_error(self, text):
         self.pending = None
@@ -473,7 +454,7 @@ class InitializationDialog(QtWidgets.QDialog):
 
     def finish_initialization(self, status):
         self.panel._require_datum_reading(status)
-        self.panel.initialize_axes(self.calibrated_axes(), self.area())
+        self.panel.initialize_axes(self.calibrated_axes())
         self.accept()
 
     def refresh(self):
