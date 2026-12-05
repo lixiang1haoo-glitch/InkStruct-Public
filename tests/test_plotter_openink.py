@@ -50,3 +50,60 @@ def test_journal_preserves_admitted_strokes_separately_from_confirmed(tmp_path):
     assert journal.review_through() == 6
     journal.save(7, False)
     assert journal.read() == (7, False)
+
+def test_native_manual_travel_uses_one_straight_command_when_range_is_known():
+    from inkstruct.plotter import openink
+    from inkstruct.plotter.physical import WorkArea
+
+    wire = SimulatedGrbl()
+    wire.position[:] = [10., 10., 0.]
+    link = GrblLink(wire)
+    link.motion_engine = openink
+    link.connect()
+    wire.commands.clear()
+    area = WorkArea(0, 0, 80, 80)
+    result = link.jog((55., 25.), area, MotionControl(), feed=900)
+    assert result.position == (65., 35., 0.)
+    assert [c for c in wire.commands if c.startswith(b"G1 X")] == [b"G1 X65.0000 Y35.0000 F900\n"]
+    assert all(not c.startswith(b"$1=") for c in wire.commands)
+
+
+def test_native_travel_does_not_submit_a_target_outside_the_work_area():
+    from inkstruct.plotter import openink
+    from inkstruct.plotter.grbl import MachineError
+    from inkstruct.plotter.physical import WorkArea
+
+    wire = SimulatedGrbl()
+    wire.position[:] = [10., 10., 0.]
+    link = GrblLink(wire)
+    link.motion_engine = openink
+    state = link.connect()
+    with pytest.raises(MachineError, match="outside the working area"):
+        openink.travel(link, state, [(80.1, 10.)], WorkArea(0, 0, 80, 80), 600, 0., MotionControl())
+    assert not any(command.startswith(b"G1 X") for command in wire.commands)
+
+
+@pytest.mark.parametrize("fault", ["offset", "z", "deviation"])
+def test_native_manual_travel_rejects_changed_reference_and_deviation(fault):
+    from inkstruct.plotter import openink
+    from inkstruct.plotter.grbl import MachineError
+    from inkstruct.plotter.physical import WorkArea
+
+    wire = SimulatedGrbl()
+    wire.position[:] = [10., 10., 0.]
+    link = GrblLink(wire)
+    link.motion_engine = openink
+    link.connect()
+
+    def disturb(command):
+        if not command.startswith(b"G1 X"):
+            return
+        if fault == "offset":
+            wire.report = lambda state, coords: f"<{state}|WPos:{coords}|WCO:0,1,0>"
+        else:
+            wire.position[{"z": 2, "deviation": 1}[fault]] += 1.
+
+    wire.on_write = disturb
+    with pytest.raises(MachineError, match="outside the expected path"):
+        link.jog((7., 0.), WorkArea(0, 0, 80, 80), MotionControl(), feed=600)
+    assert not wire.closed

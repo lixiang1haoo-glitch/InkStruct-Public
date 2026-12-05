@@ -3,11 +3,15 @@ import ctypes
 import json
 import sys
 from functools import cache
-from math import dist
+from math import ceil, dist
 from pathlib import Path
 from time import monotonic, sleep
 
-from .grbl import STATIONARY_TOLERANCE_MM, MachineError, PenHeightUnconfirmed, PageInterrupted, PageStopped, Stopped, decode_status, retry_progress
+from .grbl import (
+    RAISED_SEGMENT_MM, STATIONARY_TOLERANCE_MM, CommandRejected, MachineError,
+    PenHeightUnconfirmed, PageInterrupted, PageStopped, Stopped,
+    decode_status, machine_point, retry_progress,
+)
 
 _CALLBACK = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t)
 
@@ -30,6 +34,14 @@ def _library():
     pen = dll.openink_pen
     pen.argtypes = (ctypes.c_double, ctypes.c_double, _CALLBACK)
     pen.restype = ctypes.c_int
+    travel = dll.openink_travel
+    travel.argtypes = (ctypes.c_char_p, ctypes.c_size_t, _CALLBACK)
+    travel.restype = ctypes.c_int
+    for function in (dll.openink_unit_probe, dll.openink_abort_motion):
+        function.argtypes = (_CALLBACK,)
+        function.restype = ctypes.c_int
+    dll.openink_idle_delay.argtypes = (ctypes.c_uint8, _CALLBACK)
+    dll.openink_idle_delay.restype = ctypes.c_int
     return dll
 
 
@@ -49,6 +61,7 @@ class SerialJob:
         self.terminal = ""
         self.error = None
         self.paused = self.stopping = False
+        self.probe_observer = None
 
     def action(self):
         if self.terminal:
@@ -91,6 +104,8 @@ class SerialJob:
         if line.startswith("<"):
             status = decode_status(line, link.native_offset, last_axis=link.drive.last_axis)
             link.native_status = status
+            if self.probe_observer is not None and status.position is not None:
+                self.probe_observer(status.position)
             link.native_offset = status.offset
             state = status.in_millimetres(link.mm_per_report_unit)
             link.last_status = state
@@ -265,24 +280,74 @@ def clear_retained_queue(link, control):
         raise MachineError("未确认控制器旧队列已清除。")
     link.openink_queue_unresolved = False
 
+def _manual_command(link, control, function, *arguments, probe_observer=None):
+    session = SerialJob(link, control, None, 0, None)
+    session.probe_observer = probe_observer
+
+    def transfer(operation, pointer, size):
+        if control is not None and control.stop_requested.is_set() and operation in (0, 1):
+            session.error = Stopped("已停止设备运动。")
+            return -1
+        return session.callback(operation, pointer, size)
+
+    code = function(*arguments, _CALLBACK(transfer))
+    if session.error is not None:
+        if probe_observer is not None and "error:" in str(session.error):
+            raise CommandRejected(str(session.error)) from session.error
+        raise session.error
+    if code:
+        raise MachineError(f"OpenInk 未确认设备操作完成（{code}）。")
+    return link.last_status
+
+
+def travel(link, state, points, area, feed, z, control, *, segment_travel=True):
+    points = tuple(points)
+    if link.segment_unbounded_travel and segment_travel and area is None and z == link.drive.up:
+        for end in points:
+            start = state.position[:2]
+            count = ceil(dist(start, end) / RAISED_SEGMENT_MM)
+            for index in range(1, count + 1):
+                target = machine_point(tuple(a + (b - a) * index / count
+                                             for a, b in zip(start, end, strict=True)))
+                state = _travel(link, state, (target,), None, feed, z, control)
+                state = link.manual_at_rest(state, control)
+        return state
+    if not points:
+        return state
+    return _travel(link, state, points, area, feed, z, control)
+
+
+def _travel(link, state, points, area, feed, z, control):
+    bounds = [area.left, area.top, area.right, area.bottom] if area is not None else None
+    body = json.dumps({"status": {"state": state.state, "position": state.position, "wco": state.offset},
+                       "points": points, "feed": feed, "z": z, "area": bounds}, allow_nan=False).encode()
+    link.motion_active = True
+    return _manual_command(link, control, _library().openink_travel, body, len(body))
+
+
+def unit_probe(link, control, observe):
+    _manual_command(link, control, _library().openink_unit_probe, probe_observer=observe)
+
+
+def abort_motion(link):
+    _manual_command(link, None, _library().openink_abort_motion)
+    link.openink_queue_unresolved = False
+
+
+def write_idle_delay(link, control, value):
+    _manual_command(link, control, _library().openink_idle_delay, value)
+
+
+def send_pen(link, control, target, feed):
+    link.motion_active = True
+    _manual_command(link, control, _library().openink_pen, target, feed)
+
+
 def manual_pen(link, control, target, feed, *, initial=None):
     if initial is None:
         initial = link.require_idle(control, check_reference=False)
     link.manual_xy(initial, initial, control)
-    session = SerialJob(link, control, None, 0, None)
-
-    def transfer(operation, pointer, size):
-        if control.stop_requested.is_set() and operation in (0, 1):
-            session.error = Stopped("已停止升降笔。")
-            return -1
-        return session.callback(operation, pointer, size)
-
-    link.motion_active = True
-    code = _library().openink_pen(target, feed, _CALLBACK(transfer))
-    if session.error is not None:
-        raise session.error
-    if code:
-        raise MachineError(f"设备未确认升降笔指令（{code}）。")
+    send_pen(link, control, target, feed)
     try:
         actual = link.wait_idle(control, z=target, manual=True)
     except PenHeightUnconfirmed:

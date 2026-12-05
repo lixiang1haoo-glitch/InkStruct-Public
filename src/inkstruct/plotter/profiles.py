@@ -155,6 +155,7 @@ class DeviceProfile:
     pen_drive: PenDrive = PenDrive()
     control_evidence: ControlEvidence | None = None
     writing_z_feed: int | None = None
+    z_hold_required: bool = False
 
     @property
     def job_z_feed(self):
@@ -194,6 +195,8 @@ class DeviceProfile:
             object.__setattr__(self, "datum", None)
         if self.offset is not None:
             object.__setattr__(self, "offset", machine_point(self.offset))
+        if type(self.z_hold_required) is not bool:
+            raise ValueError("笔高的电机保持要求无效。")
         if self.writing_z_feed is not None:
             validate_z_feed(self.writing_z_feed)
         if type(self.feed) is not int or not 60 <= self.feed <= MAX_WRITE_FEED:
@@ -240,6 +243,26 @@ class PlotterProfiles:
     def devices(self):
         return [DeviceProfile.from_storage(profile) for profile in self.read()["devices"].values()]
 
+    def stepper_record(self, profile):
+        record = self.read().get("stepper_delays", {}).get(profile.id, {})
+        # USB identity takes precedence over a port that may have been renumbered.
+        if record.get("device") != (profile.serial or profile.port):
+            return {}
+        return {key: value for key, value in record.items()
+                if key in {"pending", "release"} and type(value) is int and 0 <= value < 255}
+
+    @catalog_write
+    def save_stepper_record(self, profile, record):
+        data = self.read()
+        if profile.id not in data["devices"]:
+            raise ValueError("写字机档案已移除。")
+        records = data.setdefault("stepper_delays", {})
+        if record:
+            records[profile.id] = {"device": profile.serial or profile.port, **record}
+        else:
+            records.pop(profile.id, None)
+        atomic_json(self.path, data)
+
     @catalog_write
     def save(self, profile, *, select=True):
         data = self.read()
@@ -263,7 +286,7 @@ class PlotterProfiles:
         if identifier not in data["devices"]:
             raise ValueError("该写字机档案已移除。")
         del data["devices"][identifier]
-        for section in ("paper_marks", "reconnect_positions", "device_jog_steps"):
+        for section in ("paper_marks", "reconnect_positions", "device_jog_steps", "stepper_delays"):
             data.get(section, {}).pop(identifier, None)
         if data["selected"] == identifier:
             data["selected"] = next(iter(data["devices"]), "")

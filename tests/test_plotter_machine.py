@@ -74,8 +74,8 @@ class SimulatedGrbl:
                 if self.idle_delay is not None:
                     self.responses.append(f"$1={self.idle_delay} (step idle delay, msec)")
                 self.responses.extend((self.unit_setting, "$20=0", self.hard_limits, *self.xy_settings))
-            elif data == b"$1=255\n" and self.store_idle_delay:
-                self.idle_delay = 255
+            elif data.startswith(b"$1=") and self.store_idle_delay:
+                self.idle_delay = int(data[3:])
             elif data == b"$G\n":
                 self.responses.append("[GC:G0 G54 G17 G21 G90 G94]")
             elif data == b"$I\n":
@@ -567,33 +567,54 @@ finally:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_grbl_holds_steppers_on_connect_and_skips_redundant_write():
+@pytest.mark.parametrize("delay", [0, 25, 255, None])
+def test_grbl_reads_idle_delay_without_modifying_it_on_connect_or_reconnect(delay):
+    serial = SimulatedGrbl()
+    serial.idle_delay = delay
+    for _ in range(2):
+        serial.commands.clear()
+        link = GrblLink(serial)
+        assert link.connect(commissioning=True).position == (0., 0., 0.)
+        assert link.reported_idle_delay == serial.idle_delay == delay
+        assert serial.commands == [b"?", b"$$\n", b"$I\n", b"?"]
+
+
+def test_explicit_grbl_idle_delay_write_and_verified_restore():
+    serial = SimulatedGrbl()
+    serial.idle_delay = 0
+    link = GrblLink(serial)
+    link.connect()
+    for expected, value in ((0, 255), (255, 0), (0, 0)):
+        serial.commands.clear()
+        state = link.configure_idle_delay(value, expected, MotionControl())
+        assert state.state == "Idle" and link.reported_idle_delay == value == serial.idle_delay
+        writes = [item for item in serial.commands if item.startswith(b"$1=")]
+        assert writes == ([f"$1={value}\n".encode()] if value != expected else [])
+        if writes:
+            assert serial.commands.index(writes[0]) < len(serial.commands)-1
+            assert serial.commands[serial.commands.index(writes[0])+1] == b"$$\n"
+
+
+@pytest.mark.parametrize("failure", ["missing", "not_saved", "rejected", "changed", "moving"])
+def test_explicit_grbl_idle_delay_requires_idle_and_confirmed_value(failure):
     serial = SimulatedGrbl()
     serial.idle_delay = 25
-    state = GrblLink(serial).connect(commissioning=True)
-    assert state.position == (0., 0., 0.) and serial.idle_delay == 255
-    assert serial.commands == [b"?", b"$$\n", b"$I\n", b"?", b"$1=255\n", b"$$\n", b"?"]
-    serial.commands.clear()
-    GrblLink(serial).connect(commissioning=True)
-    assert serial.commands == [b"?", b"$$\n", b"$I\n", b"?"]
-
-
-@pytest.mark.parametrize("failure", ["missing", "not_saved", "rejected"])
-def test_grbl_connection_reports_unverified_stepper_hold(failure):
-    serial = SimulatedGrbl()
-    serial.idle_delay = None if failure == "missing" else 25
+    link = GrblLink(serial)
+    link.connect()
+    serial.idle_delay = {"missing": None, "changed": 42}.get(failure, 25)
     serial.store_idle_delay = False
-
+    serial.run_reports = int(failure == "moving")
     def reject(command):
         if failure == "rejected" and command == b"$1=255\n":
             serial.responses.pop()
             serial.responses.append("error:3")
-
     serial.on_write = reject
-    with pytest.raises(MachineError, match={"missing": r"\$1 空闲延时", "not_saved": r"读回 \$1=25",
-                                           "rejected": "error:3"}[failure]):
-        GrblLink(serial).connect(commissioning=True)
-    assert serial.commands.count(b"$1=255\n") == (failure != "missing")
+    with pytest.raises((ValueError, MachineError), match={
+        "missing": "未能核对", "not_saved": "读回 25", "rejected": "error:3",
+        "changed": "已变化", "moving": "Idle"
+    }[failure]):
+        link.configure_idle_delay(255, 25, MotionControl())
+    assert serial.commands.count(b"$1=255\n") == int(failure in {"not_saved", "rejected"})
 
 
 @pytest.mark.parametrize("setting", ["$13=0", "$13=0 (report inches, bool)"])

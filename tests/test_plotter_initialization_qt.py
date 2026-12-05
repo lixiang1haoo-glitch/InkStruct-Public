@@ -7,21 +7,28 @@ import pytest
 
 
 @pytest.mark.parametrize("startup_moves", [False, True])
-def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves):
+def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6 import QtCore, QtWidgets
     from inkstruct.editor.machine_devices import DeviceDialog
     from inkstruct.editor.machine_initialization import InitializationDialog
     from inkstruct.editor.machine_panel import MachinePanel
     from dataclasses import replace
-    from inkstruct.plotter.grbl import PenDrive
+    from inkstruct.plotter.grbl import GrblLink, PenDrive
     from inkstruct.plotter.profiles import DeviceProfile
     from inkstruct.plotter.qt_connection import N1Worker
     from test_plotter_machine import SimulatedGrbl
 
+    if os.name == "nt":
+        def legacy_motion(*_args, **_kwargs):
+            raise AssertionError("Windows commissioning must use the OpenInk transport")
+        for name in ("send_xy_packet", "bounded_pen_up", "run_page"):
+            monkeypatch.setattr(GrblLink, name, legacy_motion)
+
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     port = SimpleNamespace(portName=lambda: "SIM", serialNumber=lambda: "wizard")
     controller = SimulatedGrbl()
+    controller.idle_delay = 42
     origin = (12., 18.)
     expected_dock = origin
     controller.position[:2] = origin
@@ -141,6 +148,12 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves)
         assert w.up == 0. and w.down == (.1 if startup_moves else -.1)
         act(w.advance)
         assert w.stage == "dock" and len(controller.commands) == before_back
+        assert w.dock_diagram.isVisible() and w.dock_diagram.accessibleName() == "示意图"
+        assert "笔架停放的位置" in w.heading.text() and "右侧方向键" in w.instructions.text()
+        assert w.dock_state.text() == "笔尖已离纸 · 设备已停稳"
+        assert w.nudge.parentWidget() is w.dock_state.parentWidget()
+        assert w.nudge.mapTo(w, QtCore.QPoint()).x() > w.dock_diagram.mapTo(w, QtCore.QPoint()).x()
+        assert w.z_feed_row.isHidden() and w.lower_pen.isHidden() and "Z " not in w.position.text()
         # Return from the three-millimetre line and one-millimetre unit probe.
         for _ in range(4):
             act(w.nudge.buttons[(-1, 0)])
@@ -153,6 +166,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves)
         assert panel.dock_trial.origin == origin
         assert "停靠点已确认" in w.heading.text()
         assert w.trial_button.isVisible()
+        assert w.dock_diagram.isHidden() and w.z_feed_row.isVisible()
         assert not w.advance.isEnabled()
         w.nudge.buttons[(0, 1)].click()
         wait()
@@ -193,7 +207,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves)
             act(w.back)
             act(w.nudge.buttons[(1, 0)])
             assert panel.dock_trial is None
-            assert w.advance.text() == "确认停靠点，继续校准"
+            assert w.advance.text() == "确认当前位置，继续 X/Y 校准"
             expected_dock = tuple(controller.position[:2])
             assert expected_dock != origin
             act(w.advance)
@@ -308,7 +322,10 @@ def test_stop_axis_trial_at_or_before_corner(tmp_path, stop_at):
             return f"<{state}|WPos:{xyz}|WCO:0,0,0>"
 
         def stop_on_x(line):
-            if not interrupted and line.startswith(b"G1 X") and serial.position[2] == -1.6 and line != corner:
+            if not interrupted and line == corner and serial.position[2] == -1.6:
+                # Simulate a Stop while the X leg is in flight. A native leg is
+                # sent as one command so there may be no intermediate G-code.
+                serial.position[0] = 37.
                 interrupted.append(True)
                 worker.control.stop_requested.set()
 
@@ -327,3 +344,137 @@ def test_stop_axis_trial_at_or_before_corner(tmp_path, stop_at):
     finally:
         worker.shutdown()
         assert worker.wait(5000)
+
+
+
+@pytest.mark.parametrize("route", ["save", "cancel", "previously-held", "lost", "permanent-switch", "close"])
+def test_stepper_hold_qt_controls(tmp_path, monkeypatch, route):
+    from PySide6 import QtCore, QtWidgets
+    from PySide6.QtTest import QTest
+    from inkstruct.editor.machine_devices import DeviceDialog
+    from inkstruct.editor.machine_initialization import InitializationDialog
+    from inkstruct.editor.machine_panel import MachinePanel
+    from inkstruct.plotter.profiles import DeviceProfile, PlotterProfiles
+    from inkstruct.plotter.qt_connection import N1Worker
+    from test_plotter_machine import SimulatedGrbl
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    serial = SimulatedGrbl()
+    original_delay = 0 if route == "cancel" else 37
+    serial.idle_delay = 255 if route == "previously-held" else original_delay
+
+    def connect(_port):
+        serial.closed = False
+        return serial
+
+    def writes():
+        return [c for c in serial.commands if c.startswith(b"$1=")]
+
+    port = SimpleNamespace(portName=lambda: "SIM", serialNumber=lambda: "stepper")
+    panel = MachinePanel(None, worker_factory=lambda parent: N1Worker(parent, serial_factory=connect),
+                         ports=lambda: [port])
+    panel.set_workspace(tmp_path)
+    panel.save_profile(serial.verified_profile(DeviceProfile.create("模拟设备", "SIM", "stepper")))
+    panel.confirm = lambda *_: True
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda *_: None)
+    manager = DeviceDialog(panel)
+    manager.show()
+
+    def wait():
+        deadline = monotonic() + 12
+        while panel.busy:
+            app.processEvents()
+            sleep(.002)
+            assert monotonic() < deadline, panel.report.text()
+        app.processEvents()
+
+    def click(button):
+        assert button.isVisible() and button.isEnabled(), button.text()
+        if isinstance(button, QtWidgets.QCheckBox):
+            QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton,
+                             pos=QtCore.QPoint(10, button.height() // 2))
+        else:
+            QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
+        wait()
+
+    try:
+        click(manager.link)
+        assert writes() == []
+        if route == "close":
+            before = serial.commands.copy()
+            for close in (lambda: manager.findChild(QtWidgets.QDialogButtonBox).button(
+                    QtWidgets.QDialogButtonBox.StandardButton.Close).click(), manager.close,
+                    lambda: QTest.keyClick(manager, QtCore.Qt.Key.Key_Escape)):
+                manager.show()
+                app.processEvents()
+                panel.busy = "write"
+                manager.refresh()
+                assert not manager.link.isEnabled() and not manager.stepper_hold.isEnabled()
+                close()
+                assert manager.isHidden() and panel.busy == "write" and panel.device
+            assert serial.commands == before
+            panel.busy = None
+            return
+        if route == "permanent-switch":
+            click(manager.stepper_hold)
+            assert panel.stepper_idle_delay == 255 and manager.stepper_hold.isChecked()
+            assert panel.pending_stepper_restore is None
+            click(manager.stepper_hold)
+            assert panel.stepper_idle_delay == original_delay and not manager.stepper_hold.isChecked()
+            assert writes() == [b"$1=255\n", b"$1=37\n"]
+            return
+        wizard = InitializationDialog(panel, manager, section="heights")
+        wizard.show()
+        click(wizard.spring_hold)
+        if route == "previously-held":
+            click(wizard.cancel)
+            assert writes() == [] and serial.idle_delay == 255
+            return
+        assert writes() == [b"$1=255\n"]
+        assert PlotterProfiles(tmp_path).stepper_record(panel.profile)["pending"] == original_delay
+        assert panel.stepper_motion_blocker
+        if route == "save":
+            click(wizard.remember_up)
+            click(wizard.z_down)
+            click(wizard.remember_down)
+            click(wizard.advance)
+            assert wizard.released_calibration and serial.position[2] == 0
+            assert writes() == [b"$1=255\n", b"$1=37\n"]
+            click(wizard.advance)
+            assert not wizard.isVisible() and panel.profile.z_hold_required
+            assert panel.stepper_motion_blocker
+        elif route == "lost":
+            def lost(command):
+                if command == b"$1=37\n":
+                    serial.idle_delay = 255  # The controller did not accept the write.
+                    serial.unavailable = True
+                    raise OSError("USB lost during restore")
+            serial.on_write = lost
+            click(wizard.cancel)
+            assert panel.device is None and panel.pending_stepper_restore == 37
+            click(wizard.cancel)
+            assert not wizard.isVisible()
+            assert PlotterProfiles(tmp_path).stepper_record(panel.profile)["pending"] == 37
+            assert manager.restore_stepper.isVisible() and not manager.restore_stepper.isEnabled()
+            assert "$1=37" in manager.stepper_status.text()
+            serial.unavailable = False
+            serial.on_write = lambda _command: None
+            previous_writes = writes()
+            click(manager.link)
+            assert panel.device is not None and serial.idle_delay == 255, (panel.report.text(), serial.commands[-12:])
+            assert writes() == previous_writes and manager.restore_stepper.isEnabled()
+            click(manager.restore_stepper)
+            assert serial.idle_delay == 37 and panel.pending_stepper_restore is None
+            assert writes() == previous_writes + [b"$1=37\n"]
+            return
+        else:
+            click(wizard.cancel)
+            assert not wizard.isVisible() and not panel.profile.z_hold_required
+            assert writes() == [b"$1=255\n", b"$1=0\n"]
+        assert panel.pending_stepper_restore is None
+        assert serial.idle_delay == original_delay
+    finally:
+        if panel.busy == "write":
+            panel.busy = None
+        panel.shutdown()
+        panel.close()

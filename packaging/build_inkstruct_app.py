@@ -37,6 +37,7 @@ def source_snapshot():
         *sorted((ROOT / "artifacts/external/data_collection/handwriting_collector").rglob("*.py")),
         ROOT / "artifacts/structures/characters.sqlite3",
         ROOT / "artifacts/structures/generation-v2.sqlite3",
+        ROOT / "artifacts/structures/generation-v2-638.sqlite3",
         *sorted((ROOT / "src/inkstruct").rglob("*.py")),
         *sorted((ROOT / "src/inkstruct/editor/resources").glob("*.*")),
         ROOT / "pyproject.toml",

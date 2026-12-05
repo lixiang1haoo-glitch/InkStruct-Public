@@ -16,12 +16,22 @@ from pathlib import Path
 
 from .samples import sha256_file
 
-METHODS = {"v637": "6.3.7", "v637-strict": "6.3.7", "v636": "6.3.6", "v636-strict": "6.3.6", "v634": "6.3.4"}
+METHODS = {"v638": "6.3.8", "v638-strict": "6.3.8", "v637": "6.3.7", "v637-strict": "6.3.7", "v636": "6.3.6", "v636-strict": "6.3.6", "v634": "6.3.4"}
 ARCHIVE_METHODS = frozenset(METHODS)
+STRUCTURE_V2_METHODS = {
+    "v638": "generation-v2-638.sqlite3",
+    "v638-strict": "generation-v2-638.sqlite3",
+    "v637": "generation-v2.sqlite3",
+    "v637-strict": "generation-v2.sqlite3",
+}
+
+
+def structure_v2_path(database, method):
+    return database.with_name(STRUCTURE_V2_METHODS[method])
 VERSION = "desktop-corrected-v61-20261014.1"
 V62_VERSION = "desktop-semantic-v62-20261020.1"
 V63_VERSION = "desktop-connected-v63-2"
-CONNECTED_METHODS = {"v63", "v631", "v634", "v636", "v636-strict", "v637", "v637-strict"}
+CONNECTED_METHODS = {"v63", "v631", *ARCHIVE_METHODS}
 MULTI_CANDIDATE_METHODS = {"v62", *CONNECTED_METHODS}
 SOURCE_METHODS = {"v61", *MULTI_CANDIDATE_METHODS}
 
@@ -156,8 +166,8 @@ class GenerationWorkflow:
             result["import"] = True
             if not self.database.is_file():
                 raise ValueError("结构库缺失，请重新安装完整应用。")
-            if method in {"v637","v637-strict"} and not self.database.with_name("generation-v2.sqlite3").is_file():
-                raise ValueError("缺少 6.3.7 结构库，请使用完整的应用包。")
+            if method in STRUCTURE_V2_METHODS and not structure_v2_path(self.database, method).is_file():
+                raise ValueError(f"缺少 {METHODS[method]} 结构库，请使用完整的应用包。")
             if method not in ARCHIVE_METHODS and method in SOURCE_METHODS and not all(p.is_file() for p in corrections()):
                 raise ValueError("参考修正资源缺失，请重新安装完整应用。")
             result["start"] = True
@@ -220,7 +230,7 @@ class GenerationWorkflow:
                     and profile.get("workflow_version") == workflow_version(method)
                     and path.is_file() and sha256_file(path) == profile.get("sha256")
                     and sha256_file(self.database) == profile.get("database_sha256")
-                    and (method not in {"v637","v637-strict"} or profile.get("structure_v2_sha256")==sha256_file(self.database.with_name("generation-v2.sqlite3")))
+                    and (method not in STRUCTURE_V2_METHODS or profile.get("structure_v2_sha256") == sha256_file(structure_v2_path(self.database, method)))
                     and (method in ARCHIVE_METHODS or method not in CONNECTED_METHODS or connected_profile_valid(profile))):
                 notify("沿用档案", str(path))
                 return profile
@@ -244,7 +254,7 @@ class GenerationWorkflow:
         notify("建档完成", result["message"] + " " + result["profile"])
         return profile
 
-    def import_samples(self, writer, source, method="v637"):
+    def import_samples(self, writer, source, method="v638"):
         report = self._import_batch(writer, source, method)
         write(self.state_path(writer, source), {"import": report, "profiles": {}})
         return {"message": f"导入 {report['accepted_count']} 份样本；跳过 {report['rejected_count']} 个文件。", "report": str(Path(report['index']).with_name('import_report.json'))}

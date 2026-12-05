@@ -831,7 +831,7 @@ def verify_large_fonts(window, out, wait, paths):
 
     workflow = window.generator.centralWidget()
     count = workflow.candidate_limit
-    assert workflow.method.currentData() == 'v637' and count.minimum() == 1 and count.maximum() == 64
+    assert workflow.method.currentData() == 'v638' and count.minimum() == 1 and count.maximum() == 64
     window.tabs.setCurrentIndex(1)
     for value, attempts in ((8, 32), (64, 256)):
         count.setValue(value)
@@ -845,7 +845,7 @@ def verify_large_fonts(window, out, wait, paths):
     window.generator.grab().save(str(out / 'candidate-64.png'))
     count.setValue(8)
     workflow.candidate_preferences.sync()
-    emit('candidate-controls', counts=[8, 64], method='v637', busy_lock=True, generation_started=False)
+    emit('candidate-controls', counts=[8, 64], method='v638', busy_lock=True, generation_started=False)
 
     checked = []
     for index, path in enumerate(paths, 1):
@@ -1678,7 +1678,7 @@ def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=N
         window.close()
 
 
-def verify_v637(window, out, wait):
+def verify_v638(window, out, wait):
     from inkstruct.application import database_path
     from inkstruct.generation_workflow import GenerationWorkflow, read, write
     from inkstruct.fonts.core import FontPackage
@@ -1690,7 +1690,7 @@ def verify_v637(window, out, wait):
     from inkstruct.v634.recommend import recommend
 
     widget = window.generator.centralWidget()
-    assert widget.method.count() == 2 and widget.method.itemData(1) == 'v637-strict' and widget.method.currentData() == 'v637'
+    assert widget.method.count() == 2 and widget.method.itemData(1) == 'v638-strict' and widget.method.currentData() == 'v638'
     assert widget.same_character.isChecked()
     database = database_path()
     repo = StructureRepository(database)
@@ -1742,7 +1742,7 @@ def verify_v637(window, out, wait):
 
     service = GenerationWorkflow(window.workspace, database)
     target = characters + '一林林相森木非'
-    result = service.generate(writer, source, 'v637', target, candidate_limit=4, preparation=lambda *_: None)
+    result = service.generate(writer, source, 'v638', target, candidate_limit=4, preparation=lambda *_: None)
     assert not result['failed_count'] and result['completed_count'] == len(set(target))
     run = Path(result['output'])
     batch = next(b for b in batch_history(service.root/'outputs') if b['path']==run)
@@ -1750,8 +1750,8 @@ def verify_v637(window, out, wait):
     from inkstruct.samples import sha256_file
     protocol = read(run / 'protocol.json')
     assert protocol['categories']['一'][0] == 'R'
-    assert protocol['schema'] == 'inkstruct_637_run_v1' and protocol['method'] == '6.3.7'
-    structure_digest = sha256_file(database.with_name('generation-v2.sqlite3'))
+    assert protocol['schema'] == 'inkstruct_638_run_v1' and protocol['method'] == '6.3.8'
+    structure_digest = sha256_file(database.with_name('generation-v2-638.sqlite3'))
     assert protocol['profile']['structure_v2_sha256'] == structure_digest
     accepted = {}
     for kinds in ('RP','RPAMS'):
@@ -1822,7 +1822,7 @@ def main():
     parser.add_argument('--candidate-check', action='store_true')
     parser.add_argument('--math-settings-check', action='store_true')
     parser.add_argument('--windows-style-check', action='store_true')
-    parser.add_argument('--v637-check', action='store_true')
+    parser.add_argument('--v638-check', action='store_true')
     parser.add_argument('--large-font-check', action='store_true')
     parser.add_argument('--large-font', action='append', type=Path, default=[])
     parser.add_argument('--experience-resources', type=Path)
@@ -1838,12 +1838,12 @@ def main():
         parser.error('--math-settings-check is separate from the other checks')
     if args.experience_resources is not None:
         if any((args.font, args.samples, args.generation_profile, args.candidate_check, args.math_settings_check,
-                args.windows_style_check, args.v637_check, args.large_font_check, args.large_font, args.export_only)):
+                args.windows_style_check, args.v638_check, args.large_font_check, args.large_font, args.export_only)):
             parser.error('--experience-resources is a separate manual import check')
-    elif args.v637_check:
+    elif args.v638_check:
         if any((args.font, args.samples, args.generation_profile, args.candidate_check, args.math_settings_check,
                 args.windows_style_check, args.large_font_check, args.large_font, args.export_only)):
-            parser.error('--v637-check is a separate synthetic generation check')
+            parser.error('--v638-check is a separate synthetic generation check')
     elif args.windows_style_check:
         if sys.platform != "win32" or any((args.samples, args.generation_profile,
                                            args.candidate_check, args.math_settings_check,
@@ -1866,7 +1866,7 @@ def main():
         parser.error('--font and --samples are required unless --generation-profile is supplied')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    if (args.large_font_check or args.math_settings_check or args.windows_style_check or args.v637_check
+    if (args.large_font_check or args.math_settings_check or args.windows_style_check or args.v638_check
             or args.experience_resources):
         # Recovery files must be private too, not only Qt preferences/workspace.
         os.environ['INKSTRUCT_LAYOUT_PREVIEW_HOME'] = str(out / 'private')
@@ -1914,9 +1914,9 @@ def main():
             time.sleep(0.01)
         raise AssertionError((notices, w.editor.status.text()))
 
-    if args.v637_check:
+    if args.v638_check:
         try:
-            result = verify_v637(w, out, wait)
+            result = verify_v638(w, out, wait)
             (out / 'verification.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
         finally:
             w.close()
@@ -2095,9 +2095,9 @@ def main():
     # Both pipelines start from real captures, using the actual UI worker handlers.
     workflow = w.generator.centralWidget()
     assert [workflow.method.itemData(i) for i in range(workflow.method.count())] == [
-        "v637", "v637-strict"
+        "v638", "v638-strict"
     ]
-    assert workflow.method.currentData() == "v637"
+    assert workflow.method.currentData() == "v638"
     assert not workflow.generate_button.isEnabled()
     workflow.writer.setText(args.writer)
     workflow.samples.setText(str(args.samples))
@@ -2114,7 +2114,7 @@ def main():
     from inkstruct.assets.resolver import AssetResolver
     from inkstruct.document.editing import SourceSession
     generation_reports = {}
-    for method in ("v637",):
+    for method in ("v638",):
         workflow.method.setCurrentIndex(workflow.method.findData(method))
         assert workflow.generate_button.isEnabled(), workflow.log.toPlainText()
         workflow.last_generated_run = None
@@ -2148,7 +2148,7 @@ def main():
     # User default is independent of last selection or old settings.
     from inkstruct.desktop import main as generator
     fresh = generator(["check"], create_only=True, workspace=out/"fresh", database=None)
-    assert fresh.centralWidget().method.currentData() == "v637"
+    assert fresh.centralWidget().method.currentData() == "v638"
     fresh.close()
     # Exercise the real library handler, including the worker-to-UI summary.
     original_picker = QtWidgets.QFileDialog.getOpenFileNames
@@ -2413,7 +2413,7 @@ def main():
         "preview_companion_process": True,
         "preview_cache_within_budget": editor.canvas.preview_cache.weight <= editor.canvas.preview_cache.max_weight,
         "generation": generation_reports,
-        "default_generation_method": "v637",
+        "default_generation_method": "v638",
         "source_font": str(args.font),
         "input_and_paste": True,
         "frozen_document_exact": True,

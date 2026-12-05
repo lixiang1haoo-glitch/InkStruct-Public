@@ -2,6 +2,7 @@
 from dataclasses import replace
 from threading import Event
 from time import monotonic, sleep
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -46,6 +47,8 @@ def test_stop_from_sidebar(tmp_path, monkeypatch, scenario):
             sleep(.003)
         app.processEvents()
 
+    pen_prefix = b"G1 G90 Z" if sys.platform == "win32" else b"G1 Z"
+
     def observe(cmd):
         if cmd.startswith(b"G90 G53 G1 Z"):
             wire.position[2] = float(cmd.split()[3][1:]) - offset[2]
@@ -63,7 +66,7 @@ def test_stop_from_sidebar(tmp_path, monkeypatch, scenario):
                 offset[1] += 1.
             if scenario == "alarm":
                 wire.responses.append("ALARM:1")
-        elif scenario == "lift-stuck" and cmd.startswith(b"G1 Z0 "):
+        elif scenario == "lift-stuck" and cmd.startswith(pen_prefix + b"0 "):
             wire.position[2] = drive.default
         elif scenario == "dock-missed" and cmd.startswith(b"G1 X") and wire.position[:2] == list(dock):
             wire.position[0] += 2.
@@ -108,10 +111,10 @@ def test_stop_from_sidebar(tmp_path, monkeypatch, scenario):
             stop = wire.commands.index(b"!")
             tail = wire.commands[stop:]
             assert tail.count(b"\x18") == 1 and b"~" not in tail
-            assert next(c for c in tail if c.startswith(b"G1 ")).startswith(f"G1 Z{drive.up:g} ".encode())
+            assert next(c for c in tail if c.startswith(b"G1 ")).startswith(pen_prefix + f"{drive.up:g} ".encode())
             if scenario == "com4":
-                assert b"G1 Z2 F9000\n" in tail
-            assert not any(c.startswith(b"G1 G90 Z") for c in tail)
+                assert pen_prefix + b"2 F9000\n" in tail
+            assert sum(c.startswith(pen_prefix) for c in tail) == 1
         if scenario != "dry":
             completed, uncertain = panel.journal.read()
             assert completed < len(ops) and (completed or uncertain)

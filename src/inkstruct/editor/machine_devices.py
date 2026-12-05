@@ -188,6 +188,19 @@ class DeviceDialog(QtWidgets.QDialog):
         locate.addWidget(pair_widget((self.datum_park, self.datum_reset)))
         options.addWidget(locating)
 
+        hold = QtWidgets.QGroupBox("电机空闲保持")
+        hold_layout = QtWidgets.QVBoxLayout(hold)
+        self.stepper_hold = QtWidgets.QCheckBox("持续保持所有轴")
+        self.stepper_hold.clicked.connect(self.change_stepper_hold)
+        hold_layout.addWidget(self.stepper_hold)
+        self.stepper_status = label("")
+        hold_layout.addWidget(self.stepper_status)
+        hold_layout.addWidget(label("持续保持会使所有轴通电，电机和驱动可能发热。"
+                                    "释放后，弹簧可能带动笔尖回弹，请核对实际位置。"))
+        self.restore_stepper = panel.button("恢复校准前的电机设置…", self.restore_stepper_hold)
+        hold_layout.addWidget(self.restore_stepper)
+        options.addWidget(hold)
+
         form.addStretch()
         self.error = label("")
         col.addWidget(self.error)
@@ -310,12 +323,13 @@ class DeviceDialog(QtWidgets.QDialog):
         self.sheet_restore.setEnabled(ready and not self.panel.needs_control_probe)
         self.datum_status.setText(status_text)
         self.datum_register.setText("重新初始化…" if datum else "开始初始化…")
-        self.datum_register.setEnabled(ready and not trial)
+        self.datum_register.setEnabled(ready and not trial and self.panel.pending_stepper_restore is None)
         self.set_new_dock.setVisible(located)
         self.set_new_dock.setEnabled(self.panel.can_reset_dock)
         for button in (self.check_directions, self.adjust_height):
             button.setVisible(datum is not None)
-            button.setEnabled(ready and not trial and not self.panel.needs_control_probe)
+            button.setEnabled(ready and not trial and not self.panel.needs_control_probe
+                              and self.panel.pending_stepper_restore is None)
         self.datum_park.setVisible(located)
         self.datum_park.setEnabled(readable and located and (area is None or
                                    (area.contains(self.panel.frame) and area.contains(self.panel.device.position[:2]))))
@@ -329,6 +343,18 @@ class DeviceDialog(QtWidgets.QDialog):
         self.link.setText(self.panel.link_button.text())
         self.position.setText(self.coordinate_text())
         self.error.setText(self.panel.report.text())
+        delay = self.panel.stepper_idle_delay
+        original = self.panel.pending_stepper_restore
+        with QtCore.QSignalBlocker(self.stepper_hold):
+            self.stepper_hold.setChecked(delay == 255)
+        self.stepper_hold.setEnabled(self.panel.can_configure_stepper and original is None)
+        self.restore_stepper.setVisible(original is not None)
+        self.restore_stepper.setEnabled(self.panel.can_configure_stepper)
+        text = ("连接后读取设备设置。" if not connected else "设备保持状态未知。" if delay is None else
+                "设备当前持续保持（$1=255）。" if delay == 255 else f"设备停稳 {delay} ms 后释放（$1={delay}）。")
+        if original is not None:
+            text += f" 校准前的 $1={original} 仍待恢复。"
+        self.stepper_status.setText(text)
         self.stop.setVisible(self.panel.is_moving)
         self.stop.setEnabled(self.panel.stop_button.isEnabled())
         self.raise_button.setEnabled(not pending)
@@ -342,6 +368,35 @@ class DeviceDialog(QtWidgets.QDialog):
             except (OSError, ValueError) as error:
                 self.show_jog_step(1)
                 self.error.setText(f"点动步长未能读取。{error}")
+
+    def change_stepper_hold(self, enabled):
+        panel = self.panel
+        current = panel.stepper_idle_delay
+        self.refresh()
+        if not panel.can_configure_stepper or panel.pending_stepper_restore is not None:
+            return
+        if enabled:
+            target = 255
+            question = "所有轴将持续通电，电机和驱动可能发热。请确认设备适用，并确认笔尖已离纸。"
+        else:
+            target = panel.stepper_record.get("release")
+            if target is None:
+                target, ok = QtWidgets.QInputDialog.getInt(
+                    self, "停稳后释放电机", "按设备建议填写释放延时（ms）", 25, 0, 254
+                )
+                if not ok:
+                    return
+            question = f"恢复停稳 {target} ms 后释放电机？请确认笔尖已离纸，并在恢复后观察实际位置。"
+        if current != target and panel.confirm("更改电机空闲保持", question):
+            panel.set_stepper_idle_delay(target)
+
+    def restore_stepper_hold(self):
+        original = self.panel.pending_stepper_restore
+        if original is not None and self.panel.can_configure_stepper and self.panel.confirm(
+            "恢复校准前的电机设置",
+            f"请确认笔尖已离纸。恢复 $1={original} 后，请观察笔尖是否回弹。"
+        ):
+            self.panel.set_stepper_idle_delay(original, restore=True)
 
     def coordinate_text(self):
         panel = self.panel
@@ -423,9 +478,4 @@ class DeviceDialog(QtWidgets.QDialog):
     def reject(self):
         if self.diagnostics is not None and self.diagnostics.active:
             self.diagnostics.reject()
-        if not self.panel.closing and self.panel.is_moving:
-            self.error.setText("请先完成或停止设备运动。")
-            return
-        if not self.panel.closing and self.panel.busy in {"position-read", "position-datum"}:
-            return
         super().reject()

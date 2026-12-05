@@ -126,6 +126,7 @@ class N1Worker(QtCore.QThread):
         self.retained_port = None
         self.queue_needs_clear = False
         self.max_xy_feed = None
+        self.reported_idle_delay = None
 
     def submit(self, kind, *arguments):
         if self.closing:
@@ -288,6 +289,9 @@ class N1Worker(QtCore.QThread):
                         link = GrblLink(serial, drive=drive, trace=self.trace, phase=self.phase.emit,
                                         progress=self.progress.emit,
                                         pen_state=lambda state: self.pen_state.emit(control, state))
+                        if sys.platform == "win32":
+                            from . import openink
+                            link.motion_engine = openink
                         if len(args) > 1 and getattr(serial, "usb_serial", expected_serial) != expected_serial:
                             raise MachineError("USB 设备与档案不符，请断开串口后重新选择写字机。")
                         self.trace.record("连接", "复用已打开的串口" if recovering else "已打开所选串口")
@@ -355,6 +359,8 @@ class N1Worker(QtCore.QThread):
                         self.measured_control = ControlEvidence(link.firmware_report, link.declared_scale,
                                                                 link.mm_per_report_unit, self.drive)
                         self.mm_per_report_unit = link.mm_per_report_unit
+                    elif kind == "idle-delay":
+                        result = link.configure_idle_delay(*args, control)
                     elif (managed and self.needs_probe and kind not in {"pen", "position-read"}):
                         raise ValueError("请在初始化向导中识别坐标单位。")
                     elif kind == "position-datum":
@@ -465,6 +471,7 @@ class N1Worker(QtCore.QThread):
                             self.startup_anchor = result
                         if link.referenced_idle_xy is not None and result.state == "Idle":
                             link.referenced_idle_xy = result.position[:2]
+                    self.reported_idle_delay = link.reported_idle_delay if link is not None else None
                     self.trace.record("结果", f"{result}" if result is not None else "已断开")
                     self.succeeded.emit(kind, result)
                 # A failed request must not unwind the serial owner's event loop.
@@ -517,6 +524,8 @@ class N1Worker(QtCore.QThread):
                         except Exception as log_error:
                             detail += f" 本次故障记录未保存：{log_error}"
                     self.trace.record("处理结果", detail)
+                    self.reported_idle_delay = (link.reported_idle_delay if link is not None
+                                                and not self.retained_port else None)
                     self.failed.emit(kind, detail, session_lost)
                 finally:
                     if kind == "debug-console":

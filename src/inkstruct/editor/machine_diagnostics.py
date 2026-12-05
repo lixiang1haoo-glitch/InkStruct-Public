@@ -99,7 +99,7 @@ class DiagnosticDialog(QtWidgets.QDialog):
         if self.active:
             self.release_port()
         elif self.panel.confirm("接管写字机串口", "手动指令可能移动笔架、改写固件设置或改变坐标。"
-                                "连接时 InkStruct 会重新确认 $1=255。确认接管？"):
+                                "交还串口时会重新核对设备状态。确认接管？"):
             self.active = self.panel.submit("debug-console")
             if self.active:
                 self.entry.setFocus()

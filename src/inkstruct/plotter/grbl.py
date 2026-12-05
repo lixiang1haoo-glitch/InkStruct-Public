@@ -329,6 +329,8 @@ class GrblLink:
         self.probing_jog = False
         self.motion_active = False
         self.max_xy_feed = None
+        self.reported_idle_delay = None
+        self.motion_engine = None
         self.xy_window = None
         self.referenced_idle_xy = None
         self.firmware_report = ""
@@ -497,9 +499,33 @@ class GrblLink:
         values = [line for line in settings if re.match(r"^\$1\s*=", line)]
         match = (re.fullmatch(r"\$1\s*=\s*([0-9]{1,3})(?:\.0+)?\s*(?:\([^()]*\))?", values[0])
                  if len(values) == 1 else None)
-        if not match or int(match[1]) > 255:
-            raise MachineError("设备未报告可确认的 $1 空闲延时。请核对固件是否支持 Grbl 步进电机保持设置。")
-        return int(match[1])
+        return int(match[1]) if match and int(match[1]) <= 255 else None
+
+    def configure_idle_delay(self, value, expected, control):
+        if type(value) is not int or not 0 <= value <= 255:
+            raise ValueError("电机空闲延时须在 0–255 之间。")
+        state = self.require_idle(control)
+        self.reported_idle_delay = None
+        current = self.step_idle_delay(self.command("$$", control))
+        self.reported_idle_delay = current
+        if current is None:
+            raise ValueError("未能核对设备的 $1，未修改设置。")
+        if current == value:
+            return state
+        if current != expected:
+            raise ValueError(f"设备的 $1 已变化（当前 {current}），请核对后重试。")
+        if self.trace:
+            self.trace.record("步进电机保持", f"用户确认 $1={current} → {value}")
+        # Wait for acknowledgement before reading back a persistent write.
+        self.reported_idle_delay = None
+        if self.motion_engine is None:
+            self.command(f"$1={value}", control)
+        else:
+            self.motion_engine.write_idle_delay(self, control, value)
+        self.reported_idle_delay = self.step_idle_delay(self.command("$$", control))
+        if self.reported_idle_delay != value:
+            raise ValueError(f"设备未确认保存 $1={value}，读回 {self.reported_idle_delay}。")
+        return self.require_idle(control)
 
     def connect(self, evidence=None, *, commissioning=False, control=None):
         self.observing_startup = commissioning
@@ -523,6 +549,7 @@ class GrblLink:
         # No line command has been sent on this connection yet.
         self.responses.clear()
         settings = self.command("$$")
+        self.reported_idle_delay = self.step_idle_delay(settings)
         # GRBL reports the individual X and Y axis caps in mm/min ($110/$111).
         limits = {"110": [], "111": []}
         for line in settings:
@@ -568,20 +595,6 @@ class GrblLink:
             return state
 
         status = read_idle()
-        idle_delay = self.step_idle_delay(settings)
-        if idle_delay != 255:
-            if self.trace:
-                self.trace.record("步进电机保持", f"原值 $1={idle_delay}，设置为 255")
-            # Wait for the acknowledgement before transmitting anything else:
-            # Grbl can disable serial RX interrupts during EEPROM writes.
-            try:
-                self.command("$1=255", control)
-                verified = self.step_idle_delay(self.command("$$", control))
-            except MachineError as error:
-                raise MachineError(f"无法设置或确认 $1=255：{error}") from error
-            if verified != 255:
-                raise MachineError(f"设备未保存 $1=255，读回 $1={verified}。")
-            status = read_idle()
         deadline = monotonic() + WCO_WAIT_SECONDS
         while status.offset is None and monotonic() < deadline:
             sleep(min(.05, max(0., deadline - monotonic())))
@@ -593,7 +606,7 @@ class GrblLink:
                     # This optional query cannot qualify a connection for automatic recovery.
                     break
         if self.trace:
-            self.trace.record("步进电机保持", "已确认 $1=255")
+            self.trace.record("步进电机保持", f"只读 $1={self.reported_idle_delay}")
         self.observing_startup = False
         return status
 
@@ -628,7 +641,10 @@ class GrblLink:
 
         self.probing_jog = self.motion_active = True
         try:
-            self.command("$J=G91 G21 X1 F60", control)
+            if self.motion_engine is None:
+                self.command("$J=G91 G21 X1 F60", control)
+            else:
+                self.motion_engine.unit_probe(self, control, observe)
             deadline = monotonic() + 4
             previous = None
             while monotonic() < deadline:
@@ -712,6 +728,9 @@ class GrblLink:
     def pen(self, height, control, feed=None):
         if feed is None:
             feed = (control.z_feed if control is not None else None) or manual_z_feed(self.drive.positive)
+        if self.motion_engine is not None:
+            self.motion_engine.send_pen(self, control, height, feed)
+            return
         try:
             self.command(f"G1 Z{height:g} F{feed}", control)
         except CommandRejected as error:
@@ -830,6 +849,9 @@ class GrblLink:
 
     def move_path(self, state, points, area, feed, z, control, *, segment_travel=True, lower_pen=False, z_feed=None):
         state = self.manual_at_rest(state, control)
+        if self.motion_engine is not None:
+            return self.motion_engine.travel(self, state, points, area, feed, z, control,
+                                             segment_travel=segment_travel)
         if self.segment_unbounded_travel and segment_travel and area is None and z == self.drive.up:
             return self.bounded_pen_up(state, points, feed, control)
         start = state.position[:2]
@@ -980,7 +1002,8 @@ class GrblLink:
     def enter_motion(self, control, *, anchor=None, z_feed=None):
         self.motion_active = True
         self.phase("running")
-        self.command("G21 G90 G94", control)
+        if self.motion_engine is None:
+            self.command("G21 G90 G94", control)
         self.pen(self.drive.up, control, z_feed)
         return self.wait_idle(control, z=self.drive.up, anchor=anchor)
 
@@ -1034,7 +1057,8 @@ class GrblLink:
         if area:
             area.require(start, '方向核对起点')
             area.require(end, '方向核对终点')
-        self.command('G21 G90 G94', control)
+        if self.motion_engine is None:
+            self.command('G21 G90 G94', control)
         self.motion_active = True
         return self.move_path(state, (end,), area, 300, state.position[2], control, segment_travel=False)
 
@@ -1072,7 +1096,8 @@ class GrblLink:
                 state = pen_move(self, control, z, z_feed, initial=state)
             return confirm(state, point, z)
 
-        self.command("G21 G90 G94", control)
+        if self.motion_engine is None:
+            self.command("G21 G90 G94", control)
         self.motion_active = True
         self.phase("running")
         state = origin
@@ -1129,7 +1154,8 @@ class GrblLink:
         self.motion_active = True
         self.phase("running")
         height = height if down else self.drive.up
-        self.command("G21 G90 G94", control)
+        if self.motion_engine is None:
+            self.command("G21 G90 G94", control)
         result = self.change_height(state, height, control, manual=manual, previous_drive=previous_drive, feed=feed)
         return result
 
@@ -1139,7 +1165,12 @@ class GrblLink:
             area.require(state.position[:2], "试触纸位置")
         self.enter_motion(control)
         self.pen(self.drive.default, control)
-        self.command("G4 P0.3", control)
+        if self.motion_engine is None:
+            self.command("G4 P0.3", control)
+        else:
+            self.wait_idle(control, z=self.drive.default)
+            control.stop_requested.wait(.3)
+            self.checkpoint(control)
         self.pen(self.drive.up, control)
         return self.wait_idle(control, z=self.drive.up)
 
@@ -1147,6 +1178,8 @@ class GrblLink:
         # Try a controlled halt before clearing queued moves. Position is
         # considered untrusted after reset, even if the controller reports Idle.
         self.motion_active = False
+        if self.motion_engine is not None:
+            return self.motion_engine.abort_motion(self)
         try:
             self.send("!")
             deadline = monotonic() + 1.2

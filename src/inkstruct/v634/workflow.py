@@ -11,7 +11,7 @@ import numpy as np
 
 from ..assets.glyph_provider import GlyphMetrics
 from ..fonts.core import encoded, sha, validate_trajectory, validate_summary
-from ..generation_workflow import write
+from ..generation_workflow import STRUCTURE_V2_METHODS, structure_v2_path, workflow_version, write
 from ..samples import iter_index, sha256_file
 from .archive import Structures, extract
 from .engine import Engine
@@ -44,10 +44,13 @@ def build_archive(writer, batch, repo, folder, cancelled=lambda: False, *, metho
         )
     if not samples:
         raise ValueError("没有包含有效笔迹的样本。")
-    if method in {"v637", "v637-strict"}:
-        from ..v637.workflow import build, rules_path
-        archive = build(samples, repo, check, strict=method == 'v637-strict')
-        archive['structure_v2_sha256'] = sha256_file(rules_path(repo))
+    if method in STRUCTURE_V2_METHODS:
+        if method.startswith("v638"):
+            from ..v638.workflow import build
+        else:
+            from ..v637.workflow import build
+        archive = build(samples, repo, check, strict=method.endswith("-strict"))
+        archive["structure_v2_sha256"] = sha256_file(structure_v2_path(repo.path, method))
     elif method in {"v636", "v636-strict"}:
         from ..v636.archive import build
 
@@ -56,7 +59,7 @@ def build_archive(writer, batch, repo, folder, cancelled=lambda: False, *, metho
         bank, roots = extract(samples, Structures(repo), check)
         archive = dict(samples=samples, roots=roots, bank=bank)
     archive["writer"] = writer
-    version = "6.3.7" if method in {"v637", "v637-strict"} else "6.3.6" if method in {"v636", "v636-strict"} else "6.3.4"
+    version = workflow_version(method)
     folder.mkdir(parents=True)
     path = folder / f"author{method[1:]}.json.gz"
     with gzip.open(path, "wb", compresslevel=2) as file:
@@ -94,6 +97,9 @@ def load_engine(repo, writer, profile, index=None, outline=None):
         archive = mapped_archive(index)
     if archive["writer"] != writer:
         raise ValueError("档案作者不符")
+    if profile.get("method") in {"v638", "v638-strict"}:
+        from ..v638.workflow import Engine as ReviewedEngine
+        return ReviewedEngine(repo, archive, index, outline)
     if profile.get("method") in {"v637", "v637-strict"}:
         from ..v637.workflow import Engine as StructureEngine
         return StructureEngine(repo, archive, index, outline)
@@ -140,7 +146,7 @@ def results(repo, writer, profile, chars, limit, replay, workers, cancelled):
 
     count = worker_count(len(chars), workers)
     index = outline = None
-    if profile.get("method") in {"v637", "v637-strict"}:
+    if profile.get("method") in STRUCTURE_V2_METHODS:
         from ..v637.prepared import prepare_core, prepare_outline
         def check():
             if cancelled():
@@ -200,9 +206,7 @@ def run(
     output.mkdir(parents=True)
     write(output / "target-manifest.json", manifest)
     info = dict(
-        schema="inkstruct_637_run_v1" if profile.get("method") in {"v637", "v637-strict"} else "inkstruct_636_run_v1"
-        if profile.get("method") in {"v636", "v636-strict"}
-        else "inkstruct_634_run_v1",
+        schema=f"inkstruct_{profile.get('method', 'v634').split('-')[0][1:]}_run_v1",
         writers=[writer],
         method=profile.get("workflow_version", "6.3.4"),
         version=profile.get("workflow_version", "6.3.4"),
@@ -294,7 +298,7 @@ def adapt(candidate):
     refs = [s["order"] for s in sources if s["kind"] == "reference"]
     version = candidate.get("version", "6.3.4")
     singles = [
-        s["order"] for s in sources if s["kind"] == "author_single_stroke" and version in {"6.3.6","6.3.7"}
+        s["order"] for s in sources if s["kind"] == "author_single_stroke" and version in {"6.3.6", "6.3.7", "6.3.8"}
     ]
     author = [
         s["order"]
@@ -310,7 +314,7 @@ def adapt(candidate):
         valid = (
             len(author) == len(strokes)
             and not singles
-            and (version in {"6.3.6","6.3.7"} or len({tuple(s["slots"]) for s in sources}) >= 2)
+            and (version in {"6.3.6", "6.3.7", "6.3.8"} or len({tuple(s["slots"]) for s in sources}) >= 2)
         )
     elif kind == "A":
         valid = bool(singles) and len(author) == len(strokes)

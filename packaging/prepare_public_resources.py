@@ -112,22 +112,31 @@ def main():
             rebuild(staged, lock["makemeahanzi_revision"], expected["locale_set"], expected["revision"])
             result = verify_structure(staged, expected)
             os.link(staged, DATABASE)
+    structures = {
+        "generation_structure": "generation-v2.sqlite3",
+        "generation_structure_638": "generation-v2-638.sqlite3",
+    }
+    verified = {key: prepare_generation_structure(lock[key], filename) for key, filename in structures.items()}
+    print(json.dumps({**verified, "verified_downloads": len(lock["downloads"]), "structure": result}, indent=2))
+
+
+def prepare_generation_structure(rules, filename):
     import lzma
-    rules = lock["generation_structure"]
-    target = DATABASE.with_name("generation-v2.sqlite3")
-    packed = ROOT / "packaging/generation-v2.sqlite3.xz"
+
+    target = DATABASE.with_name(filename)
+    packed = ROOT / "packaging" / (filename + ".xz")
     if digest(packed) != rules["packed_sha256"]:
-        raise ValueError("Generation rules archive checksum mismatch")
+        raise ValueError(f"Generation rules archive checksum mismatch: {filename}")
     if not target.exists():
         with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
             stage = Path(tmp) / target.name
             stage.write_bytes(lzma.decompress(packed.read_bytes()))
             if digest(stage) != rules["file_sha256"]:
-                raise ValueError("Generation rules checksum mismatch")
+                raise ValueError(f"Generation rules checksum mismatch: {filename}")
             os.link(stage, target)
     if digest(target) != rules["file_sha256"]:
-        raise ValueError("Installed generation rules checksum mismatch")
-    print(json.dumps({"generation_structure":rules, "verified_downloads": len(lock["downloads"]), "structure": result}, indent=2))
+        raise ValueError(f"Installed generation rules checksum mismatch: {filename}")
+    return rules
 
 
 if __name__ == "__main__":

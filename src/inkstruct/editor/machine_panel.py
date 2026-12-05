@@ -190,6 +190,8 @@ class MachinePanel(QtWidgets.QWidget):
         self.plan_error = self.placement_error = ""
         self.device = self.busy = None
         self.pen_height_uncertain = False
+        self.stepper_record = {}
+        self.stepper_request = None
         self.connection_id = None
         self.frame = None  # WPos of the physical datum in this connection only.
         self.fixture_placement = self.inherited_placement = None
@@ -373,6 +375,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.apply_profile()
 
     def reload_profiles(self):
+        self.stepper_record = self.store.stepper_record(self.profile) if self.profile and self.store else {}
         with QtCore.QSignalBlocker(self.device_picker):
             self.device_picker.clear()
             if not self.profiles:
@@ -685,6 +688,9 @@ class MachinePanel(QtWidgets.QWidget):
 
         if self.busy is not None or self.device is None or self.dock_trial is not None:
             return
+        if self.pending_stepper_restore is not None:
+            self.message("请先在设备管理恢复上次校准的电机设置。", error=True)
+            return
         dialog = InitializationDialog(self, parent or self, section=section)
         try:
             dialog.exec()
@@ -704,6 +710,60 @@ class MachinePanel(QtWidgets.QWidget):
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
+
+    @property
+    def stepper_idle_delay(self):
+        if self.device is not None:
+            return getattr(self.worker, "reported_idle_delay", None)
+        return None
+
+    @property
+    def pending_stepper_restore(self):
+        return self.stepper_record.get("pending")
+
+    @property
+    def can_configure_stepper(self):
+        return (self.device is not None and self.device.state == "Idle" and self.busy is None
+                and not self.closing and not self.startup_pending
+                and not getattr(self.worker, "retained_port", None)
+                and self.stepper_idle_delay is not None)
+
+    @property
+    def stepper_motion_blocker(self):
+        if self.pending_stepper_restore is not None:
+            return "请先在设备管理恢复临时电机保持设置。"
+        if self.profile and self.profile.z_hold_required and self.stepper_idle_delay != 255:
+            return "此笔高只在持续保持时有效。请核对设备设置或重新校准笔高。"
+        return ""
+
+    def save_stepper_record(self, record):
+        self.store.save_stepper_record(self.profile, record)
+        self.stepper_record = record
+
+    def set_stepper_idle_delay(self, value, *, temporary=False, restore=False):
+        if not self.can_configure_stepper:
+            return False
+        current = self.stepper_idle_delay
+        pending = self.pending_stepper_restore
+        if restore and value != pending or not restore and pending is not None:
+            return False
+        if temporary and (value != 255 or current == 255 or self.setup_profile is None):
+            return False
+        try:
+            # Persist the real previous value before a temporary controller write.
+            if current < 255 and value == 255:
+                record = {**self.stepper_record, "release": current}
+                if temporary:
+                    record["pending"] = current
+                self.save_stepper_record(record)
+        except (OSError, ValueError) as error:
+            self.message(f"无法保存电机设置恢复记录：{error}", error=True)
+            return False
+        self.stepper_request = value, restore
+        if self.submit("idle-delay", value, current):
+            return True
+        self.stepper_request = None
+        return False
 
     def capture_position(self, callback, *, datum=False, commissioning=False, height=False):
         if self.device is None:
@@ -1291,6 +1351,8 @@ class MachinePanel(QtWidgets.QWidget):
             if self.available_port() is None:
                 return "未找到所选设备的串口。请连接设备并在设备管理中刷新。", None
             return "请连接所选写字机。", None
+        if self.stepper_motion_blocker:
+            return self.stepper_motion_blocker, self.manage_devices
         if not self.datum_located:
             return "请初始化或恢复停靠点。", None
         if not document_ready or self.page_list.currentRow() < 0:
@@ -1434,9 +1496,12 @@ class MachinePanel(QtWidgets.QWidget):
         if retained and kind not in {"connect", "disconnect", "debug-console"}:
             self.communication.record("操作被拦截", f"{kind} · 请先重新读取 {retained} 状态")
             return False
-        motion = kind not in {"startup-rest", "connect", "disconnect", "position-datum", "position-read", "position-height", "debug-console"}
+        motion = kind not in {"startup-rest", "connect", "disconnect", "position-datum", "position-read", "position-height", "debug-console", "idle-delay"}
         if self.startup_pending and kind not in {"connect", "disconnect", "startup-rest", "debug-console"}:
             self.message("请在设备管理或初始化向导确认开机动作已结束。", error=True)
+            return False
+        if kind in {"write", "dry", "return", "page-return", "axis-trial"} and self.stepper_motion_blocker:
+            self.message(self.stepper_motion_blocker, error=True)
             return False
         trial = self.dock_trial
         commissioning = trial and trial.connection == self.connection_id
@@ -1935,6 +2000,17 @@ class MachinePanel(QtWidgets.QWidget):
                     message = "已连接。请确认原停靠点，或用已实测的纸面标记恢复位置。"
                 else:
                     message = "已连接。请完成写字机初始化。"
+                if self.pending_stepper_restore is not None:
+                    message += " 上次校准的电机设置待恢复，请打开设备管理核对。"
+        elif kind == "idle-delay":
+            request, self.stepper_request = self.stepper_request, None
+            value, restore = request if request else (self.stepper_idle_delay, False)
+            message = f"已核对设备电机设置（$1={value}）。"
+            if restore or value is not None and value < 255:
+                try:
+                    self.save_stepper_record({"release": value})
+                except (OSError, ValueError) as error:
+                    message += f" 恢复记录未能更新：{error}"
         elif kind in {"position-read", "position-datum", "position-height"}:
             pending, self.position_callback = self.position_callback, None
             if pending is not None:
@@ -2004,6 +2080,10 @@ class MachinePanel(QtWidgets.QWidget):
             return
         if kind == "write":
             self.stop_write_clock()
+        if kind == "idle-delay":
+            self.stepper_request = None
+            if self.pending_stepper_restore is not None:
+                detail += " 临时电机保持仍待核对，请在设备管理恢复原设置。"
         self.busy = None
         self.confirm_dock_on_rest = False
         self.position_callback = None
