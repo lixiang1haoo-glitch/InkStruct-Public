@@ -82,7 +82,7 @@ class ResolvedGlyph:
         return (
             "centerline"
             if all(len(set(stroke)) >= 2 for stroke in self.strokes)
-            else "point-adaptation-required"
+            else "stationary-dot"
         )
 
     @property

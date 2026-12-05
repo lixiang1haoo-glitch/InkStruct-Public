@@ -13,14 +13,17 @@ from .constructions import accent_geometry, array_geometry
 from .delimiters import delimiter_frame, delimiter_paths, node_delimiters
 from .parser import BINARY, OPERATORS, RELATION
 from .sample_constructions import (
+    MissingRadicalOverbar,
     delimiter_sample_paths,
     fraction_paths,
+    radical_hook_paths,
+    radical_overbar_paths,
     radical_sample_paths,
     sample_occurrence,
 )
 from .style import MathStyle
 
-MATH_LAYOUT_VERSION = "handwritten-math-m5-constructions-v1/sample-constructions-v2/auto-scripts-v1/compact-digit-floor-v1/latex-arguments-v2/sampled-accents-v1/axis-delimiters-v3/break-commands-v1/compact-only-v1"
+MATH_LAYOUT_VERSION = "handwritten-math-m5-constructions-v1/sample-constructions-v3/auto-scripts-v1/compact-digit-floor-v1/latex-arguments-v2/sampled-accents-v1/axis-delimiters-v3/break-commands-v1/compact-only-v1"
 
 
 @dataclass(frozen=True)
@@ -262,14 +265,6 @@ def measure_math(
                         advance += extra
                 ascent = max(0, metrics.baseline - bounds[1]) * em + radius
                 descent = max(0, bounds[3] - metrics.baseline) * em + radius
-                if glyph.machine_capability != "centerline":
-                    issues.append(
-                        Diagnostic(
-                            "point-adaptation-required",
-                            "Math symbol requires an explicit machine dot adapter",
-                            node.span,
-                        )
-                    )
             except ValueError as error:
                 status = "missing"
                 issues.append(Diagnostic("asset-missing", str(error), node.span))
@@ -626,23 +621,43 @@ def measure_math(
             )
             lines, issues = (line,), ()
             if style.radical_source == "sample":
+                overbar = ()
+
+                def build_radical(glyph):
+                    nonlocal overbar
+                    try:
+                        return radical_sample_paths(
+                            glyph, start=start, hook_width=hook_width, width=width,
+                            bar_bottom=top, bottom=content.descent, radius=radius,
+                        )
+                    except MissingRadicalOverbar:
+                        joint = start + hook_width + radius
+                        end = width - radius
+                        for character in ("−", "-", "="):
+                            overbar, _ = sampled(
+                                node, "radical-overbar", character, "sample-overbar-length-v1",
+                                lambda donor: radical_overbar_paths(
+                                    donor, left=joint, right=end, underside=top, em=em,
+                                ),
+                            )
+                            if overbar is not None:
+                                break
+                        if overbar is None:
+                            overbar = (rule(node, "radical-overbar", ((joint, top), (end, top))),)
+                        join_y = min(overbar[0].points)[1]
+                        return radical_hook_paths(
+                            glyph, start=start + radius, joint=joint, top=join_y, bottom=content.descent,
+                        )
+
                 paths, issues = sampled(
                     node,
                     "radical",
                     "√",
                     "sample-radical-compact-v2",
-                    lambda glyph: radical_sample_paths(
-                        glyph,
-                        start=start,
-                        hook_width=hook_width,
-                        width=width,
-                        bar_bottom=top,
-                        bottom=content.descent,
-                        radius=radius,
-                    ),
+                    build_radical,
                 )
                 if paths is not None:
-                    lines = paths
+                    lines = (*paths, *overbar)
             placements = [(degree, 0, -0.55 * content.ascent - degree.descent)] if degree else []
             placements.append((content, content_x, 0))
             result = combine(em, placements, lines, width)

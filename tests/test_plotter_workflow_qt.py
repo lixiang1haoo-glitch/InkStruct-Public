@@ -26,6 +26,8 @@ def exercise(folder):
 
     app = QtWidgets.QApplication([])
     mock = SimulatedGrbl()
+    mock.xy_settings = ("$11=0.010", "$110=8000", "$111=8000", "$112=8000",
+                        "$120=3000", "$121=3000", "$122=3000")
     snap = LayoutSnapshot("s", "k", "d", 0, PageProfile(70, 60, 5),
         (Page(index=0, fragments=(), paint_ops=tuple(
          PaintOp(f"table:border:{i}", ((x,10.),(x+1,11.)), .25)
@@ -121,6 +123,8 @@ def exercise(folder):
         p.close()
 
     mock = SimulatedGrbl()
+    mock.xy_settings = ("$11=0.010", "$110=8000", "$111=8000", "$112=8000",
+                        "$120=3000", "$121=3000", "$122=3000")
     p = opened()
     try:
         assert p.datum_located
@@ -129,7 +133,7 @@ def exercise(folder):
         assert p.write_button.isEnabled() and p.job.registration.origin == (0., 0.)
         p.confirm=lambda *_:True
         def estimated():
-            return "预计剩余时间" in p.estimate_label.text()
+            return p.remaining_seconds is not None
         end = monotonic() + 5
         while not estimated() and monotonic() < end:
             app.processEvents()
@@ -140,7 +144,7 @@ def exercise(folder):
         previous_seconds = p.journal.elapsed()
         assert previous_seconds > 0
         seen = []
-        p.worker.progress.connect(lambda current, total: seen.append((current, p.base_estimate)))
+        p.worker.progress.connect(lambda current, total: seen.append((current, p.remaining_seconds)))
         p.write_button.click()
         wait(p)
         assert [current for current, _ in seen] == list(range(done+1, 9))
@@ -151,7 +155,8 @@ def exercise(folder):
         import json
         assert json.loads(p.journal.path.read_bytes())["elapsed_seconds"] >= previous_seconds
         assert mock.commands.count(b"G1 G90 Z-0.800 F5000\n") == 8-done
-        assert p.journal.read() == (8, False) and p.timing_path.exists()
+        assert p.journal.read() == (8, False)
+        assert not (folder / "plotter-times").exists()
         assert mock.position == [0., 0., 0.] and "可以取纸" in p.report.text()
 
         submit = p.worker.submit

@@ -54,8 +54,7 @@ def reference_image_export_scope(snapshot: LayoutSnapshot) -> dict | None:
 def plan_from_snapshot(snapshot: LayoutSnapshot, *, omit_reference_images: bool = False) -> PlotPlan:
     """Adapt centreline PaintOps only. Preview decorations never become ink.
 
-    Single points are deliberately blocked until a calibrated nonzero dot adapter
-    is selected. The source asset, pressure and timestamps remain untouched.
+    A single point is a stationary pen tap.
     """
     validate_snapshot(snapshot)
     omission_ready = omit_reference_images and can_export_with_image_omission(snapshot)

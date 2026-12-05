@@ -37,11 +37,18 @@ def test_table_geometry_and_current_route_are_stable(name):
 
 
 @pytest.mark.parametrize(
-    "points", [((1, 1),), ((1, 1), (1, 1)), ((1, 1), (1.00000001, 1)), ((1, 1), (float("nan"), 1))]
+    "points", [(), ((1, 1), (1.00000001, 1)), ((1, 1), (float("nan"), 1))]
 )
 def test_unwriteable_strokes_are_blocked(points):
     with pytest.raises(ValueError):
         plan_from_snapshot(snapshot((PaintOp("problem", points, 0.3),)))
+
+
+@pytest.mark.parametrize("points", [((1, 1),), ((1, 1), (1, 1))])
+def test_plotter_normalizes_stationary_strokes_to_one_point(points):
+    page, = plan_from_snapshot(snapshot((PaintOp("dot", points, 0.3),))).pages
+    stroke, = page.strokes
+    assert stroke.points == ((1, 1),)
 
 
 def test_adapter_blocks_errors_unknown_ops_and_colour():

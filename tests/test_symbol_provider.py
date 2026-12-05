@@ -128,11 +128,11 @@ def test_resource_gap_csv_is_collector_compatible_and_keeps_other_gaps_separate(
     assert len(next(g for g in gaps if g["character"] == "A")["source_ranges"]) == 2
 
 
-def test_single_point_is_preserved_and_declares_adaptation_required():
+def test_single_point_is_preserved_as_a_stationary_dot():
     data = specimen()
     data["strokes"][0]["points"] = data["strokes"][0]["points"][:1]
     glyph = adapt_symbol(json.dumps(data).encode())
-    assert glyph.machine_capability == "point-adaptation-required"
+    assert glyph.machine_capability == "stationary-dot"
     assert len(glyph.strokes[0]) == 1
 
 

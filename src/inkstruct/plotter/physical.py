@@ -107,12 +107,14 @@ class MachinePage:
         if not self.strokes:
             raise ValueError("当前页没有可发送的笔迹。")
         for number, stroke in enumerate(self.strokes, 1):
-            if len(stroke.points) < 2:
-                raise ValueError(f"第 {number} 笔没有完整的笔段。")
+            if not stroke.points:
+                raise ValueError(f"第 {number} 笔没有坐标。")
             for index, point in enumerate(stroke.points):
                 machine_point(point)
                 if area is not None:
-                    kind = "空走终点" if not index else ("抬笔试走坐标" if dry_run else "落笔坐标")
+                    kind = "抬笔试走坐标" if dry_run else "落笔坐标"
+                    if not index and len(stroke.points) > 1:
+                        kind = "空走终点"
                     area.require(point, f"第 {number} 笔的{kind}")
 
 
@@ -122,7 +124,7 @@ def position_page(page: PlotPage, registration: PaperRegistration) -> MachinePag
     strokes = []
     for stroke in page.strokes:
         points = tuple(map(registration.place, stroke.points))
-        if len(set(points)) < 2:
+        if len(points) > 1 and len(set(points)) < 2:
             raise ValueError(f"第 {len(strokes) + 1} 笔在设备坐标精度下没有长度。")
         strokes.append(MachineStroke(stroke.stroke_id, points, stroke.width_mm))
     return MachinePage(page.index, tuple(strokes), registration)

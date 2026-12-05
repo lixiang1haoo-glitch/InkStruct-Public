@@ -165,6 +165,44 @@ def test_missing_or_degenerate_selected_sample_blocks_export_without_substitutio
         )
 
 
+@pytest.mark.parametrize("donor", ["−", "=", None])
+def test_hook_without_bar_uses_one_recorded_horizontal_stroke(tmp_path, donor):
+    raw = specimen(char="√", sid="hook-only")
+    raw["strokes"] = [{"points": [{"x": x, "y": y} for x, y in ((10, 60), (23, 52), (32, 100), (50, 10))]}]
+    glyph = adapt_symbol(json.dumps(raw).encode())
+    sources = [glyph]
+    if donor == "−":
+        sources.append(assets()[0])
+    if donor == "=":
+        raw = specimen(char="=", sid="two-bars")
+        raw["strokes"] = [
+            {"points": [{"x": 12, "y": y}, {"x": 30, "y": y + 2}, {"x": 90, "y": y}]}
+            for y in (30, 55)
+        ]
+        sources.append(adapt_symbol(json.dumps(raw).encode()))
+    r = AssetResolver(embedded=sources, builtin_numbers=True)
+    short = measure(SourceSession(r"$\sqrt{1}$"), r)
+    long = measure(SourceSession(r"$\sqrt{12345}$"), r)
+    assert short.ready and long.ready
+    assert len(short.rules) == len(long.rules) == 2
+    short_hook, short_bar = short.rules
+    long_hook, long_bar = long.rules
+    assert short_hook.points == long_hook.points
+    assert short_hook.points[-1] == pytest.approx(min(short_bar.points))
+    assert max(long_bar.points)[0] > max(short_bar.points)[0]
+    assert [y for _, y in short_bar.points] == [y for _, y in long_bar.points]
+    assert short_bar.asset_id == (sources[-1].asset_id if donor else None)
+    if donor:
+        assert len(short_bar.points) == 3
+    session, flow = SourceSession(r"$\sqrt{12345}$"), FlowStyle(math=STYLE)
+    snap = layout_markdown(parse_markdown(session), r, flow=flow)
+    assert plan_from_snapshot(snap).pages[0].strokes
+    path = tmp_path / "hook.inkdoc"
+    save_package(path, session, r, PageProfile(), StyleProfile(), flow=flow)
+    reopened = load_package(path)
+    assert layout_markdown(parse_markdown(reopened.session), reopened.resolver, flow=reopened.flow) == snap
+
+
 def test_old_style_uses_geometric_shapes_and_unknown_mode_is_rejected():
     old = MathStyle(em_mm=6, fraction_source="geometric")
     assert old.fraction_source == old.radical_source == old.delimiter_source == "geometric"

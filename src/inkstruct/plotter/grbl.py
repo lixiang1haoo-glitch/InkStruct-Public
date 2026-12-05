@@ -329,6 +329,7 @@ class GrblLink:
         self.probing_jog = False
         self.motion_active = False
         self.max_xy_feed = None
+        self.timing_limits = None
         self.reported_idle_delay = None
         self.motion_engine = None
         self.xy_window = None
@@ -549,6 +550,8 @@ class GrblLink:
         # No line command has been sent on this connection yet.
         self.responses.clear()
         settings = self.command("$$")
+        from .motion_timing import MotionLimits
+        self.timing_limits = MotionLimits.from_grbl(settings)
         self.reported_idle_delay = self.step_idle_delay(settings)
         # GRBL reports the individual X and Y axis caps in mm/min ($110/$111).
         limits = {"110": [], "111": []}
@@ -992,7 +995,8 @@ class GrblLink:
         if dock is None or state.offset is None or (area is not None and not (
                 area.contains(state.position[:2]) and area.contains(dock))):
             return state, False
-        state = self.move_path(state, (machine_point(dock),), area, feed, self.drive.up, control)
+        state = self.move_path(state, (machine_point(dock),), area, feed, self.drive.up, control,
+                               segment_travel=self.motion_engine is None)
         state = self.verify_rest(control, state)
         if math.dist(state.position[:2], dock) > XY_TOLERANCE_MM:
             raise MachineError("未确认到达停靠点。")
@@ -1130,7 +1134,10 @@ class GrblLink:
 
     def move_to(self, target: Point, area: WorkArea | None, control: MotionControl, *, feed=DEFAULT_WRITE_FEED):
         state = self.require_idle(control, for_motion=True)
-        return self.move_from(state.position[:2], machine_point(target), area, control, feed=feed)
+        # OpenInk jobs use a continuous raised-pen move. The legacy writer
+        # still uses short legs when there is no calibrated work area.
+        return self.move_from(state.position[:2], machine_point(target), area, control,
+                              feed=feed, segment_travel=self.motion_engine is None)
 
     def move_from(self, start, end, area, control, *, feed=DEFAULT_WRITE_FEED, segment_travel=True):
         self.check_xy_feed(feed)

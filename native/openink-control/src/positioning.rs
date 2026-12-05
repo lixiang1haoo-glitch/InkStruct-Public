@@ -163,7 +163,6 @@ pub(crate) fn check_job_travel(
         .document
         .strokes
         .iter()
-        .filter(|s| s.len() >= 2)
         .flatten()
     {
         check_travel(current, work_point(*point, origin)?)?
@@ -192,7 +191,7 @@ pub(crate) fn registered_job(
         .document
         .strokes
         .iter()
-        .find(|s| s.len() >= 2)
+        .find(|s| !s.is_empty())
         .ok_or("No drawable strokes")?[0];
     let mut lines = crate::device::build_job(&transformed, [first.x, -first.y, crate::device::pen_up_z()])?;
     lines.insert(3, "G54".into());
@@ -207,7 +206,6 @@ pub(crate) fn check_registered_travel(
         .document
         .strokes
         .iter()
-        .filter(|s| s.len() >= 2)
         .flatten()
     {
         check_travel(

@@ -42,7 +42,8 @@ def exercise(folder):
     from inkstruct.editor import machine_panel
     from inkstruct.plotter.physical import PaperRegistration, position_page
     from inkstruct.plotter.profiles import DeviceDatum, DeviceProfile, PageAlignment
-    from inkstruct.plotter.write_session import estimate_seconds, lengths
+    from inkstruct.plotter.motion_timing import MotionLimits, path_seconds
+    from inkstruct.plotter.write_session import lengths
     from inkstruct.scene.schema import LayoutSnapshot, Page, PaintOp
 
     app = QtWidgets.QApplication([])
@@ -74,8 +75,8 @@ def exercise(folder):
         return "分" in panel.estimate_label.text()
 
     def check_time():
-        positioned = position_page(panel.paper_page, PaperRegistration((0, 0)))
-        assert abs(panel.base_estimate - estimate_seconds(positioned.strokes, panel.profile.feed)) < 1e-8
+        assert panel.remaining_seconds is None
+        assert panel.estimate_label.text().endswith("待连接设备")
 
     pages = tuple(Page(j, (), tuple(PaintOp(str(i), ((2., 2.), (4. + j, 3.)), .25)
                                     for i in range(30 + j))) for j in range(4))
@@ -210,6 +211,7 @@ def exercise(folder):
             panel.profile = replace(panel.profile, datum=replace(DeviceDatum.create(panel.profile, "停靠点"),
                                                                 boot_mode="zero"))
             panel.device = Status("Idle", (4., 3., 0.), (0., 0., 0.), "")
+            limits = panel.worker.timing_limits = MotionLimits((5000.,)*3, (3000.,)*3, .01)
             panel.connection_id, panel.frame = "estimate-test", (0., 0.)
             panel.measure_sheet(panel.sheet_context()[0], PageAlignment((0., 0.)), panel.device)
             release.set()
@@ -217,12 +219,15 @@ def exercise(folder):
             wait(started.is_set)
             panel.busy = "write"
             panel.run_start = 0
+            panel.run_position = panel.device.position
             panel.worker.progress.emit(1486, 1539)
             release.set()
             wait(displayed)
-            expected_seconds = estimate_seconds(panel.job.strokes[1486:], panel.profile.feed,
-                                                panel.job.strokes[1485].points[-1])
-            assert abs(panel.base_estimate - expected_seconds) < 1e-8
+            wait(lambda: panel.remaining_seconds is not None)
+            expected_seconds = path_seconds(panel.job.strokes, panel.device.position, panel.profile.pen_drive.up,
+                                           panel.profile.writing_height, panel.motion_feed, panel.profile.job_z_feed,
+                                           limits)[1486]
+            assert abs(panel.remaining_seconds - expected_seconds) < 1e-8
             seconds = round(expected_seconds)
             assert panel.estimate_label.text() == f"已耗费时间 0 分 0 秒 · 预计剩余时间 {seconds // 60} 分 {seconds % 60} 秒"
             done_mm = lengths(panel.paper_page.strokes[:1486])[1]
@@ -230,7 +235,7 @@ def exercise(folder):
             assert panel.route_stats.text() == f"已书写距离 {done_mm:.1f} mm · 剩余书写距离 {left_mm:.1f} mm"
             assert not panel.route_stats.isHidden()
             calls_before = len(calls)
-            with patch.object(machine_panel, "timing_factor", side_effect=AssertionError("progress read disk")):
+            with patch.object(panel.estimate_work, "request", side_effect=AssertionError("progress recomputed ETA")):
                 held = panel.estimate_label.text()
                 panel.on_phase("paused")
                 app.processEvents()

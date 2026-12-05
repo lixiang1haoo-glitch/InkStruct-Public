@@ -126,6 +126,7 @@ class N1Worker(QtCore.QThread):
         self.retained_port = None
         self.queue_needs_clear = False
         self.max_xy_feed = None
+        self.timing_limits = None
         self.reported_idle_delay = None
 
     def submit(self, kind, *arguments):
@@ -472,6 +473,7 @@ class N1Worker(QtCore.QThread):
                         if link.referenced_idle_xy is not None and result.state == "Idle":
                             link.referenced_idle_xy = result.position[:2]
                     self.reported_idle_delay = link.reported_idle_delay if link is not None else None
+                    self.timing_limits = link.timing_limits if link is not None else None
                     self.trace.record("结果", f"{result}" if result is not None else "已断开")
                     self.succeeded.emit(kind, result)
                 # A failed request must not unwind the serial owner's event loop.
@@ -526,6 +528,8 @@ class N1Worker(QtCore.QThread):
                     self.trace.record("处理结果", detail)
                     self.reported_idle_delay = (link.reported_idle_delay if link is not None
                                                 and not self.retained_port else None)
+                    if link is None or self.retained_port:
+                        self.timing_limits = None
                     self.failed.emit(kind, detail, session_lost)
                 finally:
                     if kind == "debug-console":

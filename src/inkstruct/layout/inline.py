@@ -179,14 +179,6 @@ def measure_runs(
                         advance, offset = bearings
                 ascent = max(metrics.ascent, metrics.baseline - bounds[1]) * em + radius
                 descent = max(metrics.descent, bounds[3] - metrics.baseline) * em + radius
-                if glyph.machine_capability != "centerline":
-                    diagnostics.append(
-                        Diagnostic(
-                            "point-adaptation-required",
-                            "A source dot needs explicit machine adaptation",
-                            o.span,
-                        )
-                    )
             except ValueError as error:
                 status = "missing"
                 diagnostics.append(Diagnostic("asset-missing", str(error), o.span))

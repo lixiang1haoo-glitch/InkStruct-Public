@@ -3,7 +3,6 @@
 import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 from time import monotonic
 from dataclasses import asdict, replace
 from math import dist
@@ -21,7 +20,6 @@ from ..plotter.physical import PaperRegistration, machine_point, position_page
 from ..plotter.profiles import DeviceDatum, PageAlignment, PlotterProfiles
 from ..plotter.qt_connection import N1Worker, serial_ports
 from ..plotter.schema import PlotPage
-from ..plotter.write_session import estimate_seconds, motion_seconds, record_time, timing_factor
 from ..renderers.pages import page_draw
 from ..resource_catalog import workspace_for
 from ..settings_pages import label, scroll_page, section
@@ -183,7 +181,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.candidate = None
         self.candidate_template = None
         self.paper_page = self.unplaced_preview = None
-        self.journal = self.raw_page = self.elapsed_start = None
+        self.journal = self.raw_page = None
         self.done, self.uncertain = 0, False
         self.progress_error = ""
         self.outdated_progress = False
@@ -216,10 +214,12 @@ class MachinePanel(QtWidgets.QWidget):
         self.session_work = PageWork(self, self.page_executor)
         self.estimate_work = PageWork(self, self.page_executor)
         self.page_timing = None
+        self.remaining_seconds = None
         self.elapsed_timer = QtCore.QTimer(self)
         self.elapsed_timer.setInterval(1000)
         self.elapsed_timer.timeout.connect(self.display_remaining)
         self.run_start = 0
+        self.run_position = None
         self.prepared = None
         self.preview_source = None
 
@@ -1050,6 +1050,7 @@ class MachinePanel(QtWidgets.QWidget):
         key = self.store.path.parent, page.index, device_id
         self.estimate_work.cancel()
         self.page_timing = None
+        self.remaining_seconds = None
         if key not in self.session_work.cache:
             self.prepared = self.paper_page = self.journal = None
             self.progress_error = ""
@@ -1155,52 +1156,63 @@ class MachinePanel(QtWidgets.QWidget):
         if not self.paper_page or not self.paper_page.strokes or not self.profile:
             self.estimate_work.cancel()
             self.page_timing = None
+            self.remaining_seconds = None
             self.estimate_label.clear()
             self.route_stats.hide()
             self.route_stats.clear()
             return
-        key = (self.raw_page.index, self.paper_page is self.raw_page, self.job.registration if self.job else None)
-        profile_key = sha256(f"{self.profile.id}|{self.profile.active_pen}|{self.motion_feed}".encode()).hexdigest()
-        self.timing_path = self.store.path.parent / "plotter-times" / (profile_key + ".json")
-        if key not in self.estimate_work.cache:
+        writing = self.busy == "write"
+        start = self.run_start if writing else self.done
+        position = self.run_position if writing else (self.device.position if self.device else None)
+        limits = getattr(self.worker, "timing_limits", None)
+        motion = None
+        complete = start == len(self.paper_page.strokes)
+        if not complete and self.job and limits is not None and position is not None:
+            motion = (position, self.profile.pen_drive.up, self.profile.writing_height,
+                      self.motion_feed, self.profile.job_z_feed, limits)
+        key = (self.raw_page.index, self.paper_page is self.raw_page,
+               self.job.registration if self.job else None, start, motion)
+        if key not in self.estimate_work.cache and complete and self.page_timing is not None:
+            self.display_remaining()
+        elif key not in self.estimate_work.cache:
             self.page_timing = None
+            self.remaining_seconds = None
             self.estimate_label.setText("正在计算本页预计用时…")
             self.route_stats.hide()
             self.route_stats.clear()
-        args = self.paper_page, self.job
+        args = self.paper_page, self.job, start, motion
         self.estimate_work.request(key, measure_page, args, self.show_estimate,
                                    lambda error: self.estimate_label.setText(f"无法估算本页用时：{error}"))
 
     def show_estimate(self, measured):
         self.page_timing = measured
-        self.time_factor = timing_factor(self.timing_path)
         self.display_remaining()
 
     def display_remaining(self):
         timing = self.page_timing
         if timing is None:
             return
-        total = len(timing.remaining) - 1
+        total = len(timing.remaining_ink) - 1
         done = total if self.raw_page.index in self.completed_pages else self.done
-        count = total - done
-        distance = timing.remaining[done]
         ink_left = timing.remaining_ink[done]
-        start = self.device.position[:2] if self.device and self.job else None
-        if count and self.job:
-            approach = start
-            if self.busy == "write" and done > self.run_start:
-                approach = self.job.strokes[done - 1].points[-1]
-            if approach is not None:
-                gap = dist(approach, self.job.strokes[done].points[0])
-                distance += gap
-        self.base_estimate = motion_seconds(distance, count, self.motion_feed)
-        seconds = round(self.base_estimate * self.time_factor)
+        self.remaining_seconds = (0. if done == total else
+                                  timing.seconds[done - timing.start]
+                                  if timing.seconds is not None and done >= timing.start else None)
         elapsed = round(self.journal.elapsed()) if self.journal else 0
         partial = self.journal and self.journal.partial_time
         elapsed_text = f"{elapsed // 60} 分 {elapsed % 60} 秒"
         if partial:
             elapsed_text = "历史未记录" if not elapsed else "至少 " + elapsed_text
-        self.estimate_label.setText(f"已耗费时间 {elapsed_text} · 预计剩余时间 {seconds // 60} 分 {seconds % 60} 秒")
+        if self.remaining_seconds is not None:
+            seconds = round(self.remaining_seconds)
+            eta = f"{seconds // 60} 分 {seconds % 60} 秒"
+        elif not self.device:
+            eta = "待连接设备"
+        elif getattr(self.worker, "timing_limits", None) is None:
+            eta = "设备未提供完整的速度和加速度参数"
+        else:
+            eta = "待确认纸面对位"
+        self.estimate_label.setText(f"已耗费时间 {elapsed_text} · 预计剩余时间 {eta}")
         self.route_stats.setText(f"已书写距离 {timing.remaining_ink[0] - ink_left:.1f} mm · 剩余书写距离 {ink_left:.1f} mm")
         self.route_stats.show()
 
@@ -1695,7 +1707,6 @@ class MachinePanel(QtWidgets.QWidget):
             target = self.profile.writing_height if down else self.profile.pen_drive.up
             self.communication.record("用户操作", f"请求停稳后原地升降笔，目标 Z={target:g}")
             if self.worker.control.request_idle_pause(target):
-                self.elapsed_start = None
                 self.message("正在等待已发送的行程停稳，随后原地升降笔。")
                 self.refresh_buttons()
 
@@ -1849,12 +1860,10 @@ class MachinePanel(QtWidgets.QWidget):
                 self.journal = timed_journal
                 self.outdated_progress = False
                 self.elapsed_timer.start()
-                self.elapsed_start = monotonic()
                 self.completed_pages.discard(job.index)
                 self.run_start = self.done = start
-                self.display_remaining()
-                self.run_estimate = (self.base_estimate if self.page_timing else
-                                     estimate_seconds(job.strokes[start:], self.motion_feed, self.device.position[:2]))
+                self.run_position = self.device.position
+                self.update_estimate()
                 self.original_order.setEnabled(False)
             self.progress.setRange(0, len(job.strokes))
             self.progress.setFormat("%v / %m 笔 · %p%")
@@ -1905,7 +1914,6 @@ class MachinePanel(QtWidgets.QWidget):
             control.resume_idle()
         else:
             control.request_idle_pause(self.profile.pen_drive.up)
-            self.elapsed_start = None
         self.refresh_buttons()
 
     def interrupt_after_stroke(self):
@@ -2034,11 +2042,6 @@ class MachinePanel(QtWidgets.QWidget):
             if control.interrupted_cleanly:
                 message = "本笔已写完并抬笔，已保留本页进度。"
             else:
-                try:
-                    if self.elapsed_start and self.run_estimate and hasattr(self, "timing_path"):
-                        record_time(self.timing_path, monotonic() - self.elapsed_start, self.run_estimate)
-                except OSError as error:
-                    message += f" 本机耗时记录未能更新：{error}"
                 self.completed_pages.add(self.page_list.currentRow())
                 self.done, self.uncertain = len(self.raw_page.strokes), False
                 self.update_page_states()
@@ -2068,6 +2071,7 @@ class MachinePanel(QtWidgets.QWidget):
                 self.invalidate_datum()
                 message = "未确认停靠。请恢复停靠点。"
         self.show_position()
+        self.update_estimate()
         self.update_page_states()
         self.refresh_document()
         self.message(message, page_specific=kind in {"write", "dry", "page-return"})

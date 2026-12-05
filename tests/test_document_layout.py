@@ -236,6 +236,28 @@ def test_single_point_stroke_draws_dot():
     assert "<circle" in page_svg(snap, 0)
 
 
+def test_markdown_dot_passes_plotter_preflight_and_roundtrips_as_one_point():
+    from inkstruct.assets.resolver import AssetResolver
+    from inkstruct.document.line_svg import compile_svg
+    from inkstruct.document.markdown import parse_markdown
+    from inkstruct.layout.blocks import layout_markdown
+    from inkstruct.plotter.adapters import plan_from_snapshot
+    from inkstruct.plotter.export import route_page
+    from inkstruct.plotter.svg import page_svg as plotter_svg
+
+    value = glyph()
+    value["strokes"] = value["strokes"][:1]
+    value["strokes"][0]["points"] = value["strokes"][0]["points"][:1]
+    resolver = AssetResolver(GlyphProvider({"人": adapt_glyph(value)}))
+    snap = layout_markdown(parse_markdown("人"), resolver)
+    page, = plan_from_snapshot(snap).pages
+    stroke, = route_page(page, optimize=True).page.strokes
+    assert len(stroke.points) == 1
+    path, = compile_svg(plotter_svg(page).encode(), page.width_mm, page.height_mm)
+    assert len(path) == 1
+    assert path[0] == pytest.approx(stroke.points[0], abs=.000001)
+
+
 def test_export_failure_removes_staging_and_keeps_old_output(tmp_path, monkeypatch):
     snap = layout_document(parse_plain_text("人"), provider())
     output = tmp_path / "pages"

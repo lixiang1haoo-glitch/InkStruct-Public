@@ -1,5 +1,6 @@
 """Windows desktop worker, with a simulated controller and a temporary stroke journal."""
 from dataclasses import replace
+import re
 import sys
 
 import pytest
@@ -50,6 +51,56 @@ def test_journal_preserves_admitted_strokes_separately_from_confirmed(tmp_path):
     assert journal.review_through() == 6
     journal.save(7, False)
     assert journal.read() == (7, False)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_native_single_points_are_counted_without_ink_xy_motion(tmp_path, dry_run):
+    wire = SimulatedGrbl()
+    wire.position[:] = [10., 10., 0.]
+    progress = []
+    link = GrblLink(wire, progress=lambda done, total: progress.append((done, total)))
+    link.connect()
+    page = PlotPage(0, 30, 30, (
+        PlotStroke("dot", ((12., 13.),)),
+        PlotStroke("line", ((14., 15.), (15., 15.))),
+        PlotStroke("other-dot", ((18., 15.),)),
+    ))
+    job = position_page(page, PaperRegistration((0., 0.)))
+    journal = ProgressFile(tmp_path / "dot-progress.json", 3)
+    result = write_page(link, job, None, MotionControl(), feed=900, dry_run=dry_run,
+                        journal=None if dry_run else journal)
+    assert result.position == (18., 15., 0.)
+    assert progress == [(1, 3), (2, 3), (3, 3)]
+    lowered = [i for i, cmd in enumerate(wire.commands) if re.match(rb"G1 G90 Z-", cmd)]
+    if dry_run:
+        assert not lowered and journal.read() == (0, False)
+    else:
+        assert len(lowered) == 3
+        for index in (lowered[0], lowered[2]):
+            motion = [cmd for cmd in wire.commands[index + 1:] if cmd.startswith(b"G1 ")]
+            assert motion[0].startswith(b"G1 G90 Z0.000 ")
+        assert journal.read() == (3, False)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_docking_without_a_work_rectangle_keeps_one_continuous_xy_leg(interrupted):
+    from inkstruct.plotter import openink
+
+    wire = SimulatedGrbl()
+    wire.position[:] = [10., 10., 0.]
+    link = GrblLink(wire)
+    link.motion_engine = openink
+    state = link.connect()
+    assert link.segment_unbounded_travel  # The same device divides manual jogs into short legs.
+    control = MotionControl()
+    wire.commands.clear()
+    if interrupted:
+        result, parked = link.park_interrupted_page(state, control, None, (65., 35.), 900)
+        assert parked
+    else:
+        result = link.move_to((65., 35.), None, control, feed=900)
+    assert result.position == (65., 35., 0.)
+    assert [c for c in wire.commands if c.startswith(b"G1 X")] == [b"G1 X65.0000 Y35.0000 F900\n"]
 
 def test_native_manual_travel_uses_one_straight_command_when_range_is_known():
     from inkstruct.plotter import openink

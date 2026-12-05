@@ -92,20 +92,23 @@ class Flattener:
         self.paths = []
         self.current = []
         self.count = 0
+        self.subpath_points = 0
 
     def add(self, p):
         self.count += 1
+        self.subpath_points += 1
         if self.count > MAX_POINTS:
             raise ValueError("SVG flattened point budget exceeded")
         if not self.current or self.current[-1] != p:
             self.current.append(p)
 
-    def finish(self):
+    def finish(self, allow_dot):
         if self.current:
-            if len(self.current) < 2:
-                raise ValueError("SVG isolated points need an explicit calibrated dot path")
+            if len(self.current) < 2 and not (allow_dot and self.subpath_points > 1):
+                raise ValueError("SVG dots need an explicit zero-length segment with a round cap")
             self.paths.append(tuple(self.current))
             self.current = []
+            self.subpath_points = 0
 
     def bezier(self, controls, depth=0):
         if (
@@ -179,7 +182,7 @@ class Flattener:
             )
         self.add(point(matrix, end))
 
-    def path(self, data, matrix):
+    def path(self, data, matrix, *, allow_dot=False):
         matches = list(TOKEN.finditer(data))
         pos = 0
         for match in matches:
@@ -201,7 +204,7 @@ class Flattener:
                         raise ValueError("Closepath without moveto")
                     self.add(point(matrix, start))
                     current = start
-                    self.finish()
+                    self.finish(allow_dot)
                     previous, cubic, quadratic, command = "Z", None, None, None
                     continue
             if command is None or command.upper() not in sizes:
@@ -220,7 +223,7 @@ class Flattener:
             if start is None and kind != "M":
                 raise ValueError("SVG path must begin with moveto")
             if kind == "M":
-                self.finish()
+                self.finish(allow_dot)
                 current = coord(*v)
                 start = current
                 self.add(point(matrix, current))
@@ -269,4 +272,4 @@ class Flattener:
             if kind not in "QT":
                 quadratic = None
             previous = kind
-        self.finish()
+        self.finish(allow_dot)

@@ -332,7 +332,7 @@ pub fn build_job(job: &Job, anchor: [f64; 3]) -> Result<Vec<String>, String> {
         .document
         .strokes
         .iter()
-        .filter(|s| s.len() >= 2)
+        .filter(|s| !s.is_empty())
         .collect();
     let first = strokes.first().ok_or("No drawable strokes")?[0];
     for s in &strokes {
@@ -373,7 +373,7 @@ pub fn build_job(job: &Job, anchor: [f64; 3]) -> Result<Vec<String>, String> {
 // Existing pen-up lines terminate the preceding drawable stroke, including the final lift.
 fn stroke_completion_boundaries(lines: &[String], document: &Document) -> VecDeque<(usize, usize)> {
     let mut indices = document.strokes.iter().enumerate()
-        .filter(|(_, stroke)| stroke.len() >= 2).map(|(index, _)| index);
+        .filter(|(_, stroke)| !stroke.is_empty()).map(|(index, _)| index);
     let up_prefix = format!("G1 G90 Z{:.3} ", pen_up_z());
     let mut down = false;
     let mut boundaries = VecDeque::new();
@@ -1535,7 +1535,7 @@ fn worker_loop(
                             .document
                             .strokes
                             .iter()
-                            .find(|s| s.len() >= 2)
+                            .find(|s| !s.is_empty())
                             .map(|s| s[0]);
                         let validated = first
                             .ok_or_else(|| "No drawable strokes".to_string())

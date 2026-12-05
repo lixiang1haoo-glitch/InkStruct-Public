@@ -81,8 +81,8 @@ def optimize_paths(
     if len(start) != 2 or not all(math.isfinite(v) for v in start):
         raise ValueError("无效的空行程起点")
     for path in paths:
-        if len(path) < 2 or not all(math.isfinite(v) for p in path for v in p):
-            raise ValueError("路径需包含至少两个有限坐标点")
+        if not path or not all(math.isfinite(v) for p in path for v in p):
+            raise ValueError("路径需包含至少一个有限坐标点")
     paths = tuple(tuple(path) for path in paths)
     original = [(i, False) for i in range(len(paths))]
     best = original

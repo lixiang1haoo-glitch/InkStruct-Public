@@ -7,7 +7,7 @@ from math import dist
 from PySide6 import QtCore
 
 from ..plotter.export import route_page
-from ..plotter.physical import PaperRegistration, position_page
+from ..plotter.motion_timing import path_seconds
 from ..plotter.write_session import ProgressFile
 
 
@@ -82,21 +82,16 @@ def prepare_page(folder, document_id, page, background_id, device_id):
 
 @dataclass(frozen=True)
 class PageTiming:
-    # Command distance for ETA, excluding the approach to the first remaining stroke.
-    remaining: tuple[float, ...]
     # Length of pen-down ink in paper millimetres, in the chosen stroke order.
     remaining_ink: tuple[float, ...]
+    start: int
+    seconds: tuple[float, ...] | None
 
 
-def measure_page(routed, job):
-    page = job or position_page(routed, PaperRegistration((0, 0)))
-    remaining = [0.] * (len(page.strokes) + 1)
-    paper_ink = [0.] * len(remaining)
-    for i in reversed(range(len(page.strokes))):
-        points = page.strokes[i].points
-        gap = dist(points[-1], page.strokes[i + 1].points[0]) if i + 1 < len(page.strokes) else 0.
-        ink = sum(dist(a, b) for a, b in zip(points, points[1:]))
-        remaining[i] = ink + gap + remaining[i + 1]
+def measure_page(routed, job, start, motion):
+    paper_ink = [0.] * (len(routed.strokes) + 1)
+    for i in reversed(range(len(routed.strokes))):
         path = routed.strokes[i].points
         paper_ink[i] = paper_ink[i + 1] + sum(dist(a, b) for a, b in zip(path, path[1:]))
-    return PageTiming(tuple(remaining), tuple(paper_ink))
+    seconds = tuple(path_seconds(job.strokes[start:], *motion)) if motion else None
+    return PageTiming(tuple(paper_ink), start, seconds)
