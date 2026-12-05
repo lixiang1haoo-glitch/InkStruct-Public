@@ -177,9 +177,9 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves)
         down = .1 if startup_moves else -.1
         if os.name == "nt":
             speed = 10000 if startup_moves else 5000
-            assert f"G1 G90 Z{down:.3f} F{speed}\n".encode() in controller.commands[before:]
-            assert b"G1 X62.000 Y17.000 F2500\n" in controller.commands[before:]
-            assert b"G1 X12.000 Y-33.000 F2500\n" in controller.commands[before:]
+            assert f"G1 G90 Z{down:g} F{speed}\n".encode() in controller.commands[before:]
+            assert b"G1 X62.0000 Y17.0000 F5000\n" in controller.commands[before:]
+            assert b"G1 X12.0000 Y-33.0000 F5000\n" in controller.commands[before:]
         else:
             assert any(cmd.startswith(f"G1 Z{down:g}".encode()) for cmd in controller.commands[before:])
         w.scales[0].setValue(40)
@@ -266,3 +266,64 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves)
         manager.close()
         panel.shutdown()
         panel.close()
+
+
+@pytest.mark.parametrize("stop_at", ["before_corner", "at_corner"])
+def test_stop_axis_trial_at_or_before_corner(tmp_path, stop_at):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+    from inkstruct.plotter.grbl import GrblLink
+    from inkstruct.plotter.physical import WorkArea
+    from inkstruct.plotter.profiles import DeviceAxes
+    from inkstruct.plotter.qt_connection import N1Worker
+    from test_plotter_machine import SimulatedGrbl
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    serial = SimulatedGrbl()
+    serial.position[:] = (12., 18., 0.)
+    worker = N1Worker(None, serial_factory=lambda _port: serial)
+    results, failures = [], []
+    worker.succeeded.connect(lambda kind, state: results.append((kind, state)))
+    worker.failed.connect(lambda kind, detail, lost: failures.append((kind, detail, lost)))
+
+    def wait_until(done):
+        deadline = monotonic() + 12
+        while not done() and monotonic() < deadline:
+            app.processEvents()
+            sleep(.002)
+        assert done()
+
+    worker.submit("connect", "SIM")
+    worker.start()
+    try:
+        wait_until(lambda: results or failures)
+        assert not failures and results[0][0] == "connect"
+        corner = (GrblLink.xy_command((12, 18), 2500) + "\n").encode()
+        interrupted = []
+
+        def stop_on_corner(state, xyz):
+            if not interrupted and state == "Idle" and xyz == "12.0,18.0,-1.6":
+                interrupted.append(True)
+                worker.control.stop_requested.set()
+            return f"<{state}|WPos:{xyz}|WCO:0,0,0>"
+
+        def stop_on_x(line):
+            if not interrupted and line.startswith(b"G1 X") and serial.position[2] == -1.6 and line != corner:
+                interrupted.append(True)
+                worker.control.stop_requested.set()
+
+        if stop_at == "before_corner":
+            serial.on_write = stop_on_x
+        else:
+            serial.report = stop_on_corner
+        area = WorkArea(0, 0, 100, 100)
+        worker.submit("axis-trial", DeviceAxes(), area, 2500, area, -1.6, 5000)
+        wait_until(lambda: failures or len(results) > 1)
+        assert interrupted and all(kind != "axis-trial" for kind, _ in results)
+        assert failures[0][0] == "axis-trial" and "停止" in failures[0][1]
+        assert b"!" in serial.commands and not serial.closed
+        assert not any(line.startswith(b"G1 X") and line.split()[2] != b"Y18.0000"
+                       for line in serial.commands)
+    finally:
+        worker.shutdown()
+        assert worker.wait(5000)

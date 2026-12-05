@@ -313,6 +313,39 @@ class PlotterProfiles:
             atomic_json(self.path, data)
 
     @catalog_write
+    def move_dock(self, profile, old_origin, new_origin):
+        data = self.read()
+        stored = data["devices"].get(profile.id)
+        if stored is None or DeviceProfile.from_storage(stored) != profile:
+            raise ValueError("设备档案已变化，请重新读取后再设定停靠点。")
+        old_datum = profile.datum
+        if old_datum is None or not old_datum.boot_mode:
+            raise ValueError("请先确认当前停靠点。")
+
+        def rebase(point):
+            return old_datum.to_body(old_datum.to_work(point, old_origin), new_origin)
+
+        area = None
+        if old_datum.area is not None:
+            work = old_datum.to_work_area(old_datum.area, old_origin)
+            if profile.limit_area_enabled:
+                work.require(new_origin, "新停靠点")
+            area = old_datum.to_body_area(work, new_origin)
+        datum = replace(old_datum, id=uuid4().hex, area=area, restart_positions=(),
+                        checkpoint=rebase(old_datum.checkpoint) if old_datum.checkpoint is not None else None)
+        updated = replace(profile, datum=datum)
+        records = data.get("paper_marks", {}).get(profile.id, {})
+        count = 0
+        for record in records.values():
+            if profile.accepts_sheet(record):
+                record.update(virtual=rebase(record["virtual"]), generation=datum.id)
+                count += 1
+        data["devices"][profile.id] = asdict(updated)
+        data.get("reconnect_positions", {}).pop(profile.id, None)
+        atomic_json(self.path, data)
+        return updated, count
+
+    @catalog_write
     def exchange_checkpoint(self, profile, checkpoint=None):
         data = self.read()
         checkpoints = data.setdefault("reconnect_positions", {})

@@ -1268,7 +1268,7 @@ def verify_plotter_controls(panel, out):
     with TemporaryDirectory(dir=out) as directory:
         store = PlotterProfiles(directory)
         profile = DeviceProfile.create("Smoke fixture", "SIM")
-        assert not profile.limit_area_enabled and profile.feed == 2500
+        assert not profile.limit_area_enabled and profile.feed == 5000
         datum = replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")
         profile = replace(profile, datum=datum, feed=200)
         store.save(profile)

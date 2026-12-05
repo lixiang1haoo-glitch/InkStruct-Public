@@ -431,7 +431,7 @@ class WorkbenchUI:
         self.frame_name.editingFinished.connect(self.flush)
         frame_form.addRow("框名称", self.frame_name)
         self.frame_order = QtWidgets.QSpinBox()
-        self.frame_order.setRange(1, 10000)
+        self.frame_order.setRange(1, 1000)
         self.frame_order.editingFinished.connect(self.flush)
         frame_form.addRow("正文顺序", self.frame_order)
         self.frame_flow = QtWidgets.QComboBox()
@@ -494,7 +494,11 @@ class WorkbenchUI:
         delete = QtWidgets.QPushButton("删除所选框")
         self.delete_frame_button = delete
         delete.clicked.connect(lambda: self.guard(self.delete_selected_frame))
-        self.property_form.addWidget(delete)
+        tools.addWidget(delete)
+        for widget in (self.frame_list, self.canvas):
+            remove = QtGui.QShortcut(QtGui.QKeySequence.StandardKey.Delete, widget)
+            remove.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+            remove.activated.connect(delete.click)
         self.property_form.addStretch()
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -764,7 +768,7 @@ class WorkbenchUI:
         self.frame_box.setVisible(frame is not None and self.template.kind == "custom")
         self.paper_box.setVisible(frame is None)
         self.layout_box.setVisible(frame is None and self.template.kind == "custom")
-        self.delete_frame_button.setVisible(frame is not None and self.template.kind == "custom")
+        self.delete_frame_button.setEnabled(frame is not None and self.template.kind == "custom")
         for control in self.margin_rows:
             control.setVisible(self.template.kind == "simple")
             self.paper_form.labelForField(control).setVisible(self.template.kind == "simple")
@@ -874,7 +878,15 @@ class WorkbenchUI:
                         region=replace(frame.region, **values),
                         paper_grid=paper_grid,
                     )
-                    frames = tuple(updated if f.frame_id == frame.frame_id else f for f in frames)
+                    # A claimed body number swaps with its previous occupant.
+                    # Update both in the same draft so the uniqueness invariant holds.
+                    frames = tuple(
+                        updated if f.frame_id == frame.frame_id else
+                        replace(f, order=frame.order) if (
+                            frame.role == f.role == "body" and updated.order != frame.order
+                            and f.order == updated.order
+                        ) else f for f in frames
+                    )
                 updated_layout = replace(p, label=self.layout_label.text(), frames=frames)
                 changes["layouts"] = tuple(
                     updated_layout if q.layout_id == p.layout_id else q for q in t.layouts
@@ -1108,11 +1120,11 @@ class WorkbenchUI:
 
     def delete_selected_frame(self):
         if self.flush() and self.selected_frame():
-            self.update_layout(
-                frames=tuple(
-                    f for f in self.current_layout().frames if f.frame_id != self.selected_frame_id
-                )
-            )
+            selected = self.selected_frame_id
+            self.selected_frame_id = None
+            self.update_layout(frames=tuple(
+                f for f in self.current_layout().frames if f.frame_id != selected
+            ))
 
     def ask_field(self, field):
         dialog = FieldDeclarationDialog(field, self)

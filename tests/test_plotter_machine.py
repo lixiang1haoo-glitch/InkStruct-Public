@@ -10,7 +10,7 @@ from time import sleep
 import pytest
 
 from inkstruct.plotter.grbl import GrblLink, MachineError, MotionControl, Stopped, decode_status
-from inkstruct.plotter.physical import PaperRegistration, WorkArea, position_page, registration_marks
+from inkstruct.plotter.physical import PaperRegistration, WorkArea, axis_trial, position_page, registration_marks
 from inkstruct.plotter.profiles import DeviceAxes
 from inkstruct.plotter.schema import PlotPage, PlotStroke
 
@@ -33,6 +33,7 @@ class SimulatedGrbl:
         self.store_idle_delay = True
         self.firmware = "[VER:1.1f / CX-Elite V2.1.003:]"
         self.hard_limits = "$21=0"
+        self.xy_settings = ()
         self.report = lambda state, coords: f"<{state}|WPos:{coords}|WCO:0,0,0>"
 
     def verified_profile(self, profile):
@@ -72,7 +73,7 @@ class SimulatedGrbl:
             if data == b"$$\n":
                 if self.idle_delay is not None:
                     self.responses.append(f"$1={self.idle_delay} (step idle delay, msec)")
-                self.responses.extend((self.unit_setting, "$20=0", self.hard_limits))
+                self.responses.extend((self.unit_setting, "$20=0", self.hard_limits, *self.xy_settings))
             elif data == b"$1=255\n" and self.store_idle_delay:
                 self.idle_delay = 255
             elif data == b"$G\n":
@@ -194,7 +195,7 @@ def test_axis_inversion_and_trial_use_the_same_logical_coordinates():
     area = WorkArea(0, -20, 85, 100)
 
     def report(state, xyz):
-        pin = "|Pn:Y" if state == "Run" and xyz == "30.0,-15.0,-1.6" else ""
+        pin = "|Pn:Y" if state == "Run" and xyz == "30.0,40.0,-1.6" else ""
         return f"<{state}|WPos:{xyz}{pin}>"
 
     serial.report = report
@@ -207,6 +208,68 @@ def test_axis_inversion_and_trial_use_the_same_logical_coordinates():
     link.trial_axes(axes, None, 3150, MotionControl())
     feeds = xy_feeds_by_pen(serial.commands[previous:])
     assert set(feeds[False]) == set(feeds[True]) == {3150}
+
+
+def test_trial_joins_both_fifty_mm_axes_with_a_confirmed_corner_before_lifting():
+    serial = SimulatedGrbl()
+    serial.position[:] = (12., 18., 0.)
+    link = GrblLink(serial)
+    link.connect()
+    control = MotionControl()
+    link.confirm_datum_position(control)
+    origin, x_end, y_end = (12., 18.), (62., 18.), (12., 68.)
+    page = axis_trial(PaperRegistration(origin))
+    assert page.strokes[0].points == (x_end, origin, y_end)
+    assert len(page.strokes) == 5
+    assert math.dist(x_end, origin) == math.dist(origin, y_end) == 50
+
+    result = link.trial_axes(DeviceAxes(), WorkArea(0, 0, 100, 100), 2500, control)
+    trace = serial.trace
+    x_arrival = trace.index("<Idle|WPos:62.0,18.0,0.0|WCO:0,0,0>")
+    drop = trace.index(b"G1 Z-1.6 F5000\n", x_arrival)
+    down = trace.index("<Idle|WPos:62.0,18.0,-1.6|WCO:0,0,0>", drop)
+    first_move = next(n for n in range(drop+1, len(trace))
+                      if isinstance(trace[n], bytes) and trace[n].startswith(b"G1 X"))
+    assert down < first_move
+    corner_cmd = trace.index((link.xy_command(origin, 2500) + "\n").encode(), first_move)
+    corner = trace.index("<Idle|WPos:12.0,18.0,-1.6|WCO:0,0,0>", corner_cmd)
+    assert any(isinstance(row, str) and row.startswith("<Run|WPos:12.0,18.0,-1.6")
+               for row in trace[corner_cmd:corner])
+    y_start = next(n for n in range(corner_cmd+1, len(trace))
+                   if isinstance(trace[n], bytes) and trace[n].startswith(b"G1 X"))
+    assert corner < y_start
+    y_cmd = trace.index((link.xy_command(y_end, 2500) + "\n").encode(), y_start)
+    y_arrival = trace.index("<Idle|WPos:12.0,68.0,-1.6|WCO:0,0,0>", y_cmd)
+    lift = next(n for n in range(drop+1, len(trace))
+                if isinstance(trace[n], bytes) and trace[n].startswith(b"G1 Z"))
+    assert y_arrival < lift and trace[lift].startswith(b"G1 Z0 ")
+    assert result.state == "Idle" and result.position[2] == 0.
+
+
+@pytest.mark.parametrize("stage", ["lower", "corner", "offset"])
+def test_trial_never_sends_a_leg_after_failed_confirmation(stage):
+    serial = SimulatedGrbl()
+    serial.position[:] = (12., 18., 0.)
+    link = GrblLink(serial)
+    link.connect()
+    corner = (link.xy_command((12., 18.), 2500) + "\n").encode()
+
+    def inject(line):
+        if stage == "lower" and line.startswith(b"G1 Z-1.6"):
+            serial.position[2] = 0.
+            serial.run_reports = 0
+        if line == corner and stage == "corner":
+            serial.position[0] += 0.3
+            serial.run_reports = 0
+        if line == corner and stage == "offset":
+            serial.report = lambda state, xyz: f"<{state}|WPos:{xyz}|WCO:1,0,0>"
+    serial.on_write = inject
+    with pytest.raises(MachineError):
+        link.trial_axes(DeviceAxes(), None, 2500, MotionControl())
+    if stage == "lower":
+        assert not any(line.startswith(b"G1 X") for line in serial.commands[serial.commands.index(b"G1 Z-1.6 F5000\n") + 1:])
+    else:
+        assert not any(line.startswith(b"G1 X") for line in serial.commands[serial.commands.index(corner) + 1:])
 
 
 def test_optional_jog_bounds_and_repeated_pin_without_a_range():
@@ -336,7 +399,7 @@ def test_device_jog_respects_controller_fault_and_firmware_identity(case):
     else:
         assert link.jog((0, 3), area, MotionControl(), commissioning=True).position == (10, 13, 0)
     xy = [line for line in serial.commands if line.startswith(b"G1 X")]
-    assert xy == [(link.xy_command((10, 13), 2500) + "\n").encode("ascii")]
+    assert xy == [(link.xy_command((10, 13), 5000) + "\n").encode("ascii")]
 
 
 def test_template_and_local_placement_persist_separately(tmp_path):
@@ -393,6 +456,7 @@ settings.setDefaultFormat(settings.Format.IniFormat)
 settings.setPath(settings.Format.IniFormat, settings.Scope.UserScope, sys.argv[1])
 transport = SimulatedGrbl()
 transport.position[:] = [35., 30., 0.]
+transport.xy_settings = ("$110=12000.000", "$111=14000 (Y max rate)")
 port = SimpleNamespace(portName=lambda: "COM3", serialNumber=lambda: "first")
 
 def reopen(_port):
@@ -423,9 +487,18 @@ try:
         index = combo.findData(value)
         assert index >= 0
         combo.setCurrentIndex(index)
-    assert values(setup.nudge.feed) == [200,500,1000,2000,2500,3500,5000]
+    assert values(setup.nudge.feed) == [200,500,1000,2000,2500,3500,5000,7500,10000,None,12000]
     assert values(panel.nudge.step) == [.1,.5,1,2,5,10,20,50,100]
-    assert setup.nudge.feed.currentData() == panel.profile.feed == 2500
+    assert setup.nudge.feed.currentData() == panel.profile.feed == 5000
+    assert "设备最高" in setup.nudge.feed.itemText(setup.nudge.feed.count()-1)
+    get_int = QtWidgets.QInputDialog.getInt
+    def custom_speed(*args):
+        assert args[-1] == 12000
+        return 8750, True
+    QtWidgets.QInputDialog.getInt = custom_speed
+    setup.nudge.feed.setCurrentIndex(setup.nudge.feed.count()-2)
+    QtWidgets.QInputDialog.getInt = get_int
+    assert setup.nudge.feed.currentData() == panel.nudge.feed.currentData() == panel.profile.feed == 8750
     assert panel.nudge.step.currentData() == 1
     assert [c for c in setup.findChildren(QtWidgets.QComboBox) if c.accessibleName()=="XY 运动速度"] == [setup.nudge.feed]
     from dataclasses import replace
@@ -735,7 +808,7 @@ def test_pause_consumes_the_hold_report_without_losing_the_pending_ack():
             control.pause_requested.clear()
     link = GrblLink(serial, phase=phase)
     link.connect()
-    at = b"G1 X13.0000 Y23.0000 F2500\n"
+    at = b"G1 X13.0000 Y23.0000 F5000\n"
     def delay_resume(data):
         if data == at:
             control.pause_requested.set()
@@ -1078,3 +1151,25 @@ def test_old_two_point_fit_and_work_positions_are_not_docking_evidence(tmp_path)
     store.save(loaded)
     assert store.sheets(loaded) == {} and store.exchange_checkpoint(loaded) is None
     assert store.devices() == [loaded] and store.legacy_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("settings,limit", [
+    (("$110=12000.000", "$111=15000 (Y max rate)"), 12000),
+    (("$110=12000.000",), None),
+    (("$110=12000", "$110=9000", "$111=15000"), None),
+    (("$110=12000", "$111=4250.95"), 4250),
+])
+def test_xy_rate_limit_is_read_and_enforced(settings, limit):
+    serial = SimulatedGrbl()
+    serial.xy_settings = settings
+    link = GrblLink(serial)
+    link.connect()
+    assert link.max_xy_feed == limit
+    cap = limit or 5000
+    before = list(serial.commands)
+    with pytest.raises(ValueError, match="上限"):
+        link.jog((1, 0), None, MotionControl(), feed=cap+1)
+    assert not any(line.startswith(b"G1") for line in serial.commands[len(before):])
+    link.jog((1, 0), WorkArea(-1, -1, 5, 5), MotionControl(), feed=cap)
+    assert any(cmd.startswith(b"G1 X") and cmd.endswith(f"F{cap}\n".encode())
+               for cmd in serial.commands)

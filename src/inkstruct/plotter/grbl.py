@@ -15,8 +15,8 @@ from .schema import Point
 PEN_UP = 0.0
 PEN_DOWN = -1.6
 Z_TOLERANCE_MM = .05
-DEFAULT_WRITE_FEED = 2500
-MAX_WRITE_FEED = 5000
+DEFAULT_WRITE_FEED = 5000
+MAX_WRITE_FEED = 2**31 - 1
 MAX_Z_FEED = 2**31 - 1
 XY_TOLERANCE_MM = .075
 STATIONARY_TOLERANCE_MM = .01
@@ -328,6 +328,7 @@ class GrblLink:
         self.native_status = None
         self.probing_jog = False
         self.motion_active = False
+        self.max_xy_feed = None
         self.xy_window = None
         self.referenced_idle_xy = None
         self.firmware_report = ""
@@ -522,6 +523,16 @@ class GrblLink:
         # No line command has been sent on this connection yet.
         self.responses.clear()
         settings = self.command("$$")
+        # GRBL reports the individual X and Y axis caps in mm/min ($110/$111).
+        limits = {"110": [], "111": []}
+        for line in settings:
+            match = re.fullmatch(r"\$(110|111)\s*=\s*(\d+(?:\.\d+)?)\s*(?:\([^()]*\))?", line.strip())
+            if match:
+                limits[match[1]].append(float(match[2]))
+        rates = [items[0] for items in limits.values() if len(items) == 1]
+        self.max_xy_feed = min(MAX_WRITE_FEED, int(min(rates))) if (
+            len(rates) == 2 and all(math.isfinite(rate) and rate >= 60 for rate in rates)
+        ) else None
         # CX-Elite appends the setting description after the numeric value.
         unit_settings = [line for line in settings if re.match(r"^\$13\s*=", line)]
         unit = (re.fullmatch(r"\$13\s*=\s*([01])(?:\.0+)?\s*(?:\([^()]*\))?", unit_settings[0])
@@ -973,10 +984,16 @@ class GrblLink:
         self.pen(self.drive.up, control, z_feed)
         return self.wait_idle(control, z=self.drive.up, anchor=anchor)
 
+    def check_xy_feed(self, feed):
+        validate_feed(feed)
+        limit = self.max_xy_feed or DEFAULT_WRITE_FEED
+        if feed > limit:
+            raise ValueError(f"XY 运动速度超过本次连接可用上限 {limit} mm/min。")
+
     def run_page(self, page: MachinePage, area: WorkArea | None, control: MotionControl, *,
                  dry_run=False, feed=DEFAULT_WRITE_FEED, state=None,
                  segment_travel=True, commissioning=False, height=None, start=0, journal=None, z_feed=None):
-        validate_feed(feed)
+        self.check_xy_feed(feed)
         if z_feed is None:
             z_feed = self.drive.writing_z_feed
         validate_z_feed(z_feed)
@@ -1021,15 +1038,60 @@ class GrblLink:
         self.motion_active = True
         return self.move_path(state, (end,), area, 300, state.position[2], control, segment_travel=False)
 
-    def trial_axes(self, axes, area, feed, control, *, confirmed_area=None, writer=None, height=None, z_feed=None):
-        state = self.require_idle(control, for_motion=True)
-        page = axis_trial(axes.register((0, 0), state.position[:2]))
-        if confirmed_area is not None and area is not None and area != confirmed_area:
-            page.check(area, state.position[:2])
-        if writer is not None:
-            return writer(self, page, confirmed_area or area, control, feed=feed, height=height, z_feed=z_feed)
-        return self.run_page(page, confirmed_area or area, control, feed=feed, height=height, z_feed=z_feed,
-                             state=state, segment_travel=False)
+    def trial_axes(self, axes, area, feed, control, *, confirmed_area=None, pen_move=None, height=None, z_feed=None):
+        self.check_xy_feed(feed)
+        height = self.drive.default if height is None else height
+        z_feed = self.drive.writing_z_feed if z_feed is None else z_feed
+        validate_z_feed(z_feed)
+        if not self.drive.accepts_down(height):
+            raise ValueError("试画落笔高度无效。")
+
+        origin = self.require_idle(control, for_motion=True)
+        if origin.offset is None:
+            raise ValueError("试画前需要确认设备工作坐标偏置。")
+        page = axis_trial(axes.register((0, 0), origin.position[:2]))
+        page.check(area, origin.position[:2])
+        if confirmed_area is not None and confirmed_area != area:
+            page.check(confirmed_area, origin.position[:2])
+        area = confirmed_area or area
+
+        def confirm(state, point, z):
+            state = self.verify_rest(control, state)
+            if (state.offset != origin.offset or math.dist(state.position[:2], point) > XY_TOLERANCE_MM
+                    or abs(state.position[2] - z) > Z_TOLERANCE_MM):
+                raise MachineError("试画未确认笔尖到位，或设备工作坐标已变化。")
+            if self.referenced_idle_xy is not None:
+                self.referenced_idle_xy = state.position[:2]
+            return state
+
+        def pen_at(state, point, z):
+            self.checkpoint(control)
+            if pen_move is None:
+                state = self.change_height(state, z, control, feed=z_feed)
+            else:
+                state = pen_move(self, control, z, z_feed, initial=state)
+            return confirm(state, point, z)
+
+        self.command("G21 G90 G94", control)
+        self.motion_active = True
+        self.phase("running")
+        state = origin
+        up = self.drive.up
+        if abs(state.position[2] - up) > Z_TOLERANCE_MM:
+            state = pen_at(state, origin.position[:2], up)
+        for number, stroke in enumerate(page.strokes, 1):
+            start, *points = stroke.points
+            state = self.move_path(state, (start,), area, feed, up, control, segment_travel=False)
+            state = confirm(state, start, up)
+            state = pen_at(state, start, height)
+            # Confirm each leg before admitting the next. At the shared origin
+            # we stop in XY and keep the same Z, so the two axes form one stroke.
+            for point in points:
+                state = self.move_path(state, (point,), area, feed, height, control)
+                state = confirm(state, point, height)
+            state = pen_at(state, points[-1], up)
+            self.progress(number, len(page.strokes))
+        return state
 
     def jog(self, offset: Point, area: WorkArea | None, control: MotionControl, *,
             feed=DEFAULT_WRITE_FEED, commissioning=False, require_bounds=False, range_disabled=False):
@@ -1046,7 +1108,7 @@ class GrblLink:
         return self.move_from(state.position[:2], machine_point(target), area, control, feed=feed)
 
     def move_from(self, start, end, area, control, *, feed=DEFAULT_WRITE_FEED, segment_travel=True):
-        validate_feed(feed)
+        self.check_xy_feed(feed)
         if area is not None:
             area.require(start, "当前笔尖位置")
             area.require(end, "点动终点")

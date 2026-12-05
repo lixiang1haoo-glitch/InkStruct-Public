@@ -90,9 +90,9 @@ def test_multiple_files_repeated_drag_and_reopen(tmp_path, monkeypatch):
     counts = []
     fill = creation.fill_layout
 
-    def counted(page, *args):
+    def counted(page, *args, **kwargs):
         counts.append(page.layout_id)
-        return fill(page, *args)
+        return fill(page, *args, **kwargs)
 
     monkeypatch.setattr(creation, "fill_layout", counted)
     wizard.next.click()
@@ -185,3 +185,64 @@ def test_context_menus_and_empty_groups():
     assert w.rows() == [(key, 0)] and w.bank.count() == 1
     assert len(chosen) == 3
     w.reject()
+
+
+
+def test_import_deskew_preview_confirm_skip_and_reopen(tmp_path, monkeypatch):
+    app = W.QApplication.instance() or W.QApplication([])
+    monkeypatch.setattr(creation, "local_sources", lambda: {})
+    monkeypatch.setattr(creation, "remember_sources", lambda _: None)
+    page = Image.new("RGB", (740, 1040), "white")
+    pen = ImageDraw.Draw(page)
+    for y in range(110, 930, 42):
+        pen.line((65, y, 675, y), fill="#7b838c", width=2)
+    skewed = page.rotate(2, fillcolor="white")
+    accepted_file = tmp_path / "corrected.png"
+    skipped_file = tmp_path / "original.pdf"
+    clean_file = tmp_path / "straight.png"
+    skewed.save(accepted_file)
+    skewed.save(skipped_file, resolution=90)
+    page.save(clean_file)
+    files = [accepted_file, skipped_file, clean_file]
+    raw = [p.read_bytes() for p in files]
+    monkeypatch.setattr(W.QFileDialog, "getOpenFileNames", lambda *a: ([str(p) for p in files], ""))
+    wizard = creation.PaperWizard()
+    wizard.resize(760, 510)
+    wizard.show()
+    QTest.mouseClick(wizard.import_button, Qt.LeftButton)
+    wait(app, lambda: not wizard.future)
+    keys = [wizard.bank.item(i).data(Qt.UserRole) for i in range(3)]
+    first, second, third = (wizard.pages[k] for k in keys)
+    assert wizard.skew_controls.isVisible() and wizard.next.isEnabled()
+    assert not wizard.use_skew.isVisible()
+    QTest.mouseClick(wizard.show_skew, Qt.LeftButton)
+    wait(app, lambda: not wizard.future)
+    corrected = wizard.preview.page.background
+    assert corrected != first.background and not wizard.next.isEnabled()
+    assert wizard.show_skew.text() == "查看原图" and wizard.use_skew.isVisible()
+    QTest.mouseClick(wizard.show_skew, Qt.LeftButton)
+    assert wizard.preview.page.background == first.background
+    assert wizard.next.isEnabled()
+    QTest.mouseClick(wizard.show_skew, Qt.LeftButton)
+    QTest.mouseClick(wizard.use_skew, Qt.LeftButton)
+    assert wizard.preview.page.background == corrected and wizard.preview.source is None
+    QTest.mouseClick(wizard.keep_skew, Qt.LeftButton)
+    assert wizard.preview.page.background == first.background
+    QTest.mouseClick(wizard.show_skew, Qt.LeftButton)
+    QTest.mouseClick(wizard.use_skew, Qt.LeftButton)
+    wizard.bank.setCurrentRow(1)
+    assert wizard.skew_controls.isVisible()
+    QTest.mouseClick(wizard.show_skew, Qt.LeftButton)
+    wait(app, lambda: not wizard.future)
+    assert wizard.preview.page.background != second.background
+    QTest.mouseClick(wizard.keep_skew, Qt.LeftButton)
+    assert wizard.preview.page.background == second.background
+    wizard.bank.setCurrentRow(2)
+    assert not wizard.skew_controls.isVisible()
+    QTest.mouseClick(wizard.next, Qt.LeftButton)
+    wait(app, lambda: not wizard.future)
+    saved = parse_template(template_json(wizard.result_template))
+    a, b, c = saved.layouts
+    assert a.background == corrected and b.background == second.background and c.background == third.background
+    assert a.body_frames and a.body_frames[0].paper_grid
+    assert [p.read_bytes() for p in files] == raw

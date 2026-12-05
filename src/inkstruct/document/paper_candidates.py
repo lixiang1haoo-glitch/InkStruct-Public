@@ -206,9 +206,19 @@ def detect(image):
             if len(sub) < 3:
                 continue
             y1, y2 = sub[0][1], sub[-1][1]
-            mid = ink[y1 + 2 : y2 - 1, x + int(0.03 * a) : x + int(0.97 * a)]
-            if mid.size and np.max((mid > 0).mean(axis=0)) > 0.65:
-                continue
+            # Repeated full-width rules plus one near-edge margin guide are
+            # notebook ruling. Interior dividers still indicate a data table.
+            mid = ink[y1 + 2 : y2 - 1, x : x + a]
+            dividers = np.flatnonzero(mid.mean(axis=0) > 0.65)
+            inner = dividers[(dividers > a*.03) & (dividers < a*.97)]
+            if inner.size:
+                if (sub[-1][1]-sub[0][1] < h*.38 or len(sub) < 10
+                        or inner[-1] > a*.16 or inner[-1]-inner[0] > a*.015
+                        or dividers[-1] > a*.97):
+                    continue
+                inset = int(inner[-1])+3
+                x += inset
+                a -= inset
             regions.append(
                 dict(
                     kind="lined",

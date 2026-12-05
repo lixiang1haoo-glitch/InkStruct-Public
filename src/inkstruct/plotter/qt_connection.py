@@ -125,6 +125,7 @@ class N1Worker(QtCore.QThread):
         self.closing = False
         self.retained_port = None
         self.queue_needs_clear = False
+        self.max_xy_feed = None
 
     def submit(self, kind, *arguments):
         if self.closing:
@@ -298,6 +299,7 @@ class N1Worker(QtCore.QThread):
                         self.measured_control = None
                         self.needs_probe = not link.control_verified
                         self.mm_per_report_unit = link.mm_per_report_unit
+                        self.max_xy_feed = link.max_xy_feed
                         if managed:
                             link.observing_startup = True
                             fresh = link.startup_idle(link.status(control), control)
@@ -326,6 +328,7 @@ class N1Worker(QtCore.QThread):
                         self.startup_anchor = None
                         self.startup_guarded = False
                         link = result = None
+                        self.max_xy_feed = None
                         self.retained_port = None
                     elif kind == "debug-console":
                         result = self.diagnostic_session(link, control)
@@ -414,12 +417,12 @@ class N1Worker(QtCore.QThread):
                         result = link.touch(*args, control)
                     elif kind == "axis-trial":
                         axes, area, feed, confirmed_area, height, z_feed = args
-                        writer = None
+                        pen_move = None
                         if sys.platform == "win32":
-                            from .openink import write_page
-                            writer = write_page
+                            from .openink import manual_pen
+                            pen_move = manual_pen
                         result = link.trial_axes(axes, area, feed, control, confirmed_area=confirmed_area,
-                                                 writer=writer, height=height, z_feed=z_feed)
+                                                 pen_move=pen_move, height=height, z_feed=z_feed)
                     elif kind in {"dry", "write"}:
                         page, area, feed, *settings = args
                         options = dict(settings[0]) if settings else {}

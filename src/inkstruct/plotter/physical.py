@@ -130,7 +130,7 @@ def position_page(page: PlotPage, registration: PaperRegistration) -> MachinePag
 
 def axis_trial(registration):
     paths = (
-        ((0, 0), (50, 0)), ((0, 0), (0, 50)),
+        ((50, 0), (0, 0), (0, 50)),
         ((34, 5), (44, 15)), ((44, 5), (34, 15)),
         ((5, 34), (10, 39), (15, 34)), ((10, 39), (10, 45)),
     )

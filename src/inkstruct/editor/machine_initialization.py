@@ -112,7 +112,7 @@ class InitializationDialog(QtWidgets.QDialog):
         right.addWidget(self.position)
         self.nudge = PositionNudge("纸面方向", unit="mm", minimum=.1, maximum=100, plotter=True)
         self.nudge.moved.connect(self.move)
-        self.nudge.feed.currentIndexChanged.connect(self.change_feed)
+        self.nudge.feed_changed.connect(self.change_feed)
         self.nudge.feed.setToolTip('随本次初始化保存到这台设备。')
         right.addWidget(self.nudge)
         self.z_step = QtWidgets.QComboBox()
@@ -280,10 +280,10 @@ class InitializationDialog(QtWidgets.QDialog):
             self.show_error(self.panel.report.text())
         self.refresh()
 
-    def change_feed(self):
+    def change_feed(self, feed):
         if self.stage in {"dock", "axes"} and self.panel.setup_profile is not None:
-            feed = self.nudge.feed.currentData()
             self.panel.setup_profile = replace(self.panel.setup_profile, feed=feed)
+            self.refresh()
 
     def change_z_feed(self, _value):
         profile = self.panel.setup_profile
@@ -360,13 +360,13 @@ class InitializationDialog(QtWidgets.QDialog):
             else:
                 if self.stage == "dock" and self.panel.dock_trial:
                     self.panel.cancel_dock_trial()
-                self.run("device-jog", axes.map(x, y), self.panel.confirmed_area, self.panel.control_profile.feed)
+                self.run("device-jog", axes.map(x, y), self.panel.confirmed_area, min(self.panel.control_profile.feed, self.panel.xy_feed_limit))
 
     def draw(self):
         self.fault = ""
         self.refresh()
         if self.panel.confirm("试画 X/Y", "确认已固定测试纸，笔尖右方和下方各 100 mm 内均可书写？"):
-            self.panel.submit("axis-trial", self.draft_axes(), self.panel.control_profile.feed)
+            self.panel.submit("axis-trial", self.draft_axes(), min(self.panel.control_profile.feed, self.panel.xy_feed_limit))
 
     def show_error(self, text):
         self.pending = None
@@ -524,7 +524,8 @@ class InitializationDialog(QtWidgets.QDialog):
         self.calibration.setEnabled(readable)
         available = connected and idle and not panel.startup_pending
         xy_feed = (60 if probing else 300) if guiding or heights else panel.control_profile.feed
-        self.nudge.show_motion_settings(xy_feed, can_move=available, can_edit=available and dock)
+        self.nudge.show_motion_settings(xy_feed, can_move=available, can_edit=available and dock,
+                                        maximum=self.panel.reported_xy_feed)
         self.nudge.step.setEnabled(available and dock)
         for vector, button in self.nudge.buttons.items():
             vx, vy = vector

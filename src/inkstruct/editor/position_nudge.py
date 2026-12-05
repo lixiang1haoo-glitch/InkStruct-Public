@@ -4,7 +4,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 
 STEP_PRESETS = (.1, .5, 1, 2, 5, 10, 20, 50, 100)
-FEED_PRESETS = (200, 500, 1000, 2000, 2500, 3500, 5000)
+FEED_PRESETS = (200, 500, 1000, 2000, 2500, 3500, 5000, 7500, 10000)
 
 
 class ZFeedSpinBox(QtWidgets.QSpinBox):
@@ -49,6 +49,7 @@ class DirectionButton(QtWidgets.QToolButton):
 
 class PositionNudge(QtWidgets.QWidget):
     moved = QtCore.Signal(float, float)
+    feed_changed = QtCore.Signal(int)
 
     def __init__(self, title, *, unit, minimum, maximum, step=1., decimals=3, plotter=False, z_feed=None):
         super().__init__()
@@ -92,8 +93,8 @@ class PositionNudge(QtWidgets.QWidget):
             self.step.setCurrentIndex(STEP_PRESETS.index(step))
             self.feed = QtWidgets.QComboBox()
             self.feed.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
-            for value in FEED_PRESETS:
-                self.feed.addItem(f"{value} mm/min", value)
+            self.feed_key = None
+            self.feed.currentIndexChanged.connect(self.choose_feed)
             self.feed.setToolTip("保存到当前设备，点动、空走和书写共用此速度。")
             if z_feed is None:
                 self.add_setting(settings, "点动步长", self.step)
@@ -136,17 +137,43 @@ class PositionNudge(QtWidgets.QWidget):
         distance = self.step.currentData() if isinstance(self.step, QtWidgets.QComboBox) else self.step.value()
         self.moved.emit(direction[0] * distance, direction[1] * distance)
 
-    def show_motion_settings(self, feed, *, can_move, can_edit):
+    def show_motion_settings(self, feed, *, can_move, can_edit, maximum=None):
         self.setEnabled(can_move or can_edit)
         for button in self.buttons.values():
             button.setEnabled(can_move)
         self.step.setEnabled(can_move)
         self.feed.setEnabled(can_edit)
+        self.display_feed(feed, maximum)
+
+    def display_feed(self, feed, maximum):
+        from ..plotter.grbl import DEFAULT_WRITE_FEED
+
+        cap = maximum or DEFAULT_WRITE_FEED
+        feed = min(feed, cap)
         with QtCore.QSignalBlocker(self.feed):
-            if self.feed.count() > len(FEED_PRESETS) and self.feed.itemData(len(FEED_PRESETS)) != feed:
-                self.feed.removeItem(len(FEED_PRESETS))
-            index = self.feed.findData(feed)
-            if index < 0:
-                self.feed.addItem(f"{feed} mm/min（当前值）", feed)
-                index = self.feed.count() - 1
-            self.feed.setCurrentIndex(index)
+            if self.feed_key != (feed, maximum):
+                self.feed_key = feed, maximum
+                self.feed.clear()
+                presets = {value for value in FEED_PRESETS if value <= cap and value != maximum}
+                for value in sorted(presets | ({feed} if feed != maximum else set())):
+                    suffix = "" if value in FEED_PRESETS else "（当前值）"
+                    self.feed.addItem(f"{value} mm/min{suffix}", value)
+                self.feed.addItem("自定义速度…", None)
+                if maximum is not None:
+                    self.feed.addItem(f"{maximum} mm/min（设备最高）", maximum)
+            self.feed.setCurrentIndex(self.feed.findData(feed))
+
+    def choose_feed(self, index):
+        if index < 0 or self.feed_key is None:
+            return
+        value = self.feed.itemData(index)
+        if value is None:
+            from ..plotter.grbl import DEFAULT_WRITE_FEED
+            current, maximum = self.feed_key
+            value, accepted = QtWidgets.QInputDialog.getInt(
+                self, "自定义 XY 速度", "速度（mm/min）", current, 60, maximum or DEFAULT_WRITE_FEED
+            )
+            self.display_feed(current, maximum)
+            if not accepted:
+                return
+        self.feed_changed.emit(value)

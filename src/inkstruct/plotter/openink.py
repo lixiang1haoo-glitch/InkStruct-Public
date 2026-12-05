@@ -219,6 +219,7 @@ def stopped_pause_position(link, state):
 
 
 def write_page(link, page, area, control, *, feed, start=0, height=None, z_feed=None, journal=None, dry_run=False):
+    link.check_xy_feed(feed)
     height = link.drive.default if height is None else height
     z_feed = link.drive.writing_z_feed if z_feed is None else z_feed
     # Before admission there is no job queue to clear.

@@ -173,7 +173,8 @@ class DeviceDialog(QtWidgets.QDialog):
         self.raise_button = panel.button("抬笔", panel.raise_pen)
         motion_layout.addWidget(self.raise_button)
         self.datum_register = panel.button("开始初始化…", lambda: panel.open_initialization(self))
-        motion_layout.addWidget(self.datum_register)
+        self.set_new_dock = panel.button("设为新停靠点…", panel.reset_dock_here)
+        motion_layout.addWidget(pair_widget((self.datum_register, self.set_new_dock)))
         self.check_directions = panel.button("核对设备方向…", lambda: panel.open_initialization(self, section="directions"))
         self.adjust_height = panel.button("调整抬笔和落笔…", lambda: panel.open_initialization(self, section="heights"))
         locate.addWidget(pair_widget((self.check_directions, self.adjust_height)))
@@ -310,6 +311,8 @@ class DeviceDialog(QtWidgets.QDialog):
         self.datum_status.setText(status_text)
         self.datum_register.setText("重新初始化…" if datum else "开始初始化…")
         self.datum_register.setEnabled(ready and not trial)
+        self.set_new_dock.setVisible(located)
+        self.set_new_dock.setEnabled(self.panel.can_reset_dock)
         for button in (self.check_directions, self.adjust_height):
             button.setVisible(datum is not None)
             button.setEnabled(ready and not trial and not self.panel.needs_control_probe)
@@ -415,7 +418,7 @@ class DeviceDialog(QtWidgets.QDialog):
 
     def move(self, x, y):
         profile = self.panel.profile
-        self.panel.submit("device-jog", profile.axes.map(x, y), self.panel.confirmed_area, profile.feed)
+        self.panel.submit("device-jog", profile.axes.map(x, y), self.panel.confirmed_area, self.panel.motion_feed)
 
     def reject(self):
         if self.diagnostics is not None and self.diagnostics.active:

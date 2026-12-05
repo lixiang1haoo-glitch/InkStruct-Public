@@ -199,6 +199,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.page_return = None
         self.completed_pages = set()
         self.dock_trial = None
+        self.dock_reset_feedback = ""
         self.setup_profile = None
         self.session_lock = None
         self.temporary = None
@@ -309,6 +310,9 @@ class MachinePanel(QtWidgets.QWidget):
         self.motion_phase = ""
         self.resume_hint = label("")
         controls.addWidget(self.resume_hint)
+        self.discard_job_button = self.button("取消续写记录…", self.discard_incomplete_job)
+        controls.addWidget(self.discard_job_button)
+        self.discard_job_button.hide()
         controls.addStretch()
 
         self.primary_hint = label("")
@@ -540,6 +544,32 @@ class MachinePanel(QtWidgets.QWidget):
         self.dock_trial = None
         self._set_frame(trial.origin)
 
+    def reset_dock_here(self):
+        if not self.can_reset_dock:
+            return
+        if self.confirm("设为新停靠点", "将笔尖现在所在位置设为新停靠点，并换算这台设备各版式已保存的纸面原点？"):
+            self.capture_position(self.commit_new_dock, datum=True)
+
+    @property
+    def can_reset_dock(self):
+        return (self.datum_located and self.busy is None and not self.closing and not self.dock_trial
+                and not self.startup_pending and not self.needs_control_probe and self.pen_raised
+                and self.offset is not None and not getattr(self.worker, "retained_port", None))
+
+    def commit_new_dock(self, status):
+        if not self.can_reset_dock:
+            raise ValueError("请先确认当前停靠点，再抬笔点动到新位置。")
+        point = self._require_datum_reading(status)
+        if self.confirmed_area is not None:
+            self.confirmed_area.require(point, "新停靠点")
+        # Save the coordinate generation and all compatible paper marks together.
+        profile, count = self.store.move_dock(self.profile, self.frame, point)
+        self.profile = profile
+        self.profiles = [profile if p.id == profile.id else p for p in self.profiles]
+        self._set_frame(point)
+        self.reload_profiles()
+        self.dock_reset_feedback = f"已设定新停靠点，已更新 {count} 个纸面原点。"
+
     def invalidate_datum(self):
         self.temporary = None
         self._set_frame(None)
@@ -561,7 +591,7 @@ class MachinePanel(QtWidgets.QWidget):
         ):
             self.message("停车路径超出已确认的工作范围。", error=True)
             return False
-        return self.submit("return", self.frame, self.confirmed_area, self.profile.feed)
+        return self.submit("return", self.frame, self.confirmed_area, self.motion_feed)
 
     def recovery_options(self, *, sheet=False):
         if self.device and not sheet and (self.needs_control_probe or not self.has_dock):
@@ -1070,7 +1100,7 @@ class MachinePanel(QtWidgets.QWidget):
             self.route_stats.clear()
             return
         key = (self.raw_page.index, self.paper_page is self.raw_page, self.job.registration if self.job else None)
-        profile_key = sha256(f"{self.profile.id}|{self.profile.active_pen}|{self.profile.feed}".encode()).hexdigest()
+        profile_key = sha256(f"{self.profile.id}|{self.profile.active_pen}|{self.motion_feed}".encode()).hexdigest()
         self.timing_path = self.store.path.parent / "plotter-times" / (profile_key + ".json")
         if key not in self.estimate_work.cache:
             self.page_timing = None
@@ -1103,7 +1133,7 @@ class MachinePanel(QtWidgets.QWidget):
             if approach is not None:
                 gap = dist(approach, self.job.strokes[done].points[0])
                 distance += gap
-        self.base_estimate = motion_seconds(distance, count, self.profile.feed)
+        self.base_estimate = motion_seconds(distance, count, self.motion_feed)
         seconds = round(self.base_estimate * self.time_factor)
         elapsed = round(self.journal.elapsed()) if self.journal else 0
         partial = self.journal and self.journal.partial_time
@@ -1113,6 +1143,42 @@ class MachinePanel(QtWidgets.QWidget):
         self.estimate_label.setText(f"已耗费时间 {elapsed_text} · 预计剩余时间 {seconds // 60} 分 {seconds % 60} 秒")
         self.route_stats.setText(f"已书写距离 {timing.remaining_ink[0] - ink_left:.1f} mm · 剩余书写距离 {ink_left:.1f} mm")
         self.route_stats.show()
+
+    @property
+    def incomplete_job(self):
+        journal = self.journal
+        return bool(journal and journal.path.exists()
+                    and (self.progress_error or self.outdated_progress or self.uncertain
+                         or self.done < journal.total))
+
+    def discard_incomplete_job(self):
+        if self.busy or self.closing or not self.incomplete_job:
+            return
+        journal = self.journal
+        if not self.confirm("取消本页续写记录", "清除本页的续写进度？换上空白纸后，可以从第一笔开始书写。"):
+            return
+        if self.busy or self.journal is not journal:
+            return
+        lock = None
+        if self.session_lock is None and self.profile and self.store:
+            lock = QtCore.QLockFile(str(self.store.path.parent / ("plotter-session-" + digest(self.profile.id) + ".lock")))
+            lock.setStaleLockTime(0)
+            if not lock.tryLock(0):
+                self.message("这个设备档案正由另一个窗口使用，无法清除进度。", error=True)
+                return
+        try:
+            journal.path.unlink(missing_ok=True)
+        except OSError as error:
+            self.message(f"无法清除续写记录：{error}", error=True)
+            return
+        finally:
+            if lock:
+                lock.unlock()
+        with QtCore.QSignalBlocker(self.original_order):
+            self.original_order.setChecked(self.prefer_original_order)
+        self.change_routing()
+        self.update_estimate()
+        self.message("已取消本页续写记录。换上空白纸后可从头开始。", page_specific=True)
 
     def update_resume_hint(self):
         text = self.progress_error
@@ -1273,6 +1339,7 @@ class MachinePanel(QtWidgets.QWidget):
         ready = self.current_page_ready()
         document_ready = self.candidate is not None and self.candidate[0] is self.snapshot
         self.refresh_control_sections(retained)
+        self.discard_job_button.setVisible(not busy and self.incomplete_job)
         self.page_list.setEnabled(document_ready and not busy)
         self.device_picker.setEnabled(not connected and not retained and not busy)
         self.manage_devices.setEnabled(not self.closing)
@@ -1487,13 +1554,27 @@ class MachinePanel(QtWidgets.QWidget):
     def motion_controls(self, move, *, z_feed=None):
         pad = PositionNudge("抬笔点动", unit="mm", minimum=.1, maximum=100, plotter=True, z_feed=z_feed)
         pad.moved.connect(move)
-        pad.feed.currentIndexChanged.connect(lambda _: self.change_feed(pad.feed.currentData()))
+        pad.feed_changed.connect(self.change_feed)
         return pad
 
     def refresh_motion_controls(self, pad, can_move):
-        feed = self.profile.feed if self.profile else DEFAULT_WRITE_FEED
+        feed = self.motion_feed
         can_edit = bool(self.profile and self.busy is None and not self.closing)
-        pad.show_motion_settings(feed, can_move=can_move and not self.needs_control_probe, can_edit=can_edit)
+        pad.show_motion_settings(feed, can_move=can_move and not self.needs_control_probe, can_edit=can_edit,
+                                 maximum=self.reported_xy_feed)
+
+    @property
+    def reported_xy_feed(self):
+        return getattr(self.worker, "max_xy_feed", None) if self.device is not None else None
+
+    @property
+    def xy_feed_limit(self):
+        return self.reported_xy_feed or DEFAULT_WRITE_FEED
+
+    @property
+    def motion_feed(self):
+        stored = self.profile.feed if self.profile else DEFAULT_WRITE_FEED
+        return min(stored, self.xy_feed_limit)
 
     def change_feed(self, value, *, z=False):
         if not self.profile or self.busy or self.closing:
@@ -1511,7 +1592,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     def jog(self, x, y):
         if self.profile and self.device is not None:
-            self.submit("jog", self.profile.axes.map(x, y), self.confirmed_area, self.profile.feed)
+            self.submit("jog", self.profile.axes.map(x, y), self.confirmed_area, self.motion_feed)
 
     @property
     def can_pause_for_pen(self):
@@ -1694,12 +1775,12 @@ class MachinePanel(QtWidgets.QWidget):
             else:
                 timed_journal = None
             options.update(z_feed=self.profile.job_z_feed, height=self.profile.writing_height, start=start, journal=timed_journal)
-        if self.submit(kind, job, area, self.profile.feed, options):
+        if self.submit(kind, job, area, self.motion_feed, options):
             self.preview_button.setChecked(False)
             self.toggle_preview()
             self.resume_hint.hide()
             if kind == "write":
-                self.page_return = (target, area, self.profile.feed) if target is not None else None
+                self.page_return = (target, area, self.motion_feed) if target is not None else None
                 self.journal = timed_journal
                 self.outdated_progress = False
                 self.elapsed_timer.start()
@@ -1708,7 +1789,7 @@ class MachinePanel(QtWidgets.QWidget):
                 self.run_start = self.done = start
                 self.display_remaining()
                 self.run_estimate = (self.base_estimate if self.page_timing else
-                                     estimate_seconds(job.strokes[start:], self.profile.feed, self.device.position[:2]))
+                                     estimate_seconds(job.strokes[start:], self.motion_feed, self.device.position[:2]))
                 self.original_order.setEnabled(False)
             self.progress.setRange(0, len(job.strokes))
             self.progress.setFormat("%v / %m 笔 · %p%")
@@ -1870,7 +1951,8 @@ class MachinePanel(QtWidgets.QWidget):
                     self.refresh_buttons()
                     return
             if kind == "position-datum" and self.datum_located:
-                message = "停靠点已定位。"
+                message = self.dock_reset_feedback or "停靠点已定位。"
+                self.dock_reset_feedback = ""
         elif kind == "write":
             control = self.worker.control
             if control.interrupted_cleanly:

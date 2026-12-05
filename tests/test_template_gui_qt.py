@@ -47,6 +47,17 @@ if scenario=='workbench':
     assert not any('应用' in b.text() and '草稿' in b.text() for b in d.findChildren(QtWidgets.QPushButton) if b.isVisible())
     d.select_frame('f');assert d.frame_box.isVisible() and d.frame_name.text()=='姓名框'
     d.frame_name.setText('改名');assert d.flush();assert d.template.layouts[0].frames[1].field_id=='name'
+    d.create_frame('body',(8,94,90,18))
+    added=d.selected_frame().frame_id
+    assert d.selected_frame().order==2
+    d.frame_order.setValue(1);d.frame_order.editingFinished.emit()
+    assert [(f.frame_id,f.order) for f in d.current_layout().body_frames]==[(added,1),('b',2)]
+    d.delete_frame_button.click()
+    assert d.selected_frame() is None and all(f.frame_id!=added for f in d.current_layout().frames)
+    d.history(False);assert d.current_layout().body_frames[0].frame_id==added
+    d.history(False);d.history(False)
+    assert [f.frame_id for f in d.current_layout().body_frames]==['b']
+    d.select_frame('f')
     assert d.template.layouts[0].frames[1].label=='改名'
     d.history(False);assert d.template==t
     d.history(True);assert d.template.layouts[0].frames[1].label=='改名'
