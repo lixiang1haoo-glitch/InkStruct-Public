@@ -44,7 +44,6 @@ def ready():
  raise AssertionError(w.status.text())
 ready()
 assert w.snapshot.exportable and w.export_button.isEnabled()
-w.show_font_warnings=lambda:True
 snapshot=w.snapshot
 choices=w.resolver.selection_records()
 before=[page_svg(snapshot,i) for i in range(len(snapshot.pages))]

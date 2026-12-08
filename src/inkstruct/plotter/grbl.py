@@ -5,7 +5,7 @@ import math
 import re
 from collections import deque
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Event, Lock
 from time import monotonic, sleep
 
@@ -21,16 +21,22 @@ MAX_Z_FEED = 2**31 - 1
 XY_TOLERANCE_MM = .075
 STATIONARY_TOLERANCE_MM = .01
 PIN_INTERIOR_MM = 2.0
-RAISED_SEGMENT_MM = .75
 MAX_PACKET_LINES = 6
 MAX_PENDING_MM = 15.0
 STATUS_INTERVAL = .04
 ENDPOINT_POLL = .008
 WCO_WAIT_SECONDS = 3.
+CONNECT_TIMEOUT = 50.
 
 
 class MachineError(RuntimeError):
     pass
+
+
+class _HandshakeReset(MachineError):
+    def __init__(self, repeated):
+        self.repeated = repeated
+        super().__init__("设备已复位，请重新核对工作坐标。")
 
 
 class StatusTimeout(MachineError):
@@ -105,12 +111,14 @@ class ControlEvidence:
     declared_scale: float | None
     measured_scale: float
     drive: PenDrive
+    coordinate_space: str = "work"
 
     def __post_init__(self):
         if isinstance(self.drive, dict):
             object.__setattr__(self, "drive", PenDrive(**self.drive))
         if (not isinstance(self.firmware, str) or not isinstance(self.drive, PenDrive)
-                or self.declared_scale not in (None, 1., 25.4) or self.measured_scale not in (1., 25.4)):
+                or self.declared_scale not in (None, 1., 25.4) or self.measured_scale not in (1., 25.4)
+                or self.coordinate_space not in ("work", "machine")):
             raise ValueError("无效的写字机识别记录。")
 
 
@@ -151,8 +159,19 @@ class Status:
     position: tuple[float, float, float] | None
     offset: tuple[float, float, float] | None
     limits: str
-    # Preserve the controller's work coordinates when its report is converted to mm.
+    # Preserve the controller's coordinates when its report is converted to mm.
     native_position: tuple[float, float, float] | None = field(default=None, compare=False, repr=False)
+
+    machine_position: tuple[float, float, float] | None = field(default=None, compare=False, repr=False)
+    coordinate_space: str = "work"
+
+    @property
+    def has_position_reference(self):
+        return self.position is not None and (self.coordinate_space == "machine" or self.offset is not None)
+
+    @property
+    def reference(self):
+        return self.coordinate_space, self.offset
 
     def in_millimetres(self, scale):
         if scale is None or scale == 1.0:
@@ -164,7 +183,8 @@ class Status:
             if not all(math.isfinite(value) for value in result):
                 raise MachineError("设备坐标换算为毫米后不是有限数值。")
             return result
-        return Status(self.state, convert(self.position), convert(self.offset), self.limits, self.position)
+        return replace(self, position=convert(self.position), offset=convert(self.offset),
+                       native_position=self.position, machine_position=convert(self.machine_position))
 
 
 def position_vector(value: str, last_axis=False):
@@ -182,24 +202,25 @@ def position_vector(value: str, last_axis=False):
     return values[0], values[1], values[-1] if last_axis else values[2]
 
 
-def decode_status(line: str, previous_offset=None, *, last_axis=False):
+def decode_status(line: str, previous_offset=None, *, last_axis=False, machine_coordinates=False):
     if not line.startswith("<") or not line.endswith(">"):
         raise MachineError("设备状态响应不完整。")
     state, *fields = line[1:-1].split("|")
     data = dict(item.split(":", 1) for item in fields if ":" in item)
+    machine = (position_vector(data["MPos"], last_axis)
+               if "MPos" in data and (machine_coordinates or "WPos" not in data) else None)
+    if machine_coordinates:
+        return Status(state, machine, None, data.get("Pn", ""),
+                      machine_position=machine, coordinate_space="machine")
     offset = position_vector(data["WCO"], last_axis) if "WCO" in data else previous_offset
+    position = None
     if "WPos" in data:
         position = position_vector(data["WPos"], last_axis)
-    elif "MPos" in data:
-        machine = position_vector(data["MPos"], last_axis)
-        if offset is None:
-            return Status(state, None, None, data.get("Pn", ""))
+    elif machine is not None and offset is not None:
         position = tuple(a - b for a, b in zip(machine, offset, strict=True))
         if not all(math.isfinite(value) for value in position):
             raise MachineError("设备工作坐标不是有限数值。")
-    else:
-        position = None
-    return Status(state, position, offset, data.get("Pn", ""))
+    return Status(state, position, offset, data.get("Pn", ""), machine_position=machine)
 
 
 @dataclass
@@ -323,6 +344,9 @@ class GrblLink:
         self.saw_reset = False
         self.startup_motion_seen = False
         self.observing_startup = False
+        self._connection_deadline = None
+        self._connection_stage = ""
+        self.stable_on_connect = False
         self.mm_per_report_unit = None
         self.native_offset = None
         self.native_status = None
@@ -332,16 +356,17 @@ class GrblLink:
         self.timing_limits = None
         self.reported_idle_delay = None
         self.motion_engine = None
+        self.machine_coordinates = False
         self.xy_window = None
         self.referenced_idle_xy = None
         self.firmware_report = ""
-        self.segment_unbounded_travel = False
         self.packet_bytes = 120
 
     def send(self, text: str):
         self.send_bytes(text.encode("ascii"))
 
     def send_bytes(self, data: bytes):
+        self._remaining_connection_time()
         if self.trace:
             self.trace.record("TX", data)
         self.serial.write(data)
@@ -351,8 +376,16 @@ class GrblLink:
     def motion_time(self):
         return monotonic() - self.paused_seconds
 
+    def _remaining_connection_time(self):
+        if self._connection_deadline is None:
+            return math.inf
+        remaining = self._connection_deadline - monotonic()
+        if remaining <= 0:
+            raise MachineError(f"连接超时：{self._connection_stage}。")
+        return remaining
+
     def pump(self, timeout=.05, *, local_hold=False):
-        line = self.serial.readline(timeout)
+        line = self.serial.readline(min(timeout, self._remaining_connection_time()))
         if not line:
             return
         if self.trace and not getattr(self.serial, "trace_raw", False):
@@ -362,12 +395,21 @@ class GrblLink:
             self.recent_reports.append(line[:512])
         if line.startswith("<"):
             previous = self.native_offset
-            status = decode_status(line, previous, last_axis=self.drive.last_axis)
+            status = decode_status(line, previous, last_axis=self.drive.last_axis,
+                                   machine_coordinates=self.machine_coordinates)
+            if self.machine_coordinates and status.position is None:
+                raise MachineError("设备未返回本次连接所用的机器坐标（MPos）。")
             if self.observing_startup:
                 prior = self.native_status
-                if status.state in {"Run", "Jog", "Home"} or (
-                        prior and prior.position and status.position and
-                        math.dist(prior.position, status.position) * (self.mm_per_report_unit or 1.) > STATIONARY_TOLERANCE_MM):
+                moved = False
+                if prior:
+                    before, current = prior.position, status.position
+                    if before is None or current is None:
+                        before, current = prior.machine_position, status.machine_position
+                    if before is not None and current is not None:
+                        delta_mm = math.dist(before, current) * (self.mm_per_report_unit or 1.)
+                        moved = delta_mm > STATIONARY_TOLERANCE_MM
+                if moved or status.state in {"Run", "Jog", "Home"}:
                     self.startup_motion_seen = True
             self.native_status = status
             self.native_offset = status.offset
@@ -391,20 +433,40 @@ class GrblLink:
         elif line.lower().startswith("alarm:"):
             raise MachineError(f"设备返回 {line}。")
         elif line.startswith("Grbl"):
+            repeated = self.saw_reset
             self.saw_reset = True
-            if self.last_status is not None:
+            if self._connection_deadline is not None:
+                if self.trace:
+                    self.trace.record("握手启动提示", f"阶段={self._connection_stage} · "
+                                      f"已有状态={self.last_status is not None} · "
+                                      f"已有工作坐标={bool(self.last_status and self.last_status.position is not None)} · "
+                                      f"已有偏置={self.native_offset is not None} · 重复={repeated} · {line}")
+                if self.last_status is not None or repeated:
+                    raise _HandshakeReset(repeated)
+            elif self.last_status is not None:
                 raise MachineError("设备已复位，请重新核对工作坐标。")
         elif len(self.responses) < 1024:
             self.responses.append(line)
         else:
             raise MachineError("设备返回了过多的未确认响应。")
 
+    def page_stop_requested(self, control):
+        return self.machine_coordinates and control.park_on_stop and control.stop_requested.is_set()
+
+    def check_page_boundary(self, state, control):
+        if self.page_stop_requested(control):
+            raise PageStopped("作业已停止。", state)
+
     def checkpoint(self, control: MotionControl | None):
         if control is None:
             return False
         if control.stop_requested.is_set():
+            # Drain commands already sent. The writer stops admitting packets
+            # and rechecks the stationary endpoint before lifting and parking.
+            if self.page_stop_requested(control):
+                return False
             raise Stopped("已停止作业。")
-        if not control.pause_requested.is_set():
+        if self._connection_deadline is not None or not control.pause_requested.is_set():
             return False
         began = monotonic()
         self.send("!")
@@ -528,11 +590,51 @@ class GrblLink:
             raise ValueError(f"设备未确认保存 $1={value}，读回 {self.reported_idle_delay}。")
         return self.require_idle(control)
 
-    def connect(self, evidence=None, *, commissioning=False, control=None):
+    def connect(self, evidence=None, *, commissioning=False, control=None,
+                confirm_stable=False, notice=lambda _text: None):
+        initial_connection = self.last_status is None and not self.motion_active
+        self._connection_deadline = monotonic() + CONNECT_TIMEOUT
         self.observing_startup = commissioning
-        # Confirm the controller is idle before reading or updating its settings.
         try:
-            state = self.status()
+            for attempt in (1, 2):
+                try:
+                    return self._connect_attempt(evidence, commissioning, control, confirm_stable,
+                                                 notice, attempt)
+                except _HandshakeReset as error:
+                    if not initial_connection:
+                        raise
+                    # Discard the previous controller epoch before polling again.
+                    self.responses.clear()
+                    self.native_status = self.native_offset = self.last_status = None
+                    self.status_at = 0.
+                    self.mm_per_report_unit = None
+                    self.referenced_idle_xy = None
+                    self.stable_on_connect = False
+                    self.firmware_report = ""
+                    self.packet_bytes = 120
+                    self.control_verified = False
+                    self.machine_coordinates = False
+                    if error.repeated:
+                        raise MachineError("连接期间再次收到设备启动提示，请等待设备稳定后重新读取状态。") from error
+        except (MachineError, OSError) as error:
+            if self.trace:
+                self.trace.record("握手失败", f"阶段={self._connection_stage} · {error}")
+            raise
+        finally:
+            self.observing_startup = False
+            self._connection_deadline = None
+
+    def _report_connection_stage(self, stage, notice, attempt):
+        self._connection_stage = stage
+        if self.trace:
+            self.trace.record("握手阶段", f"第 {attempt} 轮 · {stage}")
+        notice(stage + "…")
+
+    def _connect_attempt(self, evidence, commissioning, control, confirm_stable, notice, attempt):
+        stage = "串口已打开，正在识别 GRBL" if attempt == 1 else "检测到设备启动提示，正在通过原串口重新识别 GRBL"
+        self._report_connection_stage(stage, notice, attempt)
+        try:
+            state = self.status(control)
         except StatusTimeout as error:
             raise StatusTimeout("串口已打开，设备未返回 Grbl 状态。请核对所选串口和通信协议。") from error
         if commissioning:
@@ -540,16 +642,25 @@ class GrblLink:
         if state.state != "Idle":
             raise MachineError(f"设备报告 {state.state}，请在设备侧检查并恢复到 Idle 后重新连接。")
         if state.position is None:
-            deadline = monotonic() + 5
+            self._report_connection_stage("设备有回包，正在读取工作坐标与偏置", notice, attempt)
+            grace = WCO_WAIT_SECONDS if state.machine_position is not None else 5.
+            deadline = monotonic() + grace
             while state.position is None and monotonic() < deadline:
                 sleep(.1)
-                state = self.status()
-        if state.position is None:
-            raise MachineError("设备没有返回可核对的工作坐标。")
+                if remaining := max(0., deadline - monotonic()):
+                    try:
+                        state = self.status(control, timeout=remaining)
+                    except StatusTimeout:
+                        break
+        if state.position is None and state.machine_position is None:
+            raise MachineError("设备有回包，但尚未取得可核对的坐标。")
+        if state.state != "Idle":
+            raise MachineError(f"设备报告 {state.state}，请在设备侧检查并恢复到 Idle 后重新读取状态。")
         # CX-Elite can send a startup acknowledgement before the first status.
         # No line command has been sent on this connection yet.
         self.responses.clear()
-        settings = self.command("$$")
+        self._report_connection_stage("正在读取设备设置（$$）", notice, attempt)
+        settings = self.command("$$", control)
         from .motion_timing import MotionLimits
         self.timing_limits = MotionLimits.from_grbl(settings)
         self.reported_idle_delay = self.step_idle_delay(settings)
@@ -573,44 +684,68 @@ class GrblLink:
         self.mm_per_report_unit = self.declared_scale or 1.
         if self.trace:
             self.trace.record("回报单位", f"$13={unit[1]} · 每单位 {self.mm_per_report_unit:g} mm" if unit else "未声明，等待实测")
-        identity = self.command("$I")
+        self._report_connection_stage("正在读取固件信息（$I）", notice, attempt)
+        identity = self.command("$I", control)
         self.firmware_report = next((line for line in identity if line.startswith("[VER:")), "")
-        self.control_verified = bool(evidence and evidence.firmware == self.firmware_report
-                                     and evidence.declared_scale == self.declared_scale and evidence.drive == self.drive)
-        if self.control_verified:
-            self.mm_per_report_unit = evidence.measured_scale
-            if self.trace:
-                self.trace.record("已复用设备识别", f"实测每单位 {self.mm_per_report_unit:g} mm")
-        hard_limits = [line for line in settings if re.match(r"^\$21\s*=", line)]
-        self.segment_unbounded_travel = not (
-            len(hard_limits) == 1 and re.fullmatch(r"\$21\s*=\s*1(?:\.0+)?\s*(?:\([^()]*\))?", hard_limits[0])
-        )
         for line in identity:
             capacity = re.fullmatch(r"\[OPT:[^,]*,\d+,(\d+)\]", line)
             if capacity and int(capacity[1]) >= 64:
                 self.packet_bytes = min(240, int(capacity[1]) - 1)
-        def read_idle(timeout=2.5):
-            if not commissioning:
-                return self.require_idle(timeout=timeout)
-            state = self.startup_idle(self.status(control, timeout=timeout), control)
-            if state.position is None:
-                raise MachineError("设备没有返回可核对的工作坐标。")
+        def use_evidence(coordinate_space):
+            self.mm_per_report_unit = self.declared_scale or 1.
+            self.control_verified = bool(
+                evidence and evidence.coordinate_space == coordinate_space and evidence.firmware == self.firmware_report
+                and evidence.declared_scale == self.declared_scale and evidence.drive == self.drive
+            )
+            if self.control_verified:
+                self.mm_per_report_unit = evidence.measured_scale
+
+        def read_idle(timeout=2.5, *, allow_machine_report=False):
+            state = self.status(control, timeout=timeout)
+            if commissioning:
+                state = self.startup_idle(state, control)
+            if state.state != "Idle":
+                raise MachineError(f"设备报告 {state.state}，请恢复到 Idle 后重新读取状态。")
+            if state.position is None and not (allow_machine_report and state.machine_position is not None):
+                raise MachineError("设备没有返回可核对的坐标。")
             return state
 
-        status = read_idle()
+        use_evidence("work")
+        self._report_connection_stage("正在核对设备坐标", notice, attempt)
+        status = read_idle(allow_machine_report=True)
+        if status.position is not None and status.offset is None:
+            self._report_connection_stage("已取得工作坐标，正在等待工作偏置（WCO）", notice, attempt)
         deadline = monotonic() + WCO_WAIT_SECONDS
-        while status.offset is None and monotonic() < deadline:
+        while status.position is not None and status.offset is None and monotonic() < deadline:
             sleep(min(.05, max(0., deadline - monotonic())))
             remaining = deadline - monotonic()
             if remaining > 0:
                 try:
-                    status = read_idle(timeout=remaining)
+                    status = read_idle(timeout=remaining, allow_machine_report=True)
                 except StatusTimeout:
-                    # This optional query cannot qualify a connection for automatic recovery.
                     break
+        if status.position is None:
+            # MPos defines its own frame. Missing WCO does not imply a zero offset.
+            if self.declared_scale is None or not re.fullmatch(r"\[VER:[^\]]+\]", self.firmware_report):
+                raise MachineError("设备仅报告机器坐标，无法核实 GRBL 固件信息或回报单位。")
+            self.machine_coordinates = True
+            self.native_offset = None
+            use_evidence("machine")
+            status = read_idle()
+        if confirm_stable or self.machine_coordinates:
+            self._report_connection_stage("正在核对设备静止读数", notice, attempt)
+            fresh = read_idle()
+            self.stable_on_connect = (status.has_position_reference and fresh.reference == status.reference
+                                      and math.dist(status.position, fresh.position) <= STATIONARY_TOLERANCE_MM)
+            if self.machine_coordinates and not self.stable_on_connect:
+                raise MachineError("设备的机器坐标尚未稳定，请等设备停稳后重新读取状态。")
+            status = fresh
         if self.trace:
+            if self.control_verified:
+                self.trace.record("已复用设备识别", f"实测每单位 {self.mm_per_report_unit:g} mm")
+            basis = "机器坐标（MPos）" if self.machine_coordinates else f"工作坐标 · 偏置={status.offset}"
+            self.trace.record("握手完成", f"第 {attempt} 轮 · {basis}")
             self.trace.record("步进电机保持", f"只读 $1={self.reported_idle_delay}")
-        self.observing_startup = False
         return status
 
     def probe_units(self, control, area=None, physically_raised=False):
@@ -681,12 +816,12 @@ class GrblLink:
     def require_idle(self, control=None, *, for_motion=False, timeout=2.5, check_reference=True):
         status = self.status(control, timeout=timeout)
         if self.mm_per_report_unit is None or status.state != "Idle" or status.position is None:
-            raise MachineError(f"需要设备处于 Idle 并返回有效的毫米工作坐标，当前状态为 {status.state}。")
+            raise MachineError(f"需要设备处于 Idle 并返回有效的毫米坐标，当前状态为 {status.state}。")
         if (check_reference and self.referenced_idle_xy is not None
                 and math.dist(status.position[:2], self.referenced_idle_xy) > XY_TOLERANCE_MM):
             raise MachineError("设备待机期间的笔位读数已变化，请重新连接并对准机身基准。")
         if for_motion and not math.isfinite(status.position[2]):
-            raise MachineError("设备未报告有效的 Z 工作坐标。")
+            raise MachineError("设备未报告有效的 Z 坐标。")
         return status
 
     def confirm_datum_position(self, control, *, retry_unstable=False):
@@ -735,17 +870,37 @@ class GrblLink:
             self.motion_engine.send_pen(self, control, height, feed)
             return
         try:
-            self.command(f"G1 Z{height:g} F{feed}", control)
+            if self.machine_coordinates:
+                current = self.require_idle(control, check_reference=False)
+                self.check_page_boundary(current, control)
+                delta = height - current.position[2]
+                if not math.isfinite(delta):
+                    raise MachineError("Z 轴相对行程不是有限数值。")
+                self.command(f"G1 G21 G91 G94 Z{delta:.{COORDINATE_DECIMALS}f} F{feed}", control)
+            else:
+                self.command(f"G1 Z{height:g} F{feed}", control)
         except CommandRejected as error:
             raise MachineError(f"设备拒绝 Z 轴升降笔指令，请核对笔控方式。{error}") from error
 
     def xy(self, point: Point, feed: int, control):
-        self.command(self.xy_command(point, feed), control)
+        if self.machine_coordinates:
+            origin = self.require_idle(control).position[:2]
+            line = self.path_command(point, feed, origin)
+        else:
+            line = self.xy_command(point, feed)
+        self.command(line, control)
+
+    def path_command(self, point, feed, origin):
+        if self.machine_coordinates:
+            delta = tuple(target - start for target, start in zip(point, origin, strict=True))
+            return self.xy_command(delta, feed, relative=True)
+        return self.xy_command(point, feed)
 
     @staticmethod
-    def xy_command(point, feed):
+    def xy_command(point, feed, *, relative=False):
         x, y = point
-        return f"G1 X{x:.{COORDINATE_DECIMALS}f} Y{y:.{COORDINATE_DECIMALS}f} F{feed}"
+        mode = " G21 G91 G94" if relative else ""
+        return f"G1{mode} X{x:.{COORDINATE_DECIMALS}f} Y{y:.{COORDINATE_DECIMALS}f} F{feed}"
 
     def send_xy_packet(self, targets, lines, control, next_status):
         self.checkpoint(control)
@@ -788,7 +943,7 @@ class GrblLink:
             raise MachineError("运动回报超时，已发笔段仍有未确认的指令。")
         self.command("G4 P0", control)
         state = self.status(control)
-        if (state.state != "Idle" or state.position is None or state.offset is None
+        if (state.state != "Idle" or not state.has_position_reference
                 or math.dist(state.position[:2], self.xy_window.points[-1]) > XY_TOLERANCE_MM):
             raise MachineError("运动回报超时，未确认已发笔段的终点。")
         raise PageInterrupted("运动回报超时，本次运动已中断。", state)
@@ -822,41 +977,22 @@ class GrblLink:
         self.check_stalled_descent(window, control)
         raise MachineError("设备没有到达已发送行程的终点。")
 
-    def bounded_pen_up(self, state, points, feed, control):
-        """Keep at most one short raised segment outstanding without a measured work area."""
-        try:
-            for end in points:
-                start = state.position[:2]
-                steps = math.ceil(math.dist(start, end) / RAISED_SEGMENT_MM)
-                for index in range(1, steps + 1):
-                    target = machine_point(tuple(a + (b - a) * index / steps
-                                                 for a, b in zip(start, end, strict=True)))
-                    window = XYWindow(None, self.drive.up, [state.position[:2]])
-                    self.xy_window = window
-                    self.send_xy_packet([target], [self.xy_command(target, feed)], control, monotonic())
-                    state = self.finish_xy(window, feed, control)
-                    self.xy_window = None
-                    state = self.manual_at_rest(state, control)
-            return state
-        finally:
-            self.xy_window = None
-
     def check_stalled_descent(self, window, control):
         if window.lowering_from is not None:
             # Drain acknowledged segments before treating an intermediate height
             # as a stationary, recoverable interruption.
             self.command("G4 P0", control)
             state = self.xy_status(control)
-            if window.lowering_from is not None and state.state == "Idle" and state.offset is not None:
+            if window.lowering_from is not None and state.state == "Idle" and state.has_position_reference:
                 raise PageInterrupted("设备已停稳，但笔尖未到达指定高度。", state)
 
-    def move_path(self, state, points, area, feed, z, control, *, segment_travel=True, lower_pen=False, z_feed=None):
+    def move_path(self, state, points, area, feed, z, control, *, lower_pen=False, z_feed=None):
         state = self.manual_at_rest(state, control)
         if self.motion_engine is not None:
-            return self.motion_engine.travel(self, state, points, area, feed, z, control,
-                                             segment_travel=segment_travel)
-        if self.segment_unbounded_travel and segment_travel and area is None and z == self.drive.up:
-            return self.bounded_pen_up(state, points, feed, control)
+            return self.motion_engine.travel(self, state, points, area, feed, z, control)
+        self.check_page_boundary(state, control)
+        if not self.machine_coordinates and len(points) == 1 and z == self.drive.up and not lower_pen:
+            return self.raised_path(state, points, area, feed, control)
         start = state.position[:2]
         pending = deque()
         for point in points:
@@ -885,7 +1021,7 @@ class GrblLink:
                     lower_pen = False
                 no_progress_until = self.motion_time() + 1.5 + descent_seconds + MAX_PENDING_MM * 60 / feed
                 while pending:
-                    if window.distance and control.pause_at_idle.is_set():
+                    if self.page_stop_requested(control) or (window.distance and control.pause_at_idle.is_set()):
                         break
                     origin = window.points[-1]
                     distance = window.distance - window.progress
@@ -894,7 +1030,7 @@ class GrblLink:
                     while pending and len(lines) < packet_limit:
                         target = pending[0]
                         segment = math.dist(origin, target)
-                        line = self.xy_command(target, feed)
+                        line = self.path_command(target, feed, origin)
                         if distance + segment > MAX_PENDING_MM or size + len(line) + 1 > self.packet_bytes:
                             break
                         targets.append(pending.popleft())
@@ -902,6 +1038,8 @@ class GrblLink:
                         origin = target
                         distance += segment
                         size += len(line) + 1
+                    if self.page_stop_requested(control):
+                        break
                     if lines:
                         next_status = self.send_xy_packet(targets, lines, control, next_status)
                         no_progress_until = self.motion_time() + 1.5 + descent_seconds + MAX_PENDING_MM * 60 / feed
@@ -920,6 +1058,22 @@ class GrblLink:
                 state = self.finish_xy(window, feed, control, descent_seconds=descent_seconds)
                 descent_seconds = 0.
                 self.xy_window = None
+                self.check_page_boundary(state, control)
+                state = self.manual_at_rest(state, control)
+            return state
+        finally:
+            self.xy_window = None
+
+    def raised_path(self, state, points, area, feed, control):
+        try:
+            for target in points:
+                if math.dist(state.position[:2], target) < .0005:
+                    continue
+                self.xy_window = XYWindow(area, self.drive.up, [state.position[:2]])
+                line = self.path_command(target, feed, state.position[:2])
+                self.send_xy_packet([target], [line], control, monotonic())
+                state = self.finish_xy(self.xy_window, feed, control)
+                self.xy_window = None
                 state = self.manual_at_rest(state, control)
             return state
         finally:
@@ -928,7 +1082,7 @@ class GrblLink:
     def verify_rest(self, control, expected):
         fresh = self.status(control)
         if (fresh.state != "Idle" or not fresh.position or
-                fresh.offset != expected.offset or expected.state != "Idle" or
+                fresh.reference != expected.reference or expected.state != "Idle" or
                 math.dist(fresh.position, expected.position) > STATIONARY_TOLERANCE_MM):
             raise MachineError("笔尖未确认停稳，或设备坐标已变化。")
         return fresh
@@ -977,10 +1131,12 @@ class GrblLink:
                     state = self.change_height(state, target, control)
                 self.pen_state(state)
             if control.stop_requested.wait(.05):
+                self.check_page_boundary(state, control)
                 raise Stopped("已停止作业。")
             state = self.verify_rest(control, state)
             if math.dist(state.position[:2], anchor) > STATIONARY_TOLERANCE_MM:
                 raise MachineError("暂停期间 XY 已变化，请重新核对位置。")
+        self.check_page_boundary(state, control)
         self.checkpoint(control)
         # The user explicitly resumed. Restore the interrupted path's pen height
         # at the verified stationary XY before admitting further segments.
@@ -992,11 +1148,10 @@ class GrblLink:
     def park_interrupted_page(self, anchor, control, area, dock, feed):
         self.referenced_idle_xy = anchor.position[:2]
         state = self.set_pen(False, area, control, manual=False)
-        if dock is None or state.offset is None or (area is not None and not (
+        if dock is None or not state.has_position_reference or (area is not None and not (
                 area.contains(state.position[:2]) and area.contains(dock))):
             return state, False
-        state = self.move_path(state, (machine_point(dock),), area, feed, self.drive.up, control,
-                               segment_travel=self.motion_engine is None)
+        state = self.move_path(state, (machine_point(dock),), area, feed, self.drive.up, control)
         state = self.verify_rest(control, state)
         if math.dist(state.position[:2], dock) > XY_TOLERANCE_MM:
             raise MachineError("未确认到达停靠点。")
@@ -1019,7 +1174,7 @@ class GrblLink:
 
     def run_page(self, page: MachinePage, area: WorkArea | None, control: MotionControl, *,
                  dry_run=False, feed=DEFAULT_WRITE_FEED, state=None,
-                 segment_travel=True, commissioning=False, height=None, start=0, journal=None, z_feed=None):
+                 height=None, start=0, journal=None, z_feed=None):
         self.check_xy_feed(feed)
         if z_feed is None:
             z_feed = self.drive.writing_z_feed
@@ -1027,32 +1182,36 @@ class GrblLink:
         height = self.drive.default if height is None else height
         if not self.drive.accepts_down(height) or not 0 <= start <= len(page.strokes):
             raise ValueError('笔高或续写笔序无效。')
-        segment_travel = segment_travel and not commissioning
         if state is None:
             state = self.require_idle(control, for_motion=True)
+        self.check_page_boundary(state, control)
         page.check(area, state.position[:2], dry_run=dry_run)
         state = self.enter_motion(control, anchor=state, z_feed=z_feed)
         total = len(page.strokes)
         for number, stroke in enumerate(page.strokes[start:], start + 1):
-            state = self.move_path(state, stroke.points[:1], area, feed, self.drive.up, control,
-                                   segment_travel=segment_travel)
+            state = self.move_path(state, stroke.points[:1], area, feed, self.drive.up, control)
             if not dry_run and journal is not None:
                 save_stroke_progress(journal, number, True, state, control)
             state = self.move_path(state, stroke.points[1:], area, feed,
                                    self.drive.up if dry_run else height, control,
-                                   segment_travel=segment_travel, lower_pen=not dry_run, z_feed=z_feed)
+                                   lower_pen=not dry_run, z_feed=z_feed)
             if not dry_run:
+                self.check_page_boundary(state, control)
                 self.pen(self.drive.up, control, z_feed)
                 state = self.wait_idle(control, z=self.drive.up, poll=ENDPOINT_POLL, anchor=state)
                 if journal is not None:
                     save_stroke_progress(journal, number, False, state, control)
             self.progress(number, total)
+            self.check_page_boundary(state, control)
             if not dry_run and number < total and control.finish_stroke.is_set():
                 self.motion_active = False
                 control.interrupted_cleanly = True
                 return state
+        self.check_page_boundary(state, control)
         self.pen(self.drive.up, control, z_feed)
-        return self.wait_idle(control, z=self.drive.up, anchor=state)
+        state = self.wait_idle(control, z=self.drive.up, anchor=state)
+        self.check_page_boundary(state, control)
+        return state
 
     def setup_xy(self, offset, area, control):
         state = self.require_idle(control, for_motion=True)
@@ -1064,7 +1223,7 @@ class GrblLink:
         if self.motion_engine is None:
             self.command('G21 G90 G94', control)
         self.motion_active = True
-        return self.move_path(state, (end,), area, 300, state.position[2], control, segment_travel=False)
+        return self.move_path(state, (end,), area, 300, state.position[2], control)
 
     def trial_axes(self, axes, area, feed, control, *, confirmed_area=None, pen_move=None, height=None, z_feed=None):
         self.check_xy_feed(feed)
@@ -1075,8 +1234,8 @@ class GrblLink:
             raise ValueError("试画落笔高度无效。")
 
         origin = self.require_idle(control, for_motion=True)
-        if origin.offset is None:
-            raise ValueError("试画前需要确认设备工作坐标偏置。")
+        if not origin.has_position_reference:
+            raise ValueError("试画前需要确认设备的坐标基准。")
         page = axis_trial(axes.register((0, 0), origin.position[:2]))
         page.check(area, origin.position[:2])
         if confirmed_area is not None and confirmed_area != area:
@@ -1085,7 +1244,7 @@ class GrblLink:
 
         def confirm(state, point, z):
             state = self.verify_rest(control, state)
-            if (state.offset != origin.offset or math.dist(state.position[:2], point) > XY_TOLERANCE_MM
+            if (state.reference != origin.reference or math.dist(state.position[:2], point) > XY_TOLERANCE_MM
                     or abs(state.position[2] - z) > Z_TOLERANCE_MM):
                 raise MachineError("试画未确认笔尖到位，或设备工作坐标已变化。")
             if self.referenced_idle_xy is not None:
@@ -1110,7 +1269,7 @@ class GrblLink:
             state = pen_at(state, origin.position[:2], up)
         for number, stroke in enumerate(page.strokes, 1):
             start, *points = stroke.points
-            state = self.move_path(state, (start,), area, feed, up, control, segment_travel=False)
+            state = self.move_path(state, (start,), area, feed, up, control)
             state = confirm(state, start, up)
             state = pen_at(state, start, height)
             # Confirm each leg before admitting the next. At the shared origin
@@ -1123,31 +1282,35 @@ class GrblLink:
         return state
 
     def jog(self, offset: Point, area: WorkArea | None, control: MotionControl, *,
-            feed=DEFAULT_WRITE_FEED, commissioning=False, require_bounds=False, range_disabled=False):
+            feed=DEFAULT_WRITE_FEED, require_bounds=False):
         state = self.require_idle(control, for_motion=True)
         start = state.position[:2]
         end = machine_point(tuple(a + b for a, b in zip(start, offset, strict=True)))
         if require_bounds and area is None:
             raise ValueError("此步长需要已确认的工作范围。")
-        return self.move_from(start, end, area, control, feed=feed,
-                              segment_travel=range_disabled or not commissioning)
+        return self.move_from(state, end, area, control, feed=feed)
 
     def move_to(self, target: Point, area: WorkArea | None, control: MotionControl, *, feed=DEFAULT_WRITE_FEED):
         state = self.require_idle(control, for_motion=True)
-        # OpenInk jobs use a continuous raised-pen move. The legacy writer
-        # still uses short legs when there is no calibrated work area.
-        return self.move_from(state.position[:2], machine_point(target), area, control,
-                              feed=feed, segment_travel=self.motion_engine is None)
+        return self.move_from(state, machine_point(target), area, control, feed=feed)
 
-    def move_from(self, start, end, area, control, *, feed=DEFAULT_WRITE_FEED, segment_travel=True):
+    def move_from(self, state, end, area, control, *, feed):
         self.check_xy_feed(feed)
+        start = state.position[:2]
         if area is not None:
             area.require(start, "当前笔尖位置")
             area.require(end, "点动终点")
-        state = self.enter_motion(control)
-        if math.dist(start, state.position[:2]) > XY_TOLERANCE_MM:
-            raise MachineError("抬笔后起点坐标变化，运动已停止。")
-        return self.move_path(state, (end,), area, feed, self.drive.up, control, segment_travel=segment_travel)
+        if abs(state.position[2] - self.drive.up) > Z_TOLERANCE_MM:
+            anchor = state
+            state = self.enter_motion(control, anchor=anchor)
+            if state.reference != anchor.reference or math.dist(start, state.position[:2]) > XY_TOLERANCE_MM:
+                raise MachineError("抬笔后起点坐标或工作偏置变化，运动已停止。")
+        else:
+            self.motion_active = True
+            self.phase("running")
+            if self.motion_engine is None:
+                self.command("G21 G90 G94", control)
+        return self.move_path(state, (end,), area, feed, self.drive.up, control)
 
     def set_pen(self, down: bool, area: WorkArea | None, control: MotionControl, *, height=None, manual=True, previous_drive=None, feed=None):
         height = self.drive.default if height is None else height
@@ -1172,7 +1335,7 @@ class GrblLink:
             area.require(state.position[:2], "试触纸位置")
         self.enter_motion(control)
         self.pen(self.drive.default, control)
-        if self.motion_engine is None:
+        if self.motion_engine is None and not self.machine_coordinates:
             self.command("G4 P0.3", control)
         else:
             self.wait_idle(control, z=self.drive.default)

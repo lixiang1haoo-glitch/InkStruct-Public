@@ -15,6 +15,8 @@ from ..document.flow_template import FlowTemplate, same_layout_revision
 from ..plotter.adapters import adapt_page, can_export_with_image_omission
 from ..plotter.export import ROUTING_VERSION
 from ..plotter.communication import CommunicationLog
+from ..plotter.eta_history import EtaHistory
+from ..plotter.motion_timing import ActiveWritingTime
 from ..plotter.grbl import DEFAULT_WRITE_FEED, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM
 from ..plotter.physical import PaperRegistration, machine_point, position_page
 from ..plotter.profiles import DeviceDatum, PageAlignment, PlotterProfiles
@@ -212,7 +214,8 @@ class MachinePanel(QtWidgets.QWidget):
         self.page_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plotter-page")
         self.placement_work = PageWork(self, self.page_executor)
         self.session_work = PageWork(self, self.page_executor)
-        self.estimate_work = PageWork(self, self.page_executor)
+        self.estimate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plotter-estimate")
+        self.estimate_work = PageWork(self, self.estimate_executor)
         self.page_timing = None
         self.remaining_seconds = None
         self.elapsed_timer = QtCore.QTimer(self)
@@ -220,6 +223,9 @@ class MachinePanel(QtWidgets.QWidget):
         self.elapsed_timer.timeout.connect(self.display_remaining)
         self.run_start = 0
         self.run_position = None
+        self.run_clock = None
+        self.run_eta_elapsed = None
+        self.eta_revision = 0
         self.prepared = None
         self.preview_source = None
 
@@ -340,9 +346,11 @@ class MachinePanel(QtWidgets.QWidget):
         self.worker.succeeded.connect(self.succeeded)
         self.worker.failed.connect(self.failed)
         self.worker.phase.connect(self.on_phase)
+        self.worker.handshake_notice.connect(self.on_handshake_notice)
         if hasattr(self.worker, "pen_state"):
             self.worker.pen_state.connect(self.on_pen_state)
         self.worker.progress.connect(self.on_progress)
+        self.worker.eta_history_changed.connect(self.on_eta_history_changed)
 
         self.page_list.currentRowChanged.connect(self.select_page)
         self.scanned = False
@@ -475,7 +483,11 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def has_dock(self):
-        return bool(self.profile and self.profile.datum and self.profile.datum.boot_mode)
+        if not (self.profile and self.profile.datum and self.profile.datum.boot_mode):
+            return False
+        evidence = self.profile.control_evidence
+        space = evidence.coordinate_space if evidence else "work"
+        return self.device is None or self.device.coordinate_space == space
 
     @property
     def datum_located(self):
@@ -557,7 +569,7 @@ class MachinePanel(QtWidgets.QWidget):
     def can_reset_dock(self):
         return (self.datum_located and self.busy is None and not self.closing and not self.dock_trial
                 and not self.startup_pending and not self.needs_control_probe and self.pen_raised
-                and self.offset is not None and not getattr(self.worker, "retained_port", None))
+                and self.device.has_position_reference and not getattr(self.worker, "retained_port", None))
 
     def commit_new_dock(self, status):
         if not self.can_reset_dock:
@@ -670,8 +682,9 @@ class MachinePanel(QtWidgets.QWidget):
         profile = self.control_profile
         previous = profile.control_evidence
         old_scale = previous.measured_scale if previous else evidence.declared_scale
-        if (old_scale != evidence.measured_scale or
-                previous and previous.firmware != evidence.firmware):
+        old_space = previous.coordinate_space if previous else "work"
+        if (old_scale != evidence.measured_scale or old_space != evidence.coordinate_space
+                or previous and previous.firmware != evidence.firmware):
             profile = replace(profile, datum=None, offset=None, area=None)
         profile = replace(profile, control_evidence=evidence)
         if self.setup_profile is None:
@@ -1165,13 +1178,17 @@ class MachinePanel(QtWidgets.QWidget):
         start = self.run_start if writing else self.done
         position = self.run_position if writing else (self.device.position if self.device else None)
         limits = getattr(self.worker, "timing_limits", None)
-        motion = None
+        transport = getattr(self.worker, "timing_transport", None)
+        motion = history = None
         complete = start == len(self.paper_page.strokes)
         if not complete and self.job and limits is not None and position is not None:
             motion = (position, self.profile.pen_drive.up, self.profile.writing_height,
                       self.motion_feed, self.profile.job_z_feed, limits)
+        if motion and transport is not None and self.store is not None:
+            history = EtaHistory(self.store.path.with_name("plotter-eta-history"), self.profile.id)
         key = (self.raw_page.index, self.paper_page is self.raw_page,
-               self.job.registration if self.job else None, start, motion)
+               self.job.registration if self.job else None, start, motion, transport if motion else None,
+               history, self.eta_revision if history is not None else None)
         if key not in self.estimate_work.cache and complete and self.page_timing is not None:
             self.display_remaining()
         elif key not in self.estimate_work.cache:
@@ -1180,7 +1197,7 @@ class MachinePanel(QtWidgets.QWidget):
             self.estimate_label.setText("正在计算本页预计用时…")
             self.route_stats.hide()
             self.route_stats.clear()
-        args = self.paper_page, self.job, start, motion
+        args = self.paper_page, self.job, start, motion, transport, history
         self.estimate_work.request(key, measure_page, args, self.show_estimate,
                                    lambda error: self.estimate_label.setText(f"无法估算本页用时：{error}"))
 
@@ -1195,9 +1212,8 @@ class MachinePanel(QtWidgets.QWidget):
         total = len(timing.remaining_ink) - 1
         done = total if self.raw_page.index in self.completed_pages else self.done
         ink_left = timing.remaining_ink[done]
-        self.remaining_seconds = (0. if done == total else
-                                  timing.seconds[done - timing.start]
-                                  if timing.seconds is not None and done >= timing.start else None)
+        pace = self.run_eta_elapsed if self.busy == "write" else None
+        self.remaining_seconds = 0. if done == total else timing.remaining(done, pace)
         elapsed = round(self.journal.elapsed()) if self.journal else 0
         partial = self.journal and self.journal.partial_time
         elapsed_text = f"{elapsed // 60} 分 {elapsed % 60} 秒"
@@ -1553,7 +1569,7 @@ class MachinePanel(QtWidgets.QWidget):
                 if not (area.contains((x, y)) and area.contains(target)):
                     self.message("点动路径超出已确认的工作范围。", error=True)
                     return False
-            args = offset, area, feed, area is None
+            args = offset, area, feed
         elif kind == "axis-trial":
             axes, feed = args
             self.trial_axes_sent = axes
@@ -1697,6 +1713,9 @@ class MachinePanel(QtWidgets.QWidget):
             reason = "请先确认开机动作已结束"
         elif self.device.state != "Idle":
             reason = f"当前设备状态为 {self.device.state}"
+        elif self.device.coordinate_space == "machine" and (
+                self.needs_control_probe or self.control_profile.pen_drive.down is None):
+            reason = "请先在初始化向导中记录抬笔和落笔高度"
         elif self.busy and (not moving or self.worker.control.stop_requested.is_set()):
             reason = f"正在处理设备操作 {self.busy}"
         button.setToolTip(reason)
@@ -1851,6 +1870,8 @@ class MachinePanel(QtWidgets.QWidget):
             else:
                 timed_journal = None
             options.update(z_feed=self.profile.job_z_feed, height=self.profile.writing_height, start=start, journal=timed_journal)
+            options["timing_submitted"] = monotonic()
+            options["timing_device_id"] = self.profile.id
         if self.submit(kind, job, area, self.motion_feed, options):
             self.preview_button.setChecked(False)
             self.toggle_preview()
@@ -1863,6 +1884,8 @@ class MachinePanel(QtWidgets.QWidget):
                 self.completed_pages.discard(job.index)
                 self.run_start = self.done = start
                 self.run_position = self.device.position
+                self.run_clock = ActiveWritingTime(options["timing_submitted"])
+                self.run_eta_elapsed = None
                 self.update_estimate()
                 self.original_order.setEnabled(False)
             self.progress.setRange(0, len(job.strokes))
@@ -1885,9 +1908,15 @@ class MachinePanel(QtWidgets.QWidget):
         box.deleteLater()
         return answer == QtWidgets.QMessageBox.StandardButton.Yes
 
+    def on_handshake_notice(self, text):
+        if not self.closing and self.busy == "connect":
+            self.message(text)
+
     def on_phase(self, phase):
         if not self.closing and self.is_moving:
             self.motion_phase = phase
+            if self.busy == "write" and self.run_clock is not None:
+                self.run_clock.phase(phase, monotonic())
             running = "设备正在执行…"
             if self.busy == "page-return" or (self.worker.control and self.worker.control.returning_after_stop):
                 running = "正在抬笔回停靠点…"
@@ -1902,9 +1931,16 @@ class MachinePanel(QtWidgets.QWidget):
         self.progress.setValue(done)
         if self.busy == "write":
             self.done, self.uncertain = done, False
+            if self.run_clock is not None:
+                self.run_eta_elapsed = self.run_clock.elapsed(monotonic())
             self.display_remaining()
         if done == total:
             self.message("指令已发送，正在等待设备抬笔和 Idle…")
+
+    def on_eta_history_changed(self):
+        self.eta_revision += 1
+        if not self.closing and not self.busy:
+            self.update_estimate()
 
     def toggle_pause(self):
         if not self.is_moving or self.worker.control.stop_requested.is_set():
@@ -1953,6 +1989,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     def stop_write_clock(self):
         self.elapsed_timer.stop()
+        self.run_clock = self.run_eta_elapsed = None
         if self.journal is not None and self.journal.clock_start is not None:
             self.journal = replace(self.journal, elapsed_before=self.journal.elapsed(), clock_start=None)
 
@@ -2048,12 +2085,14 @@ class MachinePanel(QtWidgets.QWidget):
             self.interrupted_return = control.interrupted_cleanly
             move, self.page_return = self.page_return, None
             self.temporary = None
+            # Queue the return before refreshing page markers and rebuilding its placement.
+            returning = move is not None and self.submit("page-return", *move)
             self.reload_sheet()
+            if returning:
+                self.show_position()
+                self.message("正在抬笔回停靠点…")
+                return
             if move is not None:
-                if self.submit("page-return", *move):
-                    self.show_position()
-                    self.message("正在抬笔回停靠点…")
-                    return
                 message += " 回停靠点的操作未能开始。"
         if kind in {"pen", "setup-z", "setup-line"} and getattr(self.worker.control, "manual_reference_lost", False):
             self.dock_trial = None
@@ -2145,6 +2184,7 @@ class MachinePanel(QtWidgets.QWidget):
         for work in (self.estimate_work, self.session_work, self.placement_work):
             work.cancel()
         self.page_executor.shutdown(wait=False, cancel_futures=True)
+        self.estimate_executor.shutdown(wait=False, cancel_futures=True)
         self.worker.shutdown()
         if self.worker.isRunning():
             self.worker.wait()

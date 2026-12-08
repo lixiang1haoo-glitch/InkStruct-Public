@@ -40,6 +40,7 @@ def source_snapshot():
         ROOT / "artifacts/structures/generation-v2-638.sqlite3",
         *sorted((ROOT / "src/inkstruct").rglob("*.py")),
         *sorted((ROOT / "src/inkstruct/editor/resources").glob("*.*")),
+        ROOT / "skills/inkstruct-template/SKILL.md",
         ROOT / "pyproject.toml",
         *sorted((ROOT / "native/openink-control/src").glob("*.rs")),
         *(ROOT / "native/openink-control" / n for n in ("Cargo.lock", "Cargo.toml", "LICENSE", "rust-toolchain.toml")),

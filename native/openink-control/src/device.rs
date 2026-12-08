@@ -357,13 +357,22 @@ pub fn build_job(job: &Job, anchor: [f64; 3]) -> Result<Vec<String>, String> {
             job.travel_feed
         ));
         lines.push(format!("G1 G90 Z{:.3} F{}", job.z_down, job.z_feed));
+        // Compare the targets as the firmware sees them. Retain the first
+        // ink command after Z selects its separate modal feed, and reset the
+        // comparison at every stroke so approval and journal boundaries stay intact.
+        let mut previous = None;
         for p in &s[1..] {
-            lines.push(format!(
-                "G1 X{:.3} Y{:.3} F{}",
-                anchor[0] + p.x - first.x,
-                anchor[1] + first.y - p.y,
-                job.feed
-            ));
+            let x = format!("{:.3}", anchor[0] + p.x - first.x);
+            let y = format!("{:.3}", anchor[1] + first.y - p.y);
+            let target = (
+                if x == "-0.000" { "0.000".into() } else { x },
+                if y == "-0.000" { "0.000".into() } else { y },
+            );
+            if previous.as_ref() == Some(&target) {
+                continue;
+            }
+            lines.push(format!("G1 X{} Y{} F{}", target.0, target.1, job.feed));
+            previous = Some(target);
         }
     }
     lines.push(up);
@@ -2265,7 +2274,9 @@ fn worker_loop(
                                 && !paused
                                 && status.state == "Idle"
                             {
-                                if journal_draining && queried_job_prefix < sent { continue; }
+                                if (journal_draining || HOST.get().is_some()) && queried_job_prefix < sent {
+                                    continue;
+                                }
                                 if journal_draining || status.position.is_some_and(|p| (p[2]-pen_up_z()).abs() <= 0.05) {
                                     finishing = false;
                                     running = false;
@@ -2395,7 +2406,9 @@ fn worker_loop(
                     finishing = true;
                 }
             }
-            if fault.is_none() && last_query.elapsed() > Duration::from_millis(250) {
+            // Confirm the final lift promptly once all lines are acknowledged.
+            let poll_ms = if finishing && HOST.get().is_some() { 40 } else { 250 };
+            if fault.is_none() && last_query.elapsed() > Duration::from_millis(poll_ms) {
                 // Only an existing status query's already-ACKed prefix can be
                 // confirmed by its Idle response; never infer execution from ACK.
                 queried_job_prefix = if running && preflight.is_none() { sent } else { 0 };

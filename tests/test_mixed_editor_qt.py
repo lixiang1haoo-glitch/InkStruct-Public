@@ -126,11 +126,13 @@ assert w.resolver.selection_records() == selected
 assert len(w.resolver.pools["1"]) == 5
 assert w.book.records[one.asset_id].rating == "bad"
 
-# Update writes a prior valid project; external edits block replacement.
+# Preserve an existing legacy backup. Updating the main project is atomic.
 w.optimize.setChecked(False)
 previous_bytes = project.read_bytes()
+previous = project.with_name(project.name + ".previous.inkdoc")
+previous.write_bytes(previous_bytes)
 assert w.save_project()
-assert project.with_name(project.name + ".previous.inkdoc").read_bytes() == previous_bytes
+assert previous.read_bytes() == previous_bytes
 valid_bytes = project.read_bytes()
 project.write_bytes(valid_bytes + b"external")
 assert not w.save_project() and "修改" in errors[-1]
@@ -179,7 +181,7 @@ assert (target / "page-001.svg").read_text() == page_svg(plan_from_snapshot(froz
 ready()
 assert not w.snapshot.exportable
 index = next(i for i in range(w.diagnostic_picker.count())
-             if "asset-missing" in w.diagnostic_picker.itemText(i))
+             if getattr(w.diagnostic_picker.itemData(i), "code", None) == "asset-missing")
 w.diagnostic_picker.setCurrentIndex(index); w.navigate_diagnostic()
 assert w.editor.textCursor().selectedText() == "缺"
 assert w.export_button.isEnabled() and configure(w,w.snapshot) is None

@@ -76,6 +76,7 @@ if sys.platform == 'win32':
              (str(root / "native/openink-control/target/release/inkstruct_openink.dll"), "inkstruct/plotter")]
     data += [(str(root / 'packaging' / name), 'licenses')
              for name in ('QT_SOURCES.md', 'qt-windows-sources.json')]
+    data += [(str(root / 'skills/inkstruct-template/SKILL.md'), 'skills/inkstruct-template')]
 entry = root/'packaging'/('inkstruct_layout_launcher.py' if layout_preview else 'inkstruct_launcher.py')
 a=Analysis([str(entry)],pathex=[str(root/'src'),str(kernel),str(root/'packaging')],
     hiddenimports=hidden,datas=data,

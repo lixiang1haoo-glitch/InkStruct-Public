@@ -13,26 +13,31 @@ def test_failed_load_and_recovery_sessions_preserve_user_state(tmp_path):
     program = r"""
 import os, sys, time
 from pathlib import Path
-from PySide6 import QtWidgets, QtTest
+from PySide6 import QtCore, QtWidgets, QtTest
 from inkstruct.editor.mixed import MixedWindow
 from inkstruct.document.package import load_package
 from test_package_resilience import fixture, archive
 
 root = Path(sys.argv[1]); os.chdir(root)
 app = QtWidgets.QApplication([])
+QtCore.QSettings.setDefaultFormat(QtCore.QSettings.Format.IniFormat)
+QtCore.QSettings.setPath(QtCore.QSettings.Format.IniFormat, QtCore.QSettings.Scope.UserScope, str(root))
 w = MixedWindow(source='12.50 $12_3$')
 errors=[]
 w.message_error=lambda e: errors.append(str(e))
 w.show()
-def ready():
-    end=time.monotonic()+10
+def wait_for(check):
+    end=time.monotonic()+12
     while time.monotonic()<end:
         app.processEvents()
-        if w.snapshot and w.canvas.isEnabled() and not w.timer.isActive() and not w.worker:
-            w.recovery_timer.stop()
+        if check():
             return
         QtTest.QTest.qWait(10)
     raise AssertionError(w.status.text())
+
+def ready():
+    wait_for(lambda: w.snapshot and w.canvas.isEnabled() and not w.timer.isActive() and not w.worker)
+    w.recovery_timer.stop()
 ready()
 w.optimize.setChecked(True)
 w.flow_controls['paragraph_gap_mm'].setValue(5)
@@ -60,8 +65,10 @@ for name,value in [('styles.json',b'[]'),('reviews.json',b'[{}]'),
     path=root/'损坏.inkdoc'; archive(path,members)
     QtWidgets.QFileDialog.getOpenFileName=lambda *a,**k:(str(path),'')
     w.confirm_discard=lambda:True
+    previous_errors = len(errors)
     w.open_project()
-    assert errors and state()==before, name
+    wait_for(lambda: w.project_open.worker is None)
+    assert len(errors) == previous_errors + 1 and state()==before, name
 assert project.read_bytes()==original
 
 # First editor session owns one recovery path; updates use its expected hash.
@@ -104,7 +111,7 @@ assert project.read_bytes()==original
 
 # Opening a valid recovery creates an unsaved project, never a save over its source.
 QtWidgets.QFileDialog.getOpenFileName=lambda *a,**k:(str(first),'')
-w.open_recovery(); ready()
+w.open_recovery(); wait_for(lambda: w.project_open.worker is None); ready()
 assert w.session_path is None and w.session_hash is None and w.dirty
 assert w.source_session.identity_record()==first_loaded.session.identity_record()
 assert w.flow==first_loaded.flow and w.book.records and w.optimize.isChecked()
@@ -126,7 +133,7 @@ print('Qt failed-load transaction and four independent recovery sessions passed'
         },
         capture_output=True,
         text=True,
-        timeout=35,
+        timeout=60,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

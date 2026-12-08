@@ -45,7 +45,11 @@ p.locate.click();assert w.editor.textCursor().selectedText()=='汉'
 p.search.setText('公式');assert p.list.topLevelItemCount()==1
 assert p.current_group().key[1]=='math-command-unsupported'
 p.search.clear();p.copy.click()
-assert 'asset-missing' in app.clipboard().text() and '第 1 行' in app.clipboard().text()
+assert '缺少字形' in app.clipboard().text() and '第 1 行' in app.clipboard().text()
+assert 'asset-missing' not in app.clipboard().text() and 'math-command-unsupported' not in app.clipboard().text()
+p.technical_toggle.click();p.copy.click()
+assert 'asset-missing' in app.clipboard().text() and 'math-command-unsupported' in app.clipboard().text()
+p.technical_toggle.click()
 source=w.source_session.identity_record()
 w.schedule_layout();assert not p.locate.isEnabled() and not p.next.isEnabled()
 ready();assert source==w.source_session.identity_record()
@@ -61,19 +65,19 @@ d=SettingsDialog(w,category='body');body=d.pages['body']
 body.han_enabled.setChecked(True)
 for key,value in [('strength',99),('size_strength',75),('spacing_strength',80),('baseline_strength',65)]:
     body.variation_controls[key].setValue(value)
-assert d.apply(to_document=True),d.error.text();ready()
+assert d.apply(),d.error.text();ready()
 assert w.flow.han_variation.schema_version=='inkstruct_han_variation_v2'
 assert w.flow.han_variation.spacing_strength==.8 and w.flow.han_variation.baseline_strength==.65
 d.reject()
 legacy=HanVariation(enabled=True,strength=.99,schema_version=LEGACY)
 GlobalDefaultsStore().save(LayoutDefaults(flow=replace(w.flow,han_variation=legacy)))
-d=SettingsDialog(w,category='body');body=d.pages['body']
+d=SettingsDialog(w,category='body',scope='defaults');body=d.pages['body']
 assert body.variation_configuration()==legacy
 body.style.controls['em_mm'].setValue(7)
 assert body.variation_configuration()==legacy
 body.upgrade_natural.click()
 assert body.variation_configuration().schema_version=='inkstruct_han_variation_v2'
-d.reject();w.dirty=False;w.close();app.processEvents()
+d.confirm_discard=lambda:True;d.reject();w.dirty=False;w.close();app.processEvents()
 """
 
 

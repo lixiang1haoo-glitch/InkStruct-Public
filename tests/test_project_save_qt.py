@@ -82,7 +82,7 @@ def test_project_save_coalesces_shortcuts_without_blocking_editor(tmp_path):
         assert not errors and not window.dirty
         assert writes == ['1', '123']
         assert load_package(path).session.source == '123', window.status.text()
-        assert load_package(path.with_name(path.name + '.previous.inkdoc')).session.source == '1'
+        assert not path.with_name(path.name + '.previous.inkdoc').exists()
         for _ in range(25):
             ctrl_s()
         assert window.project_save is None and writes == ['1', '123']

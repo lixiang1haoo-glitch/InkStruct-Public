@@ -1028,16 +1028,13 @@ def main(argv=None):
     from .mixed import MixedWindow
 
     window = MixedWindow(source=source, run=args.run, symbols=args.symbols, mode=args.mode)
-    if args.project:
-        try:
-            window.load_project_path(args.project)
-        except (ValueError, OSError) as error:
-            parser.error(str(error))
     window.show()
+    if args.project:
+        QtCore.QTimer.singleShot(0, window, lambda: window.request_open_project(args.project))
     if args.smoke_screenshot:
 
         def capture():
-            if window.worker or window.timer.isActive():
+            if window.project_open.worker or window.worker or window.timer.isActive():
                 QtCore.QTimer.singleShot(100, capture)
                 return
             args.smoke_screenshot.parent.mkdir(parents=True, exist_ok=True)

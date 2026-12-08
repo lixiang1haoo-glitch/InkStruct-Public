@@ -4,15 +4,19 @@ from pathlib import Path
 from subprocess import run
 import sys
 
+import pytest
 
-def test_check_point_pen_and_reopened_page(tmp_path):
+
+@pytest.mark.parametrize("coordinate_space", ["work", "machine"])
+def test_check_point_pen_and_reopened_page(tmp_path, coordinate_space):
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-    result = run([sys.executable, __file__, str(tmp_path)], env=env, capture_output=True, text=True, timeout=60)
+    result = run([sys.executable, __file__, str(tmp_path), coordinate_space], env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def exercise(folder):
+def exercise(folder, coordinate_space):
     from time import monotonic, sleep
+    from threading import Event
     from dataclasses import replace
     from types import SimpleNamespace
     from PySide6 import QtCore, QtTest, QtWidgets
@@ -22,12 +26,21 @@ def exercise(folder):
     from inkstruct.plotter.profiles import DeviceDatum, DeviceProfile, PageAlignment
     from inkstruct.scene.schema import LayoutSnapshot, Page, PaintOp
     from inkstruct.document.schema import PageProfile
-    from test_plotter_machine import SimulatedGrbl
+    from inkstruct.plotter.grbl import ControlEvidence, PenDrive
+    from test_plotter_machine import MachinePositionGrbl, SimulatedGrbl
+
+    machine_only = coordinate_space == "machine"
+    native_writer = sys.platform == "win32" and not machine_only
+    park = (12., 18., 7.25) if machine_only else (0., 0., 0.)
+    def controller():
+        device = MachinePositionGrbl() if machine_only else SimulatedGrbl()
+        device.position[:] = park
+        device.xy_settings = ("$11=0.010", "$110=8000", "$111=8000", "$112=8000",
+                              "$120=3000", "$121=3000", "$122=3000")
+        return device
 
     app = QtWidgets.QApplication([])
-    mock = SimulatedGrbl()
-    mock.xy_settings = ("$11=0.010", "$110=8000", "$111=8000", "$112=8000",
-                        "$120=3000", "$121=3000", "$122=3000")
+    mock = controller()
     snap = LayoutSnapshot("s", "k", "d", 0, PageProfile(70, 60, 5),
         (Page(index=0, fragments=(), paint_ops=tuple(
          PaintOp(f"table:border:{i}", ((x,10.),(x+1,11.)), .25)
@@ -37,14 +50,20 @@ def exercise(folder):
                          ports=lambda: [SimpleNamespace(portName=lambda:"test")])
         p.set_workspace(folder)
         if not p.profile:
-            profile = DeviceProfile("id","N1","test", pen_heights=(("试验笔", -.8),), active_pen="试验笔")
-            p.save_profile(replace(mock.verified_profile(profile), datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")))
+            drive = PenDrive(up=park[2], down=park[2] - .8) if machine_only else PenDrive()
+            profile = DeviceProfile("id", "N1", "test", pen_drive=drive,
+                                    pen_heights=(("试验笔", park[2] - .8),), active_pen="试验笔")
+            evidence = ControlEvidence(mock.firmware, 1., 1., drive, coordinate_space)
+            mode = "manual" if machine_only else "zero"
+            datum = replace(DeviceDatum.create(profile, "停靠点"), boot_mode=mode)
+            p.save_profile(replace(profile, control_evidence=evidence, datum=datum))
         p.confirm = lambda *_: True
         p.set_document(snap,0,True)
         p.show()
         p.refresh_ports()
         p.link_button.click()
         wait(p)
+        assert not p.needs_control_probe and p.device.coordinate_space == coordinate_space
         p.confirm_physical_dock()
         wait(p)
         return p
@@ -71,10 +90,19 @@ def exercise(folder):
         assert align.pen.text() == p.pen_button.text() == "抬笔"
         p.pen_button.click()
         wait(p)
-        assert mock.position[2] == 0 and align.pen.text() == p.pen_button.text() == "落笔"
+        assert mock.position[2] == park[2] and align.pen.text() == p.pen_button.text() == "落笔"
         align.record.click()
         wait(p)
         assert p.job and p.registration.anchor == (5., 5.)
+        if machine_only:
+            motion_count = len(mock.motion)
+            p.dry_button.click()
+            wait(p)
+            assert "试走完成" in p.report.text()
+            assert all(start[2] == end[2] == park[2] for _, start, end in mock.motion[motion_count:])
+            assert p.park_at_datum()
+            wait(p)
+            assert tuple(mock.position) == park
 
         def accept_checked_region():
             box = app.activeModalWidget()
@@ -101,7 +129,7 @@ def exercise(folder):
         # Click while stroke three is being submitted, independently of confirmed progress.
         lowerings = []
         def stop_mid(command):
-            if command.startswith(b"G1 G90 Z-"):
+            if command.startswith(b"G1 G21 G91 G94 Z-" if machine_only else b"G1 G90 Z-"):
                 lowerings.append(command)
                 if len(lowerings) == 3:
                     QtCore.QMetaObject.invokeMethod(p.finish_stroke, "click", QtCore.Qt.ConnectionType.QueuedConnection)
@@ -109,8 +137,20 @@ def exercise(folder):
         mock.on_write = stop_mid
         p.preview_button.click()
         assert p.preview_enabled
-        p.write_button.click()
-        wait(p)
+        estimating, unblock_eta = Event(), Event()
+
+        def blocked_estimate():
+            estimating.set()
+            assert unblock_eta.wait(12)
+
+        p.estimate_executor.submit(blocked_estimate)
+        try:
+            assert estimating.wait(2)
+            p.write_button.click()
+            wait(p)
+            assert not unblock_eta.is_set()
+        finally:
+            unblock_eta.set()
         done, pending = p.journal.read()
         assert 3 <= done <= 4 and not pending and returns
         assert p.done == done and p.progress.value() == done
@@ -122,15 +162,13 @@ def exercise(folder):
         p.shutdown()
         p.close()
 
-    mock = SimulatedGrbl()
-    mock.xy_settings = ("$11=0.010", "$110=8000", "$111=8000", "$112=8000",
-                        "$120=3000", "$121=3000", "$122=3000")
+    mock = controller()
     p = opened()
     try:
         assert p.datum_located
-        assert p.profile.active_pen == "试验笔" and p.profile.writing_height == -.8
+        assert p.profile.active_pen == "试验笔" and p.profile.writing_height == park[2] - .8
         assert p.done == done and "续写" in p.write_button.text()
-        assert p.write_button.isEnabled() and p.job.registration.origin == (0., 0.)
+        assert p.write_button.isEnabled() and p.job.registration.origin == park[:2]
         p.confirm=lambda *_:True
         def estimated():
             return p.remaining_seconds is not None
@@ -141,6 +179,32 @@ def exercise(folder):
         from inkstruct.plotter.write_session import lengths
         assert estimated() and p.route_stats.text().endswith(
             f"剩余书写距离 {lengths(p.paper_page.strokes[done:])[1]:.1f} mm")
+        if native_writer:
+            from dataclasses import asdict
+            import json
+            from inkstruct.plotter.eta_history import EtaHistory, EtaSample
+            from inkstruct.plotter.motion_timing import openink_motion_command_suffix, path_seconds
+
+            motion = (p.device.position, p.profile.pen_drive.up, p.profile.writing_height,
+                      p.motion_feed, p.profile.job_z_feed, p.worker.timing_limits)
+            remaining_strokes = p.job.strokes[done:]
+            transport = p.worker.timing_transport
+            commands = openink_motion_command_suffix(remaining_strokes)
+            history = EtaHistory(folder / "plotter-eta-history", p.profile.id)
+            bucket = history.bucket(motion, transport, transport.suffix(commands)[0],
+                                    path_seconds(remaining_strokes, *motion)[0])
+            bucket.mkdir(parents=True)
+            for index in range(6):
+                sample = EtaSample(f"prior-page-{index}", 100., 110.)
+                (bucket / f"history-{index}.json").write_text(json.dumps(asdict(sample)), "utf-8")
+            initial = p.remaining_seconds
+            p.worker.eta_history_changed.emit()
+            deadline = monotonic() + 5
+            while not (estimated() and p.page_timing.writing.scale > 1.) and monotonic() < deadline:
+                app.processEvents()
+                sleep(.003)
+            assert p.page_timing.writing.scale == 1.1
+            assert p.remaining_seconds > initial
         previous_seconds = p.journal.elapsed()
         assert previous_seconds > 0
         seen = []
@@ -154,11 +218,27 @@ def exercise(folder):
         assert p.route_stats.text().endswith("剩余书写距离 0.0 mm")
         import json
         assert json.loads(p.journal.path.read_bytes())["elapsed_seconds"] >= previous_seconds
-        assert mock.commands.count(b"G1 G90 Z-0.800 F5000\n") == 8-done
+        lower = b"G1 G21 G91 G94 Z-0.8000 F5000\n" if machine_only else b"G1 G90 Z-0.800 F5000\n"
+        assert mock.commands.count(lower) == 8-done
+        if machine_only:
+            expected = {point for stroke in p.job.strokes[done:] for point in stroke.points}
+            observed = {end[:2] for cmd, _start, end in mock.motion if b" X" in cmd and end[2] == park[2] - .8}
+            ink_ends = {stroke.points[-1] for stroke in p.job.strokes[done:]}
+            assert ink_ends <= observed <= expected
         assert p.journal.read() == (8, False)
         assert not (folder / "plotter-times").exists()
-        assert mock.position == [0., 0., 0.] and "可以取纸" in p.report.text()
+        assert tuple(mock.position) == park and "可以取纸" in p.report.text()
+        if native_writer:
+            from inkstruct.plotter.timing_trial import _WRITER
+            _WRITER.submit(lambda: None).result(timeout=5)
+            traces = [json.loads(path.read_bytes()) for path in (folder / "plotter-timing").glob("*.json")]
+            job, = (trace for trace in traces if trace["kind"] == "write" and trace["outcome"] == "completed")
+            dock, = (trace for trace in traces if trace["kind"] == "return" and trace["run_id"] == job["run_id"])
+            assert job["started_at_stroke"] == done and job["completed_strokes"] == 8
+            assert dock["outcome"] == "completed" and dock["wall_return_s"] > 0
 
+        if machine_only:
+            return
         submit = p.worker.submit
         def fail_return(kind, *args):
             if kind == "page-return":
@@ -179,4 +259,4 @@ def exercise(folder):
 
 
 if __name__=="__main__":
-    exercise(Path(sys.argv[1]))
+    exercise(Path(sys.argv[1]), sys.argv[2])

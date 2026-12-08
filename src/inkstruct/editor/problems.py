@@ -5,7 +5,7 @@ from PySide6 import QtCore, QtWidgets
 
 from ..document.schema import Diagnostic, SourceSpan
 from ..plotter.adapters import can_export_with_image_omission
-from .problem_details import IssueGroup, group_issues
+from .problem_details import IssueGroup, group_issues, issue_count_text, issue_line
 
 
 class ProblemsPanel(QtWidgets.QWidget):
@@ -28,7 +28,7 @@ class ProblemsPanel(QtWidgets.QWidget):
         column.addWidget(self.export_state)
         filters = QtWidgets.QHBoxLayout()
         self.filter = QtWidgets.QComboBox()
-        for title,value in (("全部问题","all"),("需处理","error"),("提醒","warning"),("其他提示","info")):
+        for title,value in (("全部问题","all"),("需处理","error"),("可核对","warning"),("其他提示","info")):
             self.filter.addItem(title,value)
         filters.addWidget(self.filter)
         self.search = QtWidgets.QLineEdit()
@@ -66,8 +66,6 @@ class ProblemsPanel(QtWidgets.QWidget):
         column.addWidget(self.locate)
         self.font_settings = QtWidgets.QPushButton("选择或补充字体…")
         column.addWidget(self.font_settings)
-        self.font_warnings = QtWidgets.QPushButton("查看字体来源与类别…")
-        column.addWidget(self.font_warnings)
         column.addWidget(owner.repair_template_button)
         self.technical_toggle = QtWidgets.QToolButton()
         self.technical_toggle.setText("技术详情")
@@ -91,7 +89,6 @@ class ProblemsPanel(QtWidgets.QWidget):
         self.next.clicked.connect(lambda:self.step(1))
         self.locate.clicked.connect(owner.navigate_diagnostic)
         self.font_settings.clicked.connect(self.open_font_settings)
-        self.font_warnings.clicked.connect(owner.show_font_warnings)
         self.rebuild()
 
     def label(self,text):
@@ -100,13 +97,10 @@ class ProblemsPanel(QtWidgets.QWidget):
         label.setWordWrap(True)
         return label
 
-    def refresh(self,snapshot,source,*,font_warnings=False,notice=""):
+    def refresh(self,snapshot,source,*,differences=(),notice=""):
         self.snapshot,self.source = snapshot,source
         self.line_starts = [0]+[i+1 for i,char in enumerate(source) if char=="\n"]
-        groups = list(group_issues(snapshot.diagnostics,source))
-        if font_warnings:
-            groups.append(IssueGroup(("font-usage",),"字体来源或类别需要核对","字体与字形",
-                                    "这些是来源或字形类别提示，可查看具体缺口后决定是否继续使用。","warning"))
+        groups = list(group_issues((*snapshot.diagnostics, *differences), source))
         if notice:
             groups.append(IssueGroup(("migration",),"旧项目已迁移，请另存新文件","项目兼容",
                                     notice,"info"))
@@ -139,9 +133,7 @@ class ProblemsPanel(QtWidgets.QWidget):
         self.rebuild()
 
     def set_summary(self):
-        errors = sum(len(g.diagnostics) for g in self.groups if g.severity=="error")
-        warnings = sum(max(1,len(g.diagnostics)) for g in self.groups if g.severity=="warning")
-        self.summary.setText(f"{len(self.groups)} 类问题 · {errors} 处需处理 · {warnings} 条提醒" if self.groups else "检查通过，未发现排版问题")
+        self.summary.setText(issue_count_text(self.groups) if self.groups else "检查通过，未发现排版问题")
         self.base_summary = self.summary.text()
         snapshot = self.snapshot
         if snapshot and snapshot.plotter_exportable:
@@ -169,7 +161,7 @@ class ProblemsPanel(QtWidgets.QWidget):
                                group.diagnostics[0].message if group.diagnostics else "")).casefold()
             if query and query not in search:
                 continue
-            severity = {"error":"需处理","warning":"提醒"}.get(group.severity,"提示")
+            severity = {"error":"需处理","warning":"可核对"}.get(group.severity,"提示")
             item = QtWidgets.QTreeWidgetItem([severity+" · "+group.title,str(len(group.diagnostics) or 1)])
             item.setData(0,QtCore.Qt.ItemDataRole.UserRole,group)
             item.setToolTip(0,group.category+" · "+group.title)
@@ -204,7 +196,11 @@ class ProblemsPanel(QtWidgets.QWidget):
         text=f"第 {line} 行，第 {offset-self.line_starts[line-1]+1} 列"
         target=getattr(diagnostic,"target",None)
         page=getattr(target,"page_index",None)
-        if page is not None:text+=f" · 第 {page+1} 页"
+        if page is not None:
+            text += f" · 第 {page+1} 页"
+        elif getattr(diagnostic, "page_indices", ()):
+            pages = "、".join(str(index + 1) for index in diagnostic.page_indices)
+            text += f" · 第 {pages} 页"
         return text if diagnostic.span.end>diagnostic.span.start else "模板或全局设置（无对应源码）"
 
     def update_detail(self):
@@ -224,7 +220,6 @@ class ProblemsPanel(QtWidgets.QWidget):
                 if diagnostic.span.start>=d.span.start and diagnostic.span.end<=d.span.end)
         self.technical.setPlainText(details)
         self.font_settings.setVisible(bool(group and group.key[1:2]==("asset-missing",)))
-        self.font_warnings.setVisible(bool(group and group.key==("font-usage",)))
         self.owner.repair_template_button.setVisible(bool(diagnostic and getattr(diagnostic,"target",None)))
         self.owner.template_fit_button.setVisible(bool(self.owner.flow.template))
         self.technical_toggle.setVisible(diagnostic is not None)
@@ -254,7 +249,12 @@ class ProblemsPanel(QtWidgets.QWidget):
         if self.snapshot is not None and not self.owner.canvas.isEnabled():
             lines.append("此报告来自上次预览，当前内容正在重排。")
         for group in self.groups:
-            lines.extend(("",group.title,group.suggestion))
-            for diagnostic in (*group.diagnostics,*group.related):
-                lines.append(f"- {self.location_text(diagnostic)} [{diagnostic.code}] {diagnostic.message}")
+            if group.severity == "info":
+                continue
+            lines.extend(("", issue_line(group)))
+            if self.technical_toggle.isChecked():
+                for diagnostic in (*group.diagnostics, *group.related):
+                    lines.append(f"- {self.location_text(diagnostic)} [{diagnostic.code}] {diagnostic.message}")
+            elif group.diagnostics:
+                lines.append(f"首处位置 · {self.location_text(group.diagnostics[0])}")
         QtWidgets.QApplication.clipboard().setText("\n".join(lines))

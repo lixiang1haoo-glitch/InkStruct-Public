@@ -53,6 +53,32 @@ def test_journal_preserves_admitted_strokes_separately_from_confirmed(tmp_path):
     assert journal.read() == (7, False)
 
 
+@pytest.mark.parametrize("start", [0, 1])
+def test_duplicate_xy_targets_are_removed_only_inside_the_pen_down_phase(tmp_path, start):
+    from inkstruct.plotter.motion_timing import openink_motion_command_suffix
+
+    wire = SimulatedGrbl()
+    wire.position[:] = [10., 10., 0.]
+    confirmed = []
+    link = GrblLink(wire, progress=lambda done, total: confirmed.append(done))
+    link.connect()
+    page = PlotPage(0, 40, 30, (
+        PlotStroke("line", ((10., 10.), (11., 10.), (11.0001, 10.), (14., 10.), (11., 10.))),
+        PlotStroke("dot", ((11., 10.),)),
+        PlotStroke("next", ((11., 10.), (11., 10.), (11.0002, 10.), (12., 10.))),
+    ))
+    job = position_page(page, PaperRegistration((0., 0.)))
+    journal = ProgressFile(tmp_path / "progress.json", 3)
+    result = write_page(link, job, None, MotionControl(), start=start, feed=900, journal=journal)
+    assert result.position == (12., 10., 0.)
+    assert confirmed == list(range(start + 1, 4)) and journal.read() == (3, False)
+    moves = [c for c in wire.commands if c.startswith(b"G1 ")]
+    assert len(moves) == openink_motion_command_suffix(job.strokes[start:])[0]
+    queue = [c for c in moves if c.startswith(b"G1 X")]
+    expected = ([10, 11, 14, 11] if not start else []) + [11, 11, 11, 12]
+    assert queue == [f"G1 X{x:.3f} Y10.000 F900\n".encode() for x in expected]
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_native_single_points_are_counted_without_ink_xy_motion(tmp_path, dry_run):
     wire = SimulatedGrbl()
@@ -91,7 +117,6 @@ def test_docking_without_a_work_rectangle_keeps_one_continuous_xy_leg(interrupte
     link = GrblLink(wire)
     link.motion_engine = openink
     state = link.connect()
-    assert link.segment_unbounded_travel  # The same device divides manual jogs into short legs.
     control = MotionControl()
     wire.commands.clear()
     if interrupted:
@@ -102,7 +127,8 @@ def test_docking_without_a_work_rectangle_keeps_one_continuous_xy_leg(interrupte
     assert result.position == (65., 35., 0.)
     assert [c for c in wire.commands if c.startswith(b"G1 X")] == [b"G1 X65.0000 Y35.0000 F900\n"]
 
-def test_native_manual_travel_uses_one_straight_command_when_range_is_known():
+@pytest.mark.parametrize("with_area", [False, True])
+def test_native_manual_travel_uses_one_straight_command(with_area):
     from inkstruct.plotter import openink
     from inkstruct.plotter.physical import WorkArea
 
@@ -112,11 +138,11 @@ def test_native_manual_travel_uses_one_straight_command_when_range_is_known():
     link.motion_engine = openink
     link.connect()
     wire.commands.clear()
-    area = WorkArea(0, 0, 80, 80)
+    area = WorkArea(0, 0, 80, 80) if with_area else None
     result = link.jog((55., 25.), area, MotionControl(), feed=900)
     assert result.position == (65., 35., 0.)
     assert [c for c in wire.commands if c.startswith(b"G1 X")] == [b"G1 X65.0000 Y35.0000 F900\n"]
-    assert all(not c.startswith(b"$1=") for c in wire.commands)
+    assert all(not c.startswith((b"$1=", b"G1 Z", b"G1 G90 Z")) for c in wire.commands)
 
 
 def test_native_travel_does_not_submit_a_target_outside_the_work_area():

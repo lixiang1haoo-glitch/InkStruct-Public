@@ -89,6 +89,9 @@ def exercise(folder):
             panel.follow_page(2)
             panel.follow_page(3)
             assert panel.page_list.currentRow() == 3 and not displayed()
+            wait(lambda: panel.current_page_ready() and panel.paper_page.index == 3)
+            assert len(panel.paper_page.strokes) == 33
+            assert not release.is_set() and not displayed()
             assert not panel.write_button.isEnabled()
             release.set()
             wait(displayed)

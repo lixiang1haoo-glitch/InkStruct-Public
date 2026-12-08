@@ -22,6 +22,49 @@ from inkstruct.scene.schema import LayoutSnapshot, Page, PaintOp
 from windows_bundle import excluded_binary
 
 
+def verify_mcp(executable, output):
+    workspace = output / "mcp"
+    workspace.mkdir()
+    Image.new("RGB", (200, 300), "white").save(workspace / "test-page.png")
+    calls = (
+        ("initialize", {"protocolVersion": "2025-11-25"}),
+        ("tools/list", {}),
+        ("tools/call", {"name": "create_template", "arguments": {
+            "name": "预印纸", "pages": [{"id": "cover", "label": "起始页", "image": "test-page.png"}],
+            "start_pages": ["cover"], "loop_pages": [], "output_name": "draft",
+        }}),
+        ("tools/call", {"name": "create_template", "arguments": {
+            "name": "已标定预印纸", "pages": [{
+                "id": "cover", "label": "起始页", "image": "test-page.png", "full_sheet": True,
+                "reference": {"label": "参照", "size_mm": [100, 150], "box_pct": [25, 25, 75, 75]},
+            }],
+            "start_pages": ["cover"], "loop_pages": [], "output_name": "calibrated",
+        }}),
+    )
+    wire = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
+                   for i, (method, params) in enumerate(calls)).encode("utf-8")
+    runner = subprocess.run(
+        [str(executable), "--inkstruct-mcp", "--workspace", str(workspace)],
+        input=wire, capture_output=True, cwd=workspace, timeout=45, check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    replies = [json.loads(line)["result"] for line in runner.stdout.splitlines()]
+    version = replies[0]["serverInfo"]["version"]
+    found = {tool["name"] for tool in replies[1]["tools"]}
+    draft = replies[2]["structuredContent"]
+    preview = Path(draft["layouts"][0]["preview"])
+    calibrated = replies[3]["structuredContent"]
+    skill = executable.parent / "_internal/skills/inkstruct-template/SKILL.md"
+    if (version != APP_VERSION or "create_template" not in found
+            or draft["status"] != "needs_input" or not preview.is_file()
+            or (workspace / "draft/template.json").exists()
+            or calibrated["status"] != "template_created" or calibrated["sheet_size_mm"] != [200, 300]
+            or not Path(calibrated["template"]).is_file() or not skill.is_file()):
+        raise ValueError("Packaged MCP server failed discovery, template calibration or Skill check")
+    return {"app_version": version, "tools": sorted(found), "draft_needs_input": True,
+            "inferred_sheet_mm": calibrated["sheet_size_mm"], "template_skill": True}
+
+
 def synthetic_font(output):
     samples = output / "synthetic-symbols"
     samples.mkdir()
@@ -190,11 +233,12 @@ def main():
     generation = verify(tool, "v638-generation", "--v638-check", None, output)
     pdf = verify_pdf_worker(tool, output)
     raster = verify_cpu_preview(tool, output)
+    mcp = verify_mcp(tool, output)
     with archive_path.open("rb") as stream:
         sha256 = file_digest(stream, "sha256").hexdigest()
     report = {"app_version": APP_VERSION, "archive": archive_path.name,
               "archive_sha256": sha256, "archive_bytes": archive_path.stat().st_size,
-              "checks": reports, "pdf": pdf, "gpu_fallback": raster, "v638_generation": generation}
+              "checks": reports, "pdf": pdf, "gpu_fallback": raster, "v638_generation": generation, "mcp": mcp}
     (output / "verification.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
 

@@ -971,19 +971,4 @@ def measure_math(
         box = measured(box,
             MathDimension("em_mm", (0, 0), (0, -em), em, em, "公式字号"),
             dimension("axis_em", (box.width, 0), (box.width, -box.axis), em, "基线至数学轴"))
-    if reference:
-        return box
-    # A preview/export is useful before machine calibration, but this warning must
-    # remain explicit; it is not evidence that the writer's math-axis is reviewed.
-    return replace(
-        box,
-        diagnostics=box.diagnostics
-        + (
-            Diagnostic(
-                "math-calibration-unreviewed",
-                "Mathematical metrics use capture guides; writer calibration is not reviewed",
-                root.span,
-                "warning",
-            ),
-        ),
-    )
+    return box

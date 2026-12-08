@@ -195,6 +195,18 @@ class InkStructWindow(QtWidgets.QMainWindow):
         self.resize(min(1360, available.width() - 32), min(900, available.height() - 64))
         self.move(available.center() - self.rect().center())
 
+    def open_file(self, path):
+        path = Path(path)
+        suffix = path.suffix.lower()
+        if suffix == ".inkdraw":
+            self.tabs.setCurrentWidget(self.drawing)
+            return self.drawing.request_open_path(path)
+        if suffix in {".inkdoc", ".inkreview", ".inktable"}:
+            self.show_document()
+            return self.editor.request_open_project(path)
+        QtWidgets.QMessageBox.warning(self, "无法打开文件", f"无法打开此格式：{path.name}")
+        return False
+
     def open_settings(self, *, category=None):
         from .settings_dialog import open_settings
         if category is None and self.tabs.currentIndex() == 0:
@@ -275,6 +287,7 @@ class InkStructWindow(QtWidgets.QMainWindow):
                 self.tabs.setCurrentWidget(self.drawing if self.drawing.owns_panel else self.editor)
             event.ignore()
             return
+        self.drawing.project_open.cancel()
         event.accept()
 
 
@@ -282,6 +295,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--font", type=Path)
+    parser.add_argument("file", nargs="?", type=Path)
     args = parser.parse_args(argv)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["InkStruct"])
     install_zh_cn(app)
@@ -297,7 +311,12 @@ def main(argv=None):
     window = InkStructWindow(workspace=args.workspace)
     if args.font:
         window.use_font(args.font)
-    show_startup_window(window, splash, icon)
+    if args.file is not None:
+        window.show()
+        splash.close()
+        QtCore.QTimer.singleShot(0, window, lambda: window.open_file(args.file))
+    else:
+        show_startup_window(window, splash, icon)
     return app.exec()
 
 

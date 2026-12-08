@@ -93,21 +93,19 @@ def test_same_motion_commands_across_firmware(alarm):
     assert traces[0] == traces[1] == traces[2]
 
 
-@pytest.mark.parametrize("limit,area_verified,segment_travel,count", [
-    ("$21=0", False, True, 4), ("$21=1", False, True, 1),
-    ("$21=0", True, True, 1), ("$21=0", False, False, 1), ("", False, True, 4),
-])
-def test_raised_travel_depends_on_settings_and_operation(limit, area_verified, segment_travel, count):
+@pytest.mark.parametrize("limit", ["$21=0", "$21=1", ""])
+@pytest.mark.parametrize("area_verified", [False, True])
+def test_raised_travel_is_one_command_regardless_of_firmware_limits(limit, area_verified):
     traces = []
     for firmware in FIRMWARE:
         serial = SimulatedGrbl()
         serial.firmware, serial.hard_limits = firmware, limit
         link = GrblLink(serial)
         end = link.move_path(link.connect(), [(3, 0)], WorkArea(0, 0, 10, 10) if area_verified else None,
-                             2500, 0, MotionControl(), segment_travel=segment_travel)
+                             2500, 0, MotionControl())
         assert idle_xy(end) == (3, 0)
         traces.append([line for line in serial.commands if line.startswith(b"G1 X")])
-    assert len(traces[0]) == count
+    assert len(traces[0]) == 1
     assert traces[0] == traces[1] == traces[2]
 
 

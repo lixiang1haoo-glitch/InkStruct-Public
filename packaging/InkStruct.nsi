@@ -30,6 +30,32 @@ Var MenuCheck
 Var DesktopDir
 Var MenuDir
 
+!macro RegisterProject Extension ProgId Description
+  WriteRegStr HKCU "Software\Classes\${ProgId}" "" "${Description}"
+  WriteRegStr HKCU "Software\Classes\${ProgId}\DefaultIcon" "" '"$INSTDIR\InkStruct.exe",0'
+  WriteRegStr HKCU "Software\Classes\${ProgId}\shell\open\command" "" '"$INSTDIR\InkStruct.exe" "%1"'
+  WriteRegStr HKCU "Software\Classes\${Extension}\OpenWithProgids" "${ProgId}" ""
+  # Windows keeps explicit UserChoice selections. Also preserve another class default.
+  ReadRegStr $0 HKCR "${Extension}" ""
+  ${If} $0 == ""
+    WriteRegStr HKCU "Software\Classes\${Extension}" "" "${ProgId}"
+  ${EndIf}
+!macroend
+
+!macro UnregisterProject Extension ProgId
+  ReadRegStr $0 HKCU "Software\Classes\${ProgId}\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\InkStruct.exe" "%1"'
+    ReadRegStr $0 HKCU "Software\Classes\${Extension}" ""
+    ${If} $0 == "${ProgId}"
+      DeleteRegValue HKCU "Software\Classes\${Extension}" ""
+    ${EndIf}
+    DeleteRegValue HKCU "Software\Classes\${Extension}\OpenWithProgids" "${ProgId}"
+    DeleteRegKey /ifempty HKCU "Software\Classes\${Extension}\OpenWithProgids"
+    DeleteRegKey /ifempty HKCU "Software\Classes\${Extension}"
+    DeleteRegKey HKCU "Software\Classes\${ProgId}"
+  ${EndIf}
+!macroend
+
 Function ShortcutPage
   nsDialogs::Create 1018
   Pop $0
@@ -128,6 +154,11 @@ Section "InkStruct"
   CreateShortCut "$DesktopDir\InkStruct.lnk" "$INSTDIR\InkStruct.exe"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   ${If} $Isolated != 1
+    !insertmacro RegisterProject ".inkdoc" "InkStruct.Document" "InkStruct 排版文档"
+    !insertmacro RegisterProject ".inkdraw" "InkStruct.Drawing" "InkStruct 绘图"
+    !insertmacro RegisterProject ".inkreview" "InkStruct.Review" "InkStruct 评价项目"
+    !insertmacro RegisterProject ".inktable" "InkStruct.Table" "InkStruct 旧表格项目"
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\InkStruct" "DisplayName" "InkStruct"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\InkStruct" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\InkStruct" "InstallLocation" "$INSTDIR"
@@ -142,6 +173,11 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   ${If} $Isolated != 1
+    !insertmacro UnregisterProject ".inkdoc" "InkStruct.Document"
+    !insertmacro UnregisterProject ".inkdraw" "InkStruct.Drawing"
+    !insertmacro UnregisterProject ".inkreview" "InkStruct.Review"
+    !insertmacro UnregisterProject ".inktable" "InkStruct.Table"
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
     Delete "$DESKTOP\InkStruct.lnk"
     Delete "$SMPROGRAMS\InkStruct.lnk"
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\InkStruct"

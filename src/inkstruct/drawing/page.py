@@ -7,6 +7,7 @@ from uuid import uuid4
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
 from ..app_shell import PaletteIcon, line_icon
+from ..file_open import ProjectOpen
 from ..plotter.adapters import plan_from_snapshot
 from ..plotter.svg import page_svg
 from .canvas import Canvas, DrawingMarkers
@@ -36,6 +37,7 @@ class DrawingPage(W.QWidget):
         self.host = host
         self.store = ModelStore(host.workspace)
         self.tasks = Tasks(self)
+        self.project_open = ProjectOpen(self)
         self.doc = Drawing(uuid4().hex)
         self.saved = self.doc
         self.path = None
@@ -666,9 +668,14 @@ class DrawingPage(W.QWidget):
     def open(self):
         name, _ = W.QFileDialog.getOpenFileName(self, "打开绘图", "", "InkStruct 绘图 (*.inkdraw)")
         if name:
-            doc = Drawing.load(name)
-            if self.may_close():
-                self.reset(doc, Path(name))
+            self.request_open_path(name)
+
+    def request_open_path(self, path):
+        if self.project_open.worker is not None or self.job_blocks_edit() or not self.may_close():
+            return False
+        path = Path(path)
+        return self.project_open.start(path, Drawing.load, lambda doc: self.reset(doc, path),
+                                       lambda error: self.status.setText("无法打开绘图 · " + error))
 
     def save(self, choose=False):
         path = self.path

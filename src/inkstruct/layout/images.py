@@ -132,14 +132,6 @@ def measure_image(block, resolver, style, flow, width, cancelled):
                         "warning",
                     )
                 )
-            issues.append(
-                Diagnostic(
-                    "svg-centreline-pen",
-                    f"单线 SVG 使用文档笔宽，成品尺寸下的曲线误差上限为 {image_style.svg_tolerance_mm:g} mm",
-                    block.node.span,
-                    "warning",
-                )
-            )
         except ValueError as error:
             issues.append(Diagnostic("svg-compile-failed", str(error), block.node.span))
     elif resource is None:

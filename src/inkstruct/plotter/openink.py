@@ -3,12 +3,12 @@ import ctypes
 import json
 import sys
 from functools import cache
-from math import ceil, dist
+from math import dist
 from pathlib import Path
 from time import monotonic, sleep
 
 from .grbl import (
-    RAISED_SEGMENT_MM, STATIONARY_TOLERANCE_MM, CommandRejected, MachineError,
+    STATIONARY_TOLERANCE_MM, CommandRejected, MachineError,
     PenHeightUnconfirmed, PageInterrupted, PageStopped, Stopped,
     decode_status, machine_point, retry_progress,
 )
@@ -50,7 +50,7 @@ def _worker():
 
 
 class SerialJob:
-    def __init__(self, link, control, page, start, journal):
+    def __init__(self, link, control, page, start, journal, timing=None):
         self.link = link
         self.control = control
         self.page = page
@@ -62,6 +62,7 @@ class SerialJob:
         self.error = None
         self.paused = self.stopping = False
         self.probe_observer = None
+        self.timing = timing
 
     def action(self):
         if self.terminal:
@@ -99,6 +100,8 @@ class SerialJob:
 
     def receive_line(self, line):
         link = self.link
+        if self.timing is not None and line == "ok":
+            self.timing.ack()
         if link.trace and not getattr(link.serial, "trace_raw", False):
             link.trace.record("RX", line)
         if line.startswith("<"):
@@ -108,6 +111,8 @@ class SerialJob:
                 self.probe_observer(status.position)
             link.native_offset = status.offset
             state = status.in_millimetres(link.mm_per_report_unit)
+            if self.timing is not None:
+                self.timing.status(state.state, line)
             link.last_status = state
             link.status_count += 1
             link.status_at = monotonic()
@@ -134,20 +139,46 @@ class SerialJob:
             link.native_offset = None
         self.rx.extend((line + "\n").encode("ascii", errors="replace"))
 
+    def save_progress(self, number, stage):
+        timing = self.timing
+        if timing is None:
+            retry_progress(lambda: self.journal.save_range(self.done, self.possible),
+                           number, self.link.last_status, self.control)
+            return
+        started = timing.clock()
+        time_saving = 0.
+
+        def save():
+            nonlocal time_saving
+            before = timing.clock()
+            try:
+                self.journal.save_range(self.done, self.possible)
+            finally:
+                seconds = timing.clock() - before
+                time_saving += seconds
+                timing.add("journal_write_" + stage, seconds)
+
+        try:
+            retry_progress(save, number, self.link.last_status, self.control)
+        finally:
+            timing.add("journal_wait_" + stage, max(0., timing.clock() - started - time_saving))
+
     def event(self, name, payload):
         if name == "started":
+            if self.timing is not None and self.timing.native_started is None:
+                self.timing.native_started = self.timing.clock()
             self.link.motion_active = True
             self.link.phase("running")
         elif name == "before_stroke":
             self.possible = self.start + payload + 1
             if self.journal and self.error is None:
-                retry_progress(lambda: self.journal.save_range(self.done, self.possible),
-                               self.possible, self.link.last_status, self.control)
+                self.save_progress(self.possible, "before_stroke")
         elif name == "stroke":
             self.done = self.start + payload + 1
             if self.journal and not self.error:
-                retry_progress(lambda: self.journal.save_range(self.done, self.possible),
-                               self.done, self.link.last_status, self.control)
+                self.save_progress(self.done, "confirmed_stroke")
+            if self.timing is not None:
+                self.timing.progress(self.done)
             self.link.progress(self.done, len(self.page.strokes))
         elif name == "status" and self.paused and payload["state"] in ("Hold:0", "Idle"):
             self.link.phase("paused")
@@ -155,18 +186,34 @@ class SerialJob:
             self.terminal = name
             if name in ("completed", "stopped"):
                 self.link.openink_queue_unresolved = False
+                if self.timing is not None:
+                    self.timing.confirmed_end = self.timing.clock()
             if name in ("error", "rejected") and self.error is None:
                 self.error = (ValueError if name == "rejected" else MachineError)(str(payload))
 
     def callback(self, op, address, size):
         try:
             if op == 0:
-                return self.read(address, size)
+                if self.timing is None:
+                    return self.read(address, size)
+                began = self.timing.clock()
+                try:
+                    return self.read(address, size)
+                finally:
+                    self.timing.add("serial_read_callback", self.timing.clock() - began)
             if op == 1:
                 line = ctypes.string_at(address, size).decode("ascii")
                 if line == "\x18":
                     self.expected_reset = True
-                self.link.send(line)
+                if self.timing is None:
+                    self.link.send(line)
+                else:
+                    began = self.timing.clock()
+                    self.timing.sent(line, began)
+                    try:
+                        self.link.send(line)
+                    finally:
+                        self.timing.add("serial_write_callback", self.timing.clock() - began)
                 if line == "!":
                     self.link.openink_queue_unresolved = True
                 return size
@@ -233,7 +280,8 @@ def stopped_pause_position(link, state):
     raise MachineError("停止后未确认原地升降笔已结束。")
 
 
-def write_page(link, page, area, control, *, feed, start=0, height=None, z_feed=None, journal=None, dry_run=False):
+def write_page(link, page, area, control, *, feed, start=0, height=None, z_feed=None, journal=None,
+               dry_run=False, timing=None):
     link.check_xy_feed(feed)
     height = link.drive.default if height is None else height
     z_feed = link.drive.writing_z_feed if z_feed is None else z_feed
@@ -246,8 +294,10 @@ def write_page(link, page, area, control, *, feed, start=0, height=None, z_feed=
         state = link.require_idle()
         raise PageStopped("作业已停止。", state)
     page.check(area, state.position[:2])
+    if timing is not None:
+        timing.bind(link, state, feed, height, z_feed)
     while start < len(page.strokes):
-        task = SerialJob(link, control, page, start, journal)
+        task = SerialJob(link, control, page, start, journal, timing)
         state = task.run(state, feed, height, z_feed, dry_run)
         if task.done <= start:
             raise MachineError("控制器未确认本次提交的笔迹。")
@@ -256,12 +306,19 @@ def write_page(link, page, area, control, *, feed, start=0, height=None, z_feed=
         # so a last-moment pause/stop cannot escape to generic fault handling.
         final_batch = start == len(page.strokes) or control.finish_stroke.is_set()
         while True:
+            observing_pause = timing is not None and control.pause_at_idle.is_set()
+            if observing_pause:
+                pause_started = timing.clock()
+                timing.pause_requests += 1
             try:
                 state = link.manual_at_rest(state, control)
             except Stopped:
                 if not control.park_on_stop:
                     raise
                 raise PageStopped("作业已停止。", stopped_pause_position(link, state))
+            finally:
+                if observing_pause:
+                    timing.add("manual_pause_at_idle", timing.clock() - pause_started)
             if control.park_on_stop and control.stop_requested.is_set():
                 raise PageStopped("作业已停止。", state)
             if not final_batch or control.finish_unless_paused():
@@ -300,24 +357,10 @@ def _manual_command(link, control, function, *arguments, probe_observer=None):
     return link.last_status
 
 
-def travel(link, state, points, area, feed, z, control, *, segment_travel=True):
+def travel(link, state, points, area, feed, z, control):
     points = tuple(points)
-    if link.segment_unbounded_travel and segment_travel and area is None and z == link.drive.up:
-        for end in points:
-            start = state.position[:2]
-            count = ceil(dist(start, end) / RAISED_SEGMENT_MM)
-            for index in range(1, count + 1):
-                target = machine_point(tuple(a + (b - a) * index / count
-                                             for a, b in zip(start, end, strict=True)))
-                state = _travel(link, state, (target,), None, feed, z, control)
-                state = link.manual_at_rest(state, control)
-        return state
     if not points:
         return state
-    return _travel(link, state, points, area, feed, z, control)
-
-
-def _travel(link, state, points, area, feed, z, control):
     bounds = [area.left, area.top, area.right, area.bottom] if area is not None else None
     body = json.dumps({"status": {"state": state.state, "position": state.position, "wco": state.offset},
                        "points": points, "feed": feed, "z": z, "area": bounds}, allow_nan=False).encode()

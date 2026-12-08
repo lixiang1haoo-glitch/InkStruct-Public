@@ -9,7 +9,7 @@ from time import sleep
 
 import pytest
 
-from inkstruct.plotter.grbl import GrblLink, MachineError, MotionControl, Stopped, decode_status
+from inkstruct.plotter.grbl import GrblLink, MachineError, MotionControl, PageStopped, PenDrive, Stopped, decode_status
 from inkstruct.plotter.physical import PaperRegistration, WorkArea, axis_trial, position_page, registration_marks
 from inkstruct.plotter.profiles import DeviceAxes
 from inkstruct.plotter.schema import PlotPage, PlotStroke
@@ -106,6 +106,30 @@ class SimulatedGrbl:
         self.closed = True
 
 
+class MachinePositionGrbl(SimulatedGrbl):
+    def __init__(self):
+        super().__init__()
+        self.firmware = "[VER:1.1f.20240527:]"
+        self.report = lambda state, coords: f"<{state}|MPos:{coords}|FS:0,0>"
+        self.motion = []
+
+    def write_line(self, data):
+        if not data.startswith(b"G1 "):
+            return super().write_line(data)
+        assert not self.closed
+        assert data.startswith(b"G1 G21 G91 G94 "), data
+        self.commands.append(data)
+        start = tuple(self.position)
+        for word in data.decode().split()[4:]:
+            if word[0] in "XYZ":
+                axis = "XYZ".index(word[0])
+                self.position[axis] = round(self.position[axis] + float(word[1:]), 6)
+        self.motion.append((data, start, tuple(self.position)))
+        self.run_reports = 2
+        self.responses.append("ok")
+        self.on_write(data)
+
+
 def test_referenced_long_jog_rechecks_bounds_from_fresh_start():
     serial = SimulatedGrbl()
     serial.position[:] = (1., 2., 0.)
@@ -116,7 +140,7 @@ def test_referenced_long_jog_rechecks_bounds_from_fresh_start():
     # 0.04 mm, within the continuity tolerance but now outside the bounds.
     serial.position[1] += .04
     with pytest.raises(ValueError, match="点动终点"):
-        link.jog((0., 8.), WorkArea(0, 0, 10, 10), control, commissioning=True, require_bounds=True)
+        link.jog((0., 8.), WorkArea(0, 0, 10, 10), control, require_bounds=True)
     assert not any(line.startswith(b"G1 ") for line in serial.commands)
 
 
@@ -125,6 +149,54 @@ def page_fixture():
         PlotStroke("one", ((2, 3), (3, 3), (3, 4))),
         PlotStroke("two", ((8, 8), (9, 9))),
     ))
+
+
+def test_machine_position_inches_are_measured_and_used_in_millimetres(monkeypatch):
+    monkeypatch.setattr("inkstruct.plotter.grbl.WCO_WAIT_SECONDS", .03)
+    serial = MachinePositionGrbl()
+    serial.unit_setting = "$13=1"
+    serial.position[:] = (20., 30., 7.25)
+    serial.report = lambda state, _: (
+        f"<{state}|MPos:" + ",".join(f"{axis / 25.4:.6f}" for axis in serial.position) + ">"
+    )
+    drive = PenDrive(up=7.25, down=6.75)
+    link, control = GrblLink(serial, drive=drive), MotionControl(drive=drive)
+    assert link.connect().position == pytest.approx((20., 30., 7.25), abs=.00002)
+    assert link.probe_units(control).position == pytest.approx((21., 30., 7.25), abs=.00002)
+    assert link.set_pen(True, None, control, height=drive.down).position == pytest.approx(
+        (21., 30., 6.75), abs=.00002
+    )
+
+
+def test_machine_position_stop_drains_the_sent_path_before_lifting_and_parking(monkeypatch):
+    monkeypatch.setattr("inkstruct.plotter.grbl.WCO_WAIT_SECONDS", .03)
+    serial = MachinePositionGrbl()
+    dock = (20., 30.)
+    serial.position[:] = (*dock, 7.25)
+    drive = PenDrive(up=7.25, down=6.75)
+    link = GrblLink(serial, drive=drive)
+    link.connect()
+    area = WorkArea(0, 0, 60, 60)
+    registration = PaperRegistration(dock)
+    page = position_page(page_fixture(), registration)
+    control = MotionControl(drive=drive)
+
+    def stop_when_drawing(data):
+        if b" X" in data and data.startswith(b"G1 ") and serial.position[2] == drive.down:
+            control.park_on_stop = True
+            control.stop_requested.set()
+
+    serial.on_write = stop_when_drawing
+    with pytest.raises(PageStopped) as stop:
+        link.run_page(page, area, control, feed=300, height=drive.down)
+    assert b"\x18" not in serial.commands
+    assert stop.value.anchor.position[2] == drive.down
+    count = len(serial.motion)
+    recovery = MotionControl(drive=drive, returning_after_stop=True)
+    anchor = link.verify_rest(recovery, stop.value.anchor)
+    result, parked = link.park_interrupted_page(anchor, recovery, area, dock, 300)
+    assert parked and result.position == (*dock, drive.up) and not serial.closed
+    assert all(end[2] == drive.up for _, _start, end in serial.motion[count:])
 
 
 def xy_feeds_by_pen(commands):
@@ -280,17 +352,16 @@ def test_optional_jog_bounds_and_repeated_pin_without_a_range():
         link.jog((-1, 0), WorkArea(0, 0, 10, 10), MotionControl())
     area = WorkArea(0, 0, 10, 10)
     with pytest.raises(ValueError, match="超出"):
-        link.jog((-1, 0), area, MotionControl(), commissioning=True)
+        link.jog((-1, 0), area, MotionControl())
     assert not any(line.startswith(b"G1") for line in serial.commands)
-    link.jog((-1, 0), None, MotionControl(), commissioning=True, feed=4250)
+    link.jog((-1, 0), None, MotionControl(), feed=4250)
     assert serial.position == [-1, 0, 0]
     assert b"G1 X-1.0000 Y0.0000 F4250\n" in serial.commands
     serial.report = lambda state, coords: f"<{state}|WPos:{coords}|WCO:0,0,0>" if state != "Run" or coords.startswith("-1") else f"<{state}|WPos:{coords}|WCO:0,0,0|Pn:X>"
     assert link.jog((-1, 0), None, MotionControl()).position == (-2, 0, 0)
 
 
-@pytest.mark.parametrize("commissioning", [True, False])
-def test_range_off_manual_jog_checks_single_pulse_before_sending_more(commissioning):
+def test_range_off_manual_jog_uses_one_target_while_observing_a_pin_report():
     serial = SimulatedGrbl()
     link = GrblLink(serial)
     link.connect()
@@ -302,14 +373,11 @@ def test_range_off_manual_jog_checks_single_pulse_before_sending_more(commission
             return f"<Run|WPos:{xyz}|Pn:Y>"
         return f"<{state}|WPos:{xyz}>"
     serial.report = report
-    end = link.jog((0, 10), None, MotionControl(), commissioning=commissioning, feed=2000, range_disabled=True)
+    end = link.jog((0, 10), None, MotionControl(), feed=2000)
     assert sent_pin and end.position == (0, 10, 0)
     commands = [line for line in serial.commands if line.startswith(b"G1 X")]
-    assert all(line.endswith(b"F2000\n") for line in commands)
-    pulse = next(i for i, event in enumerate(serial.trace) if isinstance(event, str) and "Pn:Y" in event)
-    next_move = serial.trace.index(commands[1], pulse)
-    assert any(isinstance(event, str) and event.startswith("<Idle|") for event in serial.trace[pulse:next_move])
-    assert all(len(packet.splitlines()) == 1 for packet in serial.packets if packet.startswith(b"G1 X"))
+    assert commands == [b"G1 X0.0000 Y10.0000 F2000\n"]
+    assert not any(command.startswith(b"G1 Z") for command in serial.commands)
 
 
 @pytest.mark.parametrize("signal", ["persistent", "idle", "alarm", "combined", "stalled", "adjacent"])
@@ -335,14 +403,14 @@ def test_range_off_jog_checks_motion_independently_of_pin_state(signal):
     serial.report = report
     if signal in {"stalled", "alarm"}:
         with pytest.raises(MachineError, match="终点|ALARM"):
-            link.jog((0, 10), None, MotionControl(), feed=2000, range_disabled=True)
+            link.jog((0, 10), None, MotionControl(), feed=2000)
         assert sum(cmd.startswith(b"G1 X") for cmd in serial.commands) == 1
     else:
-        assert link.jog((0, 10), None, MotionControl(), feed=2000, range_disabled=True).position == (0, 10, 0)
+        assert link.jog((0, 10), None, MotionControl(), feed=2000).position == (0, 10, 0)
 
 
 @pytest.mark.parametrize("entry", ["return", "page", "dry"])
-def test_range_off_automatic_raised_motion_reviews_only_a_verified_short_segment(entry):
+def test_range_off_automatic_raised_motion_still_checks_the_target(entry):
     serial = SimulatedGrbl()
     link = GrblLink(serial)
     link.connect()
@@ -360,8 +428,9 @@ def test_range_off_automatic_raised_motion_reviews_only_a_verified_short_segment
         link.run_page(page, None, MotionControl(), feed=2000, dry_run=entry == "dry")
     assert seen
     pulse = next(i for i, s in enumerate(serial.trace) if isinstance(s,str) and "Pn:X" in s)
-    following = next(i for i,s in enumerate(serial.trace[pulse+1:],pulse+1) if isinstance(s,bytes) and s.startswith(b"G1"))
-    assert sum(isinstance(s,str) and s.startswith("<Idle|") for s in serial.trace[pulse:following]) >= 1
+    assert any(isinstance(event, str) and event.startswith("<Idle|") for event in serial.trace[pulse:])
+    if entry == "return":
+        assert len([command for command in serial.commands if command.startswith(b"G1 X")]) == 1
 
 
 @pytest.mark.parametrize("pins", ["Y", "XY", "XYZPDHRS"])
@@ -395,9 +464,9 @@ def test_device_jog_respects_controller_fault_and_firmware_identity(case):
     area = WorkArea(0, 0, 30, 14 if case == "boundary" else 30)
     if case == "alarm":
         with pytest.raises(MachineError, match="限位|ALARM"):
-            link.jog((0, 3), area, MotionControl(), commissioning=True)
+            link.jog((0, 3), area, MotionControl())
     else:
-        assert link.jog((0, 3), area, MotionControl(), commissioning=True).position == (10, 13, 0)
+        assert link.jog((0, 3), area, MotionControl()).position == (10, 13, 0)
     xy = [line for line in serial.commands if line.startswith(b"G1 X")]
     assert xy == [(link.xy_command((10, 13), 5000) + "\n").encode("ascii")]
 

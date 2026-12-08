@@ -7,10 +7,11 @@ from .export_check import check_export
 
 
 class DocumentExportDialog(QtWidgets.QDialog):
-    def __init__(self, snapshot, document, flow, current, optimize, parent=None):
+    def __init__(self, snapshot, document, flow, current, optimize, parent=None, *, differences=()):
         super().__init__(parent)
         protect_parameter_wheels(QtWidgets.QApplication.instance())
         self.snapshot, self.document, self.flow, self.current = snapshot, document, flow, current
+        self.differences = differences
         self.checked = self.selection = None
         self.view_problems = False
         self.setObjectName('document_export_dialog')
@@ -127,7 +128,8 @@ class DocumentExportDialog(QtWidgets.QDialog):
                                      self.scales[1].value() / 100, self.registration.isChecked())
                        if machine else ExportOptions(indices))
             self.checked = check_export(self.snapshot, self.document, self.flow, options, machine=machine,
-                                        png=kind == 'page' and self.format.currentData() == 'png')
+                                        png=kind == 'page' and self.format.currentData() == 'png',
+                                        differences=self.differences)
         except ValueError as error:
             self.report.setPlainText(str(error))
             return
@@ -141,7 +143,7 @@ class DocumentExportDialog(QtWidgets.QDialog):
         if machine and checked.images:
             lines.append('以下位图将跳过，图题和留白保留')
             lines.extend(f"第 {item['page_number']} 页 · {item['display_name']}" for item in checked.images)
-        lines.extend(f'提醒 · {warning}' for warning in checked.warnings)
+        lines.extend(f'可核对 · {warning}' for warning in checked.warnings)
         self.report.setPlainText('\n'.join(lines))
         self.problems.setVisible(any(error != '所选页没有可写笔迹' for error in checked.errors))
         self.partial.setVisible(checked.partial is not None)

@@ -1,13 +1,14 @@
 """Exercise commissioning through the modal Windows/Qt device-management controls."""
 import os
 from time import monotonic, sleep
+from math import dist
 from types import SimpleNamespace
 
 import pytest
 
 
-@pytest.mark.parametrize("startup_moves", [False, True])
-def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves, monkeypatch):
+@pytest.mark.parametrize("startup_moves,machine_only", [(False, False), (True, False), (False, True)])
+def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves, machine_only, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6 import QtCore, QtWidgets
     from inkstruct.editor.machine_devices import DeviceDialog
@@ -17,17 +18,17 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
     from inkstruct.plotter.grbl import GrblLink, PenDrive
     from inkstruct.plotter.profiles import DeviceProfile
     from inkstruct.plotter.qt_connection import N1Worker
-    from test_plotter_machine import SimulatedGrbl
+    from test_plotter_machine import MachinePositionGrbl, SimulatedGrbl
 
-    if os.name == "nt":
+    if os.name == "nt" and not machine_only:
         def legacy_motion(*_args, **_kwargs):
             raise AssertionError("Windows commissioning must use the OpenInk transport")
-        for name in ("send_xy_packet", "bounded_pen_up", "run_page"):
+        for name in ("send_xy_packet", "raised_path", "run_page"):
             monkeypatch.setattr(GrblLink, name, legacy_motion)
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     port = SimpleNamespace(portName=lambda: "SIM", serialNumber=lambda: "wizard")
-    controller = SimulatedGrbl()
+    controller = MachinePositionGrbl() if machine_only else SimulatedGrbl()
     controller.idle_delay = 42
     origin = (12., 18.)
     expected_dock = origin
@@ -125,7 +126,10 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         manual_feed = 10000 if startup_moves else 5000
         prefix = b"G1 G90 Z" if os.name == "nt" else b"G1 Z"
         command = f"0 F{manual_feed}\n".encode()
-        assert prefix + command in controller.commands[before_z:]
+        if machine_only:
+            assert b"G1 G21 G91 G94 Z1.0000 F5000\n" in controller.commands[before_z:]
+        else:
+            assert prefix + command in controller.commands[before_z:]
         act(w.advance)
         assert "2 / 4" in w.heading.text()
         assert w.z_step.currentData() == step
@@ -189,7 +193,11 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         wait()
         assert w.advance.isEnabled()
         down = .1 if startup_moves else -.1
-        if os.name == "nt":
+        if machine_only:
+            drawing = [(start, end) for cmd, start, end in controller.motion if b" X" in cmd and start[2] == -.1]
+            assert any(dist(end, (12., -33., -.1)) < .001 for _start, end in drawing), drawing
+            assert any(dist(start, (62., 17., -.1)) < .001 for start, _end in drawing), drawing
+        elif os.name == "nt":
             speed = 10000 if startup_moves else 5000
             assert f"G1 G90 Z{down:g} F{speed}\n".encode() in controller.commands[before:]
             assert b"G1 X62.0000 Y17.0000 F5000\n" in controller.commands[before:]
@@ -228,6 +236,9 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         assert panel.datum_located and not panel.profile.axes.swap and panel.profile.axes.mirror_y
         assert panel.profile.axes.x_scale == 1.25 and not panel.profile.axes.mirror_x
         assert panel.profile.control_evidence.drive == panel.profile.pen_drive
+        assert panel.profile.control_evidence.coordinate_space == ("machine" if machine_only else "work")
+        if machine_only:
+            assert panel.device.offset is None and panel.can_reset_dock
         assert panel.store.devices()[0].writing_z_feed == (10000 if startup_moves else None)
         datum = panel.profile.datum
         assert not datum.restart_positions
@@ -256,7 +267,10 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
             expected_feed = panel.profile.writing_z_feed or (300 if w.positive else 5000)
             assert controller.position[2] == target
             command_prefix = b"G1 G90 Z" if os.name == "nt" else b"G1 Z"
-            assert command_prefix + f"{target:g} F{expected_feed}\n".encode() in controller.commands[before_z:]
+            if machine_only:
+                assert f"G1 G21 G91 G94 Z-0.1000 F{expected_feed}\n".encode() in controller.commands[before_z:]
+            else:
+                assert command_prefix + f"{target:g} F{expected_feed}\n".encode() in controller.commands[before_z:]
             w.remember_down.click()
             wait()
             w.line.click()

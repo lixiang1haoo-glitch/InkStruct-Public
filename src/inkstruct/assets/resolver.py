@@ -210,8 +210,11 @@ class AssetResolver:
                 item["occurrences"] += 1
         return list(records.values())
 
-    def accept_usage_warnings(self):
-        self.selections = {k:replace(s, warning_accepted=True) for k,s in self.selections.items()}
+    def accept_usage_warnings(self, occurrence_ids=None):
+        keys = tuple(self.selections) if occurrence_ids is None else occurrence_ids
+        for key in keys:
+            if key in self.selections:
+                self.selections[key] = replace(self.selections[key], warning_accepted=True)
 
     def selection_records(self):
         records = []

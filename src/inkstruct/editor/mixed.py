@@ -7,7 +7,6 @@ import sys
 import threading
 from contextlib import nullcontext
 from dataclasses import asdict, replace
-from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +23,7 @@ from ..document.schema import SourceSpan, digest, new_id
 from ..document.source import scalar_to_utf16, utf16_to_scalar
 from ..document.table_import import import_table_project
 from ..document.table_style import calibrate_tables
+from ..file_open import ProjectOpen
 from ..fonts.identity import release_identity
 from ..fonts.preview_candidates import PreviewCandidates, PreviewFontError
 from ..document.tables import table_model
@@ -43,6 +43,7 @@ from .build_cache import (
 )
 from .review import RATINGS, Review, ReviewBook, SourceBuffer, atomic_write, file_hash, load_session
 from .punctuation_preview import terminal_stop
+from .problem_details import font_differences, group_issues, issue_count_text, issue_line
 from .wrapping import WrappingLayout
 
 
@@ -353,23 +354,16 @@ class ProjectSaveWorker(QtCore.QRunnable):
         result = {}
         try:
             path = self.path
-            expected = file_hash(path) if self.inspect_destination else self.expected
+            current = file_hash(path)
+            expected = current if self.inspect_destination else self.expected
+            if current != expected:
+                raise ValueError("文件已被其他程序修改，请另存为新文件。")
             args = self.arguments
             try:
                 resolver = build_markdown(**args)["resolver"]
             except DocumentLimitError:
                 result['limited'] = True
                 resolver = args['resolver']
-            try:
-                old_data = path.read_bytes()
-            except FileNotFoundError:
-                old_data = None
-            if (sha256(old_data).hexdigest() if old_data is not None else None) != expected:
-                raise ValueError("文件已被其他程序修改，请另存为新文件")
-            if old_data is not None:
-                previous = path.with_name(path.name + ".previous.inkdoc")
-                atomic_write(previous, old_data, file_hash(previous))
-            del old_data
             result['hash'] = save_package(path, args['session'], resolver, args['page'], args['style'],
                                           flow=args['flow'], optimize=self.optimize,
                                           expected_hash=expected, reviews=self.reviews)
@@ -377,6 +371,21 @@ class ProjectSaveWorker(QtCore.QRunnable):
         except Exception as error:  # noqa: BLE001 - report failure on the GUI thread
             result['error'] = str(error)
         self.signals.finished.emit(result)
+
+
+def read_project(path):
+    if path.suffix.lower() == ".inkreview":
+        expected = file_hash(path)
+        buffer, run, book, page, style = load_session(path)
+        if file_hash(path) != expected:
+            raise ValueError("读取期间检查项目发生变化，请重新打开")
+        return SourceSession(buffer.raw), run, book, page, style, expected
+
+    loaded = import_table_project(path) if path.suffix.lower() == ".inktable" else load_package(path)
+    reviews = [Review(**r) for r in loaded.reviews]
+    if any(r.rating not in RATINGS for r in reviews):
+        raise ValueError("项目含未知评价类型")
+    return loaded, ReviewBook(reviews)
 
 
 class MixedWindow(ReviewWindow):
@@ -394,6 +403,7 @@ class MixedWindow(ReviewWindow):
         self.project_save_dialog = False
         self.project_save_waiting = False
         super().__init__(source=source, run=run, parent=parent)
+        self.project_open = ProjectOpen(self)
         self.timer.stop()
         self.source_session = SourceSession(source)
         self.document_started = bool(source)
@@ -461,39 +471,26 @@ class MixedWindow(ReviewWindow):
         self.mark_dirty()
         self.schedule_layout()
 
-    def current_font_warnings(self, *, pending_only=False):
-        document = getattr(self, 'markdown_document', None)
-        if document is None:
-            return []
-        ids = {o.occurrence_id for o in document.occurrences}
-        owners = {n.node_id for root in document.nodes for n in root.walk()}
-        ids.update(k for k in self.resolver.selections if any(k.startswith(owner + ':math-rule:') for owner in owners))
-        return self.resolver.usage_warnings(pending_only=pending_only, occurrence_ids=ids)
-
-    def show_font_warnings(self):
-        warnings = self.current_font_warnings()
-        if not warnings:
-            QtWidgets.QMessageBox.information(self, "字体来源", "当前使用的字形没有来源或类别缺口。")
+    def confirm_font_differences(self, differences):
+        pending = tuple(difference for difference in differences if not difference.accepted)
+        if not pending:
             return True
-        lines = []
-        for item in warnings:
-            detail = "; ".join(item["reasons"])
-            if item["reference_strokes"]:
-                detail += " · 参考笔序 " + ",".join(map(str, item["reference_strokes"]))
-            for gap in item["gaps"]:
-                detail += f" · 第{gap['order']}笔：{gap['reason']}"
-            lines.append(f"{item['character']}（{item['occurrences']}处）：{detail}")
         box = QtWidgets.QMessageBox(self)
-        box.setWindowTitle("字体来源与字形类别提示")
-        box.setText(f"当前使用的 {len(warnings)} 个字形候选含来源或类别缺口。可继续使用，无需立即补采。")
-        box.setDetailedText("\n".join(lines))
-        box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok | QtWidgets.QMessageBox.StandardButton.Cancel)
-        box.button(QtWidgets.QMessageBox.StandardButton.Ok).setText("继续使用")
-        if box.exec() == QtWidgets.QMessageBox.StandardButton.Ok:
-            self.resolver.accept_usage_warnings()
-            self.mark_dirty()
-            return True
-        return False
+        box.setWindowTitle("核对字形差异")
+        groups = group_issues(pending, self.buffer.raw)
+        box.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        box.setText(f"所选页有 {len(groups)} 项字形差异。是否接受当前笔迹并继续导出？")
+        box.setDetailedText("\n".join(issue_line(group) for group in groups))
+        ok = QtWidgets.QMessageBox.StandardButton.Ok
+        cancel = QtWidgets.QMessageBox.StandardButton.Cancel
+        box.setStandardButtons(ok | cancel)
+        box.setDefaultButton(cancel)
+        box.button(ok).setText("接受并继续")
+        if box.exec() != ok:
+            return False
+        self.resolver.accept_usage_warnings({difference.occurrence_id for difference in pending})
+        self.mark_dirty()
+        return True
 
     def _add_mixed_controls(self):
         self.page_picker.setMinimumWidth(120)
@@ -1085,21 +1082,22 @@ class MixedWindow(ReviewWindow):
                                 "\n", " "
                             )[:45]
                             self.block_picker.addItem(node.kind + " · " + label, node.span)
+            differences = font_differences(self.snapshot, self.resolver)
+            self.problems_panel.refresh(self.snapshot, self.buffer.raw, differences=differences,
+                                        notice=getattr(self, "project_migration_notice", ""))
+            groups = self.problems_panel.groups
             with QtCore.QSignalBlocker(self.diagnostic_picker):
                 self.diagnostic_picker.clear()
-                for d in self.snapshot.diagnostics:
-                    self.diagnostic_picker.addItem(d.code+" · "+d.message,d)
-                if not self.snapshot.diagnostics:
-                    self.diagnostic_picker.addItem("无诊断",None)
-            self.problems_panel.refresh(self.snapshot,self.buffer.raw,
-                                        font_warnings=bool(self.current_font_warnings()),
-                                        notice=getattr(self,"project_migration_notice",""))
+                for group in groups:
+                    for diagnostic in group.diagnostics:
+                        self.diagnostic_picker.addItem(group.title, diagnostic)
+                if not self.diagnostic_picker.count():
+                    self.diagnostic_picker.addItem("无诊断", None)
+            self.problems_panel.update_detail()
             self.update_diagnostic_action()
-            errors=sum(len(g.diagnostics) for g in self.problems_panel.groups if g.severity=="error")
-            warnings=sum(max(1,len(g.diagnostics)) for g in self.problems_panel.groups if g.severity=="warning")
             stopped=any(d.code=="template-body-no-progress" for d in self.snapshot.diagnostics)
             state="预览已停止 · 后续正文尚未排版" if stopped else "预览已更新"
-            self.status.setText(f"{state} · {len(self.snapshot.pages)} 页 · {errors} 处需处理 · {warnings} 条提醒")
+            self.status.setText(f"{state} · {len(self.snapshot.pages)} 页 · {issue_count_text(groups)}")
             if self.dirty:
                 self.recovery_timer.start()
         elif accepted and "error" in result:
@@ -1337,7 +1335,8 @@ class MixedWindow(ReviewWindow):
         from .document_export_dialog import DocumentExportDialog
 
         dialog = DocumentExportDialog(snapshot, self.markdown_document, self.flow,
-                                      self.page_picker.value() - 1, self.optimize.isChecked(), self)
+                                      self.page_picker.value() - 1, self.optimize.isChecked(), self,
+                                      differences=font_differences(snapshot, self.resolver))
         try:
             if dialog.exec() == QtWidgets.QDialog.Accepted:
                 return dialog.selection
@@ -1369,7 +1368,7 @@ class MixedWindow(ReviewWindow):
             return
         format, check, machine, optimize = selected
         partial = bool(machine and machine.scope.get('forced'))
-        if not partial and self.current_font_warnings(pending_only=True) and not self.show_font_warnings():
+        if not partial and not self.confirm_font_differences(check.differences):
             return
         if self.snapshot is not snapshot or not self.canvas.isEnabled():
             return
@@ -1391,7 +1390,9 @@ class MixedWindow(ReviewWindow):
             return
         if machine:
             if partial:
-                machine.scope['font_usage_warnings'] = self.current_font_warnings()
+                machine.scope['font_usage_warnings'] = [
+                    issue_line(group) for group in group_issues(check.differences, self.buffer.raw)
+                ]
             job = ExportJob(machine.plan, output, optimize=optimize, route_cache=self.build_cache.routes,
                             export_scope=machine.scope, page_indices=machine.pages, parent=self)
         else:
@@ -1692,31 +1693,42 @@ class MixedWindow(ReviewWindow):
         return super().confirm_discard()
 
     def load_project_path(self, path):
-        self.canvas._process.prewarm()
         path = Path(path)
+        self.apply_loaded_project(path, read_project(path))
+
+    def request_open_project(self, path, *, recovery=False):
+        if self.project_open.worker is not None or not self.confirm_discard():
+            return False
+        path = Path(path)
+
+        def apply(data):
+            try:
+                self.apply_loaded_project(path, data)
+                if recovery:
+                    self.session_path = self.session_hash = None
+                    self.mark_dirty()
+                    self.status.setText("已恢复源码与资源，正式项目请另存")
+            except (ValueError, OSError, KeyError, TypeError) as error:
+                self.message_error(error)
+
+        return self.project_open.start(path, read_project, apply, self.message_error)
+
+    def apply_loaded_project(self, path, data):
+        self.canvas._process.prewarm()
         legacy = path.suffix.lower() == ".inktable"
         self.project_migration_notice = ""
+        self.reopen_font_session = self.reopen_font_library = None
         if path.suffix.lower() == ".inkreview":
-            expected = file_hash(path)
-            buffer, run, book, page, style = load_session(path)
-            if file_hash(path) != expected:
-                raise ValueError("读取期间检查项目发生变化，请重新打开")
-            self.source_session = SourceSession(buffer.raw)
-            self.run_path, self.book, self.page = run, book, page
+            self.source_session, self.run_path, self.book, self.page, style, self.session_hash = data
             self.resolver = AssetResolver()
             self.symbol_path = ""
             self.mode = "plain-text"
             self.flow = replace(self.flow, content_mode=self.mode)
-            self.session_hash = expected
         else:
-            loaded = import_table_project(path) if legacy else load_package(path)
+            loaded, self.book = data
             self.project_migration_notice = loaded.migration_notice
-            reviews = [Review(**r) for r in loaded.reviews]
-            if any(r.rating not in RATINGS for r in reviews):
-                raise ValueError("项目含未知评价类型")
             self.source_session, self.resolver = loaded.session, loaded.resolver
             self.page, style, self.flow = loaded.page, loaded.style, loaded.flow
-            self.book = ReviewBook(reviews)
             self.run_path = self.symbol_path = ""
             if loaded.resolver.font_identity:
                 from ..resource_catalog import workspace_for
@@ -1769,11 +1781,8 @@ class MixedWindow(ReviewWindow):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "打开项目或导入旧表格", "", "项目 (*.inkdoc *.inkreview *.inktable)"
         )
-        if path and self.confirm_discard():
-            try:
-                self.load_project_path(path)
-            except (ValueError, OSError, KeyError, TypeError) as error:
-                self.message_error(error)
+        if path:
+            self.request_open_project(path)
 
     def recovery_arguments(self):
         if self.recovery_path is None:
@@ -1854,14 +1863,8 @@ class MixedWindow(ReviewWindow):
             str(recovery_directory()),
             "排版项目 (*.inkdoc)",
         )
-        if path and self.confirm_discard():
-            try:
-                self.load_project_path(path)
-                self.session_path = self.session_hash = None
-                self.mark_dirty()
-                self.status.setText("已恢复源码与资源，正式项目请另存")
-            except (ValueError, OSError) as error:
-                self.message_error(error)
+        if path:
+            self.request_open_project(path, recovery=True)
 
     def closeEvent(self, event):
         machine = getattr(self, "machine_panel", None)
@@ -1883,6 +1886,7 @@ class MixedWindow(ReviewWindow):
             return
         super().closeEvent(event)
         if event.isAccepted():
+            self.project_open.cancel()
             if machine is not None:
                 machine.shutdown()
             self.recovery_timer.stop()

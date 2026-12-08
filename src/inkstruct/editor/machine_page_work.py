@@ -1,13 +1,14 @@
 """Bounded, latest-request-only calculations for the plotter sidebar."""
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import dist
 
 from PySide6 import QtCore
 
 from ..plotter.export import route_page
-from ..plotter.motion_timing import path_seconds
+from ..plotter.eta_history import history_scale
+from ..plotter.motion_timing import WritingEstimate, estimate_writing, openink_motion_command_suffix, path_seconds
 from ..plotter.write_session import ProgressFile
 
 
@@ -86,12 +87,30 @@ class PageTiming:
     remaining_ink: tuple[float, ...]
     start: int
     seconds: tuple[float, ...] | None
+    writing: WritingEstimate | None = None
+
+    def remaining(self, done, active_elapsed):
+        index = done - self.start
+        if self.seconds is None or index < 0:
+            return None
+        if self.writing is not None:
+            return self.writing.remaining(index, active_elapsed)
+        return self.seconds[index]
 
 
-def measure_page(routed, job, start, motion):
+def measure_page(routed, job, start, motion, transport=None, history=None):
     paper_ink = [0.] * (len(routed.strokes) + 1)
     for i in reversed(range(len(routed.strokes))):
         path = routed.strokes[i].points
         paper_ink[i] = paper_ink[i + 1] + sum(dist(a, b) for a, b in zip(path, path[1:]))
-    seconds = tuple(path_seconds(job.strokes[start:], *motion)) if motion else None
-    return PageTiming(tuple(paper_ink), start, seconds)
+    seconds = writing = None
+    if motion:
+        strokes = job.strokes[start:]
+        seconds = tuple(path_seconds(strokes, *motion))
+        if transport is not None:
+            commands = openink_motion_command_suffix(strokes)
+            writing = estimate_writing(seconds, commands, transport)
+            if history is not None:
+                bucket = history.bucket(motion, transport, transport.estimate(commands[0], len(strokes)), seconds[0])
+                writing = replace(writing, scale=history_scale(bucket))
+    return PageTiming(tuple(paper_ink), start, seconds, writing)
