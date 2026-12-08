@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PySide6 import QtWidgets
+from PySide6 import QtGui, QtWidgets
 
 from .fonts.ui import FontLibrary
 from .resource_catalog import workspace_for
@@ -19,11 +19,13 @@ class FontPicker(QtWidgets.QDialog):
         col.addWidget(QtWidgets.QLabel('只选择资源；新文档默认需在设置中应用，本文更换需另行确认影响。'))
         self.browser = FontLibrary(workspace_for(parent) / 'fonts')
         self.browser.create_button.hide()
-        self.browser.default_button.hide()
         self.browser.more_button.hide()
+        self.browser.rename_action.setVisible(False)
+        self.browser.archive_action.setShortcut(QtGui.QKeySequence())
+        self.browser.findChild(QtWidgets.QToolButton, "resource_remove").hide()
         for button in self.browser.selection_buttons:
             if button.text() != '用于当前文档…':
-                button.hide()
+                button.setVisible(False)
             else:
                 button.setText('选择此字体')
         self.browser.use_requested.connect(self.choose)

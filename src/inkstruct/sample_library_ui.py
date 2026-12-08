@@ -183,6 +183,8 @@ def sample_form(fields):
 
 
 class SampleLibraryPage(QtWidgets.QWidget):
+    replacement_requested = QtCore.Signal(object, str)
+
     def __init__(self, catalog, writer='', parent=None):
         super().__init__(parent)
         self.setObjectName('sample_library')
@@ -204,15 +206,36 @@ class SampleLibraryPage(QtWidgets.QWidget):
         heading = QtWidgets.QHBoxLayout()
         heading.addWidget(plain_label('样本库', role='title'))
         heading.addStretch()
-        self.refresh_button = QtWidgets.QPushButton('刷新')
         self.import_button = QtWidgets.QPushButton('导入样本')
         menu = QtWidgets.QMenu(self.import_button)
         menu.addAction('采集包、旧 ZIP 或 JSON…', lambda: self.pick_import(False))
         menu.addAction('样本目录…', lambda: self.pick_import(True))
         self.import_button.setMenu(menu)
-        heading.addWidget(self.refresh_button)
         heading.addWidget(self.import_button)
         layout.addLayout(heading)
+
+        from .resource_commands import ResourceCommandBar, bind_resource_menu
+
+        commands = ResourceCommandBar('样本库操作')
+        self.variants = VariantGrid()
+        self.rerecord_button = QtWidgets.QPushButton('重录这份…')
+        self.rerecord_button.setProperty('inkRole', 'primary')
+        self.rerecord_button.clicked.connect(self.request_replacement)
+        commands.add_widget(self.rerecord_button)
+        self.delete_sample_button = commands.add_icon('删除这份样本…', 'remove', self.delete_sample,
+                                                       view=self.variants, shortcut='Delete')
+        self.export_button = QtWidgets.QPushButton('导出所选…')
+        self.export_button.clicked.connect(self.pick_export)
+        commands.add_widget(self.export_button)
+        self.clear_button = commands.menu_action('清空勾选', self.clear_selected)
+        self.refresh_button = commands.menu_action('刷新样本列表', self.refresh)
+        self.more_button = commands.add_more()
+        commands.add_stretch()
+        layout.addWidget(commands)
+        rerecord = QtGui.QAction(self.rerecord_button.text(), self)
+        rerecord.triggered.connect(self.rerecord_button.click)
+        self.rerecord_action = rerecord
+        bind_resource_menu(self.variants, rerecord, self.delete_sample_button)
 
         self.filters = QtWidgets.QGridLayout()
         self.writer = LibraryWriterPicker(catalog, writer, self)
@@ -376,7 +399,6 @@ class SampleLibraryPage(QtWidgets.QWidget):
 
         self.variants_label = plain_label('同字样本', role='sectionTitle')
         column.addWidget(self.variants_label)
-        self.variants = VariantGrid()
         self.variants.setAccessibleName('同字样本。空格键勾选当前样本')
         self.variants.setFlow(QtWidgets.QListView.LeftToRight)
         self.variants.setWrapping(True)
@@ -400,27 +422,13 @@ class SampleLibraryPage(QtWidgets.QWidget):
         self.status = plain_label(role='status')
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        divider = QtWidgets.QFrame()
-        divider.setFrameShape(QtWidgets.QFrame.HLine)
-        layout.addWidget(divider)
-        actions = QtWidgets.QHBoxLayout()
         self.selection_count = plain_label()
         self.selection_count.setWordWrap(True)
-        self.clear_button = QtWidgets.QPushButton('清空勾选')
-        self.export_button = QtWidgets.QPushButton('导出所选…')
-        self.export_button.setProperty('inkRole', 'primary')
-        actions.addWidget(self.selection_count)
-        actions.addStretch()
-        for button in (self.clear_button, self.export_button):
-            actions.addWidget(button)
-        for button in (self.refresh_button, self.import_button, self.compare_button, self.clear_button, self.export_button):
+        layout.addWidget(self.selection_count)
+        for button in (self.import_button, self.compare_button, self.export_button, self.rerecord_button):
             button.setAutoDefault(False)
-        layout.addLayout(actions)
 
-        self.refresh_button.clicked.connect(self.refresh)
         self.select_button.clicked.connect(self.select_filtered)
-        self.clear_button.clicked.connect(self.clear_selected)
-        self.export_button.clicked.connect(self.pick_export)
         self.writer.textChanged.connect(self.refresh)
         self.character.textChanged.connect(self.filter)
         self.category.currentIndexChanged.connect(self.filter)
@@ -491,9 +499,46 @@ class SampleLibraryPage(QtWidgets.QWidget):
         count, hidden = self.selection_summary()
         suffix = f' · 含 {hidden} 份在当前筛选之外' if hidden else ''
         self.selection_count.setText(f'已勾选 {count} 份{suffix}')
-        self.clear_button.setVisible(bool(count))
+        self.clear_button.setEnabled(bool(count))
+        can_edit = ready and not self.scan_in_progress and self.active_row is not None
+        self.rerecord_button.setEnabled(can_edit)
+        self.rerecord_action.setEnabled(can_edit)
+        self.delete_sample_button.setEnabled(can_edit)
+        self.more_button.setEnabled(ready)
         self.export_button.setText(f'导出所选 {count} 份…' if count else '导出所选…')
         self.export_button.setEnabled(ready and bool(count))
+
+    def request_replacement(self):
+        if self.scan_in_progress or self.job is not None or not self.active_row:
+            return
+        row = self.active_row
+        try:
+            from .sample_library import read_file
+            import json
+
+            item_id = json.loads(read_file(row.path)).get("task", {}).get("item_id")
+            if not item_id:
+                raise ValueError("这份样本没有可打开的原任务，可删除后另行采集。")
+            self.replacement_requested.emit(row, item_id)
+        except (OSError, ValueError) as error:
+            QtWidgets.QMessageBox.warning(self, "重录样本", str(error))
+
+    def delete_sample(self):
+        if self.scan_in_progress or self.job is not None or not self.active_row:
+            return
+        from .resource_delete import delete_choice
+        from .sample_library import delete_library_sample
+
+        row = self.active_row
+        choice = delete_choice(self, f"{row.character} · {row.sample_id[:8]}",
+                               "删除这份笔迹和兼容导出。已制字体仍保留已有笔迹。")
+        if choice:
+            try:
+                delete_library_sample(self.library.catalog, row, choice)
+            except (OSError, ValueError) as error:
+                QtWidgets.QMessageBox.warning(self, "删除样本", str(error))
+            finally:
+                self.refresh()
 
     def scope(self):
         return self.library.catalog.root, self.writer.text()

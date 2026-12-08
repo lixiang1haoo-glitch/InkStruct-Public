@@ -178,3 +178,83 @@ def requeue_completed(root, task, repository, item_ids):
         # The durable task already committed; resume will finish journal recovery.
         pass
     return revision
+
+
+
+def replace_completed(root, task, item, storage, canvas):
+    """Publish a replacement under the original sample ID after the new ink is durable."""
+    from handwriting_collector.paths import native_path
+
+    root = Path(root)
+    original, raw, _ = read_sample(root, task, item)
+    base = root / ".replacement" / task.task_id
+    base.mkdir(parents=True, exist_ok=True)
+    if not base.resolve().is_relative_to(root.resolve()):
+        raise ValueError("重录暂存路径越界")
+    if any(base.glob("*/ready.json")):
+        finish_replacements(root, task)
+        original, raw, _ = read_sample(root, task, item)
+    stage = Path(tempfile.mkdtemp(prefix="ink-", dir=base))
+    try:
+        staged_storage = type(storage)(stage, storage.note_provider) if hasattr(storage, "note_provider") else type(storage)(stage)
+        sample_id, sample = staged_storage.save_single(
+            writer_id=task.writer_id, task=task, item=item, sample_id=item.sample_id,
+            trajectory=canvas.trajectory, canvas_width=canvas.width(), canvas_height=canvas.height(),
+            device_pixel_ratio=canvas.devicePixelRatioF(),
+        )
+        assert sample_id == item.sample_id
+        copies = [p.relative_to(stage).as_posix() for p in (stage / "legacy").rglob("*") if p.is_file()]
+        _write(stage / "ready.json", {"item": item.item_id, "old": hashlib.sha256(raw).hexdigest(),
+               "new": hashlib.sha256(sample.read_bytes()).hexdigest(), "copies": copies})
+    except Exception:
+        from shutil import rmtree
+        rmtree(native_path(stage))
+        raise
+    finish_replacements(root, task)
+
+
+def finish_replacements(root, task):
+    """Finish interrupted file publication. Canonical JSON is atomically replaced last."""
+    from handwriting_collector.paths import native_path
+    from handwriting_collector.storage import sanitize_writer_id
+    from shutil import rmtree
+
+    root = Path(root)
+    base = root / ".replacement" / task.task_id
+    items = {item.item_id: item for item in task.items if item.sample_id}
+    for marker in sorted(base.glob("*/ready.json")):
+        stage = marker.parent
+        if stage.is_symlink() or stage.is_junction():
+            raise ValueError("重录暂存路径无效")
+        record = json.loads(marker.read_bytes())
+        item = items.get(record["item"])
+        if not item:
+            raise ValueError("重录对应的任务份次已改变")
+        original = sample_path(root, task, item)
+        stamp = hashlib.sha256(original.read_bytes()).hexdigest()
+        if stamp == record["new"]:
+            rmtree(native_path(stage), ignore_errors=True)
+            continue
+        if stamp != record["old"]:
+            raise ValueError("原样本已被其他操作修改")
+        sample = stage / original.relative_to(root)
+        if hashlib.sha256(sample.read_bytes()).hexdigest() != record["new"]:
+            raise ValueError("待写入的新样本校验失败")
+        legacy = Path("legacy") / sanitize_writer_id(task.writer_id)
+        expected = {legacy / f"{item.sample_id}.npy"}
+        expected.update(legacy / item.sample_id / f for f in
+                        ("point_seq.txt", "line_text.txt", "char_points_idx.txt", "writer_id.txt"))
+        for name in record["copies"]:
+            relative = Path(name)
+            if relative not in expected:
+                raise ValueError("重录暂存文件路径无效")
+            src, dest = stage / relative, root / relative
+            if not dest.resolve().is_relative_to(root.resolve()) or dest.is_symlink():
+                raise ValueError("重录目标路径无效")
+            if src.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(native_path(src), native_path(dest))
+        if original.is_symlink() or not original.resolve().is_relative_to(root.resolve()):
+            raise ValueError("重录样本路径无效")
+        os.replace(native_path(sample), native_path(original))
+        rmtree(native_path(stage), ignore_errors=True)

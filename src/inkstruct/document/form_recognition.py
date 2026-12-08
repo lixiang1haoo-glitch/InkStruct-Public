@@ -1,5 +1,6 @@
 """Identify short captioned blanks and the writing area below printed matter."""
 
+import re
 from dataclasses import replace
 from io import BytesIO
 from uuid import uuid4
@@ -62,13 +63,13 @@ def boxed_cells(ink):
     enclosed = []
     for x, y, a, b, area in segments(edges == 0):
         if (x <= 0 or y <= 0 or x + a >= w or y + b >= h
-                or a < w * .035 or b < h * .017 or area < a * b * .93):
+                or a < w * .020 or b < h * .017 or area < a * b * .93):
             continue
         enclosed.append((x, y, a, b))
     return enclosed
 
 
-def read_cell_captions(image, ink, windows, read_words):
+def read_cell_captions(image, ink, windows, read_words, *, enlarged=False):
     if not windows:
         return {}
     strips = []
@@ -107,15 +108,22 @@ def read_cell_captions(image, ink, windows, read_words):
             x += patch.width+3
         strips.append(strip)
 
-    sheet = Image.new("L", (max((i.width for i in strips if i), default=24), len(strips)*65), 255)
-    for n, strip in enumerate(strips):
-        if strip is not None:
-            strip.thumbnail((sheet.width, 53))
-            sheet.paste(strip, (0, n*65+4))
+    step = 130 if enlarged else 65
     result = {}
-    for text, x, y, _, h in sorted(read_words(sheet), key=lambda word: (int((word[2]+word[4]/2)//65), word[1])):
-        index = int((y+h/2)//65)
-        result[index] = result.get(index, "") + text
+    # Bound the contact sheet for the Windows OCR engine, even on dense forms.
+    for start in range(0, len(strips), 24):
+        batch = strips[start:start+24]
+        width = min(1536, max((i.width for i in batch if i), default=24))
+        sheet = Image.new("L", (width, len(batch)*65), 255)
+        for n, strip in enumerate(batch):
+            if strip is not None:
+                strip.thumbnail((width, 53))
+                sheet.paste(strip, (0, n*65+4))
+        if enlarged:
+            sheet = sheet.resize((width*2, len(batch)*step), Image.Resampling.LANCZOS)
+        for text, x, y, _, h in sorted(read_words(sheet), key=lambda word: (int((word[2]+word[4]/2)//step), word[1])):
+            index = start + int((y+h/2)//step)
+            result[index] = result.get(index, "") + text
     return result
 
 
@@ -125,11 +133,194 @@ def intersects(a, b):
     return max(x, l) < min(r, right) and max(y, t) < min(s, bottom)
 
 
+def table_groups(cells, tolerance):
+    """Keep printed cells in the same connected table as its writable cells."""
+    edges = {i: set() for i in range(len(cells))}
+    for i, (x, y, w, h) in enumerate(cells):
+        for j in range(i):
+            a, b, aw, bh = cells[j]
+            side = min(abs(x + w - a), abs(a + aw - x)) <= tolerance
+            top = min(abs(y + h - b), abs(b + bh - y)) <= tolerance
+            if ((side and min(y+h, b+bh) - max(y,b) > tolerance)
+                    or (top and min(x+w,a+aw) - max(x,a) > tolerance)):
+                edges[i].add(j)
+                edges[j].add(i)
+    pending = set(edges)
+    tables = []
+    while pending:
+        connected, stack = set(), [min(pending)]
+        while stack:
+            i = stack.pop()
+            if i not in connected:
+                connected.add(i)
+                stack.extend(edges[i] - connected)
+        pending -= connected
+        component = [cells[i] for i in sorted(connected)]
+        rows = groups(component, lambda c: c[1], tolerance)
+        cols = groups(component, lambda c: c[0], tolerance)
+        if len(cols) >= 2 and sum(len(row) >= 2 for row in rows) >= 2:
+            tables.append((rows, cols))
+    return tables
+
+
+def table_addresses(tables):
+    result = {}
+    for table, (rows, cols) in enumerate(tables, 1):
+        row_index = {cell: i for i, row in enumerate(rows, 1) for cell in row}
+        for i, col in enumerate(cols, 1):
+            letters = ""
+            while i:
+                i, offset = divmod(i - 1, 26)
+                letters = chr(65 + offset) + letters
+            for cell in col:
+                address = f"{letters}{row_index[cell]}"
+                result[cell] = f"表 {table} · {address}" if len(tables) > 1 else address
+    return result
+
+
+def printed_caption(words, window):
+    left, top, right, bottom = window
+    selected = [(text, x, y+h/2, h) for text, x, y, w, h in words
+                if left <= x+w/2 < right and top <= y+h/2 < bottom]
+    if not selected:
+        return ""
+    rows = groups(selected, lambda word: word[2], np.median([word[3] for word in selected])*.65)
+    return "".join(word[0] for row in rows for word in sorted(row, key=lambda word: word[1]))
+
+
+def short_caption(label):
+    label = re.sub(r"[（(]\s*\d+\s*分\s*[）)]$", "", label.strip(" _：:，,。．."))
+    return label if 2 <= len(label) <= 24 and not any(mark in label for mark in "？?；;") else ""
+
+
+def scoring_labels(tables, cells, blanks, words, tolerance):
+    """Use the printed grades and row labels when a full grade-header row is present."""
+    names = {}
+    blank_cells = set(blanks)
+    for rows, columns in tables:
+        captions = {c: printed_caption(words, (x, y, x+w, y+h))
+                    for col in columns for c in col for x, y, w, h in (c,) if c not in blank_cells}
+        for header in rows:
+            grades = sorted((cell, captions.get(cell, "")) for cell in header
+                            if re.fullmatch("[A-Z]", captions.get(cell, "")))
+            letters = [text for _, text in grades]
+            if len(letters) < 3 or any(ord(b)-ord(a) != 1 for a, b in zip(letters, letters[1:])):
+                continue
+            heading_y = header[0][1]
+            first_grade_x = grades[0][0][0]
+            heads = [(c, label+" 档") for c, label in grades]
+            heads.extend((c, title) for c, title in captions.items()
+                         if title in {"得分", "分数", "评分", "成绩"} and c[0] > grades[-1][0][0]
+                         and c[1] <= heading_y + tolerance and c[1]+c[3] >= heading_y)
+            data = []
+            for row in rows:
+                if row[0][1] <= heading_y:
+                    continue
+                matching = [(c, name) for c in row if c in blank_cells
+                            for head, name in heads if abs(c[0]-head[0]) <= tolerance]
+                if not matching:
+                    continue
+                _, row_y, _, row_height = matching[0][0]
+                # A merged description column can disconnect the objective
+                # labels from the grade grid. Use boxes on the same row.
+                label_boxes = [(x, y, a, b) for x, y, a, b in cells
+                               if x+a < first_grade_x and first_grade_x-x < 40*tolerance
+                               and abs(y-row_y) <= tolerance and abs(y+b-row_y-row_height) <= tolerance
+                               and a < max(4*tolerance, (first_grade_x-x)*.4)]
+                labels = [printed_caption(words, (x, y, x+a, y+b))
+                          for x, y, a, b in sorted(label_boxes, reverse=True)]
+                data.append((matching, next((label for label in labels if 1 <= len(label) <= 12), "")))
+            # A missing digit is recoverable when the surrounding numbered labels agree.
+            numbered = [(i, m[1], int(m[2])) for i, (_, label) in enumerate(data)
+                        if (m := re.fullmatch(r"(.+?)(\d+)", label))]
+            offsets = {(stem, number-i) for i, stem, number in numbered}
+            series = next(iter(offsets)) if len(numbered) >= 2 and len(offsets) == 1 else None
+            for i, (matching, label) in enumerate(data):
+                if series and label in {"", series[0]} and series[1]+i > 0:
+                    label = f"{series[0]} {series[1]+i}"
+                elif match := re.fullmatch(r"(.+?)(\d+)", label):
+                    label = f"{match[1]} {match[2]}"
+                for cell, title in matching:
+                    names[cell] = f"{label or f'第 {i+1} 行'} · {title}"
+            break
+    return names
+
+
+def reinforced_underline_captions(image, ink, lines, read_words):
+    # Widely spaced cover captions are easier to read as compact labels.
+    # Preserve vertical spacing within each line and strengthen thin strokes.
+    pitch = 115
+    sheet = Image.new("L", (380, len(lines)*pitch), 255)
+    for i, (x, y, _, h) in enumerate(lines):
+        l, t, r, b = max(0, x-5*h), max(0, y-round(1.25*h)), x+2, y+1
+        crop = ink[t:b, l:r]
+        gaps = np.diff(np.r_[False, crop.any(axis=0), False].astype(np.int8))
+        pos = 25
+        for start, end in zip(np.flatnonzero(gaps == 1), np.flatnonzero(gaps == -1), strict=True):
+            if end-start <= 3:
+                continue
+            part = image.crop((l+start, t, l+end, b))
+            part = part.resize((round(part.width*1.08), round(part.height*1.4)), Image.Resampling.LANCZOS)
+            if pos+part.width >= sheet.width:
+                break
+            sheet.paste(part.filter(ImageFilter.MinFilter(3)), (pos, i*pitch+18))
+            pos += part.width+6
+    captions = {}
+    for text, _, y, _, h in sorted(read_words(sheet), key=lambda word: (int((word[2]+word[4]/2)//pitch), word[1])):
+        index = int((y+h/2)//pitch)
+        captions[index] = captions.get(index, "") + text
+    return captions
+
+
+def underline_captions(image, ink, lines, words, read_words):
+    names = [caption(words, x, y, h).strip("．.") for x, y, _, h in lines]
+    if not all(names):
+        windows = [(max(0, x-5*h), max(0, y-round(1.25*h)), x-2, y+1)
+                   for x, y, _, h in lines]
+        for index, text in read_cell_captions(image, ink, windows, read_words, enlarged=True).items():
+            if index < len(names) and not names[index]:
+                names[index] = short_caption(text)
+
+    if 3 <= len(lines) <= 16 and sum(bool(name) for name in names) >= 2 and not all(names):
+        for index, text in reinforced_underline_captions(image, ink, lines, read_words).items():
+            if 0 <= index < len(names) and not names[index]:
+                names[index] = short_caption(text)
+
+    # Repeated, aligned lines on an identified cover can still be writable when
+    # artwork or wide character spacing defeats the caption OCR for a single row.
+    labelled = [line for line, name in zip(lines, names, strict=True) if len(name) >= 2]
+    for i, (x, y, a, h) in enumerate(lines):
+        if names[i]:
+            continue
+        if sum(abs(lx-x) <= h*.35 and abs(la-a) <= h*.35 and 0 < abs(ly-y) <= 7*h
+               for lx, ly, la, _ in labelled) >= 2:
+            names[i] = f"字段 {i+1}"
+
+    # A two-part line such as 班级____级____班 has one label and two units.
+    for row in groups(range(len(lines)), lambda i: lines[i][1], 5):
+        row.sort(key=lambda i: lines[i][0])
+        if len(row) != 2:
+            continue
+        first, second = row
+        x, y, a, h = lines[first]
+        nx, _, na, _ = lines[second]
+        if names[first] and names[second] in {"级", "年", "月", "日"} and nx-(x+a) <= 1.4*h:
+            end = printed_caption(words, (nx+na, y-h, nx+na+1.2*h, y+2))
+            if len(end) == 1:
+                label = names[first]
+                names[first] = f"{label}（{names[second]}）"
+                names[second] = f"{label}（{end}）"
+    return names
+
+
 def boxed_form(image, ink, width, height, words, cells, read_words, body_frames, field_limit):
     h, w = ink.shape
     sx, sy = width / w, height / h
     protected = [f for f in body_frames if f.paper_grid]
-    blanks, headings, printed = [], [], set()
+    tolerance = max(9, round(w * .01))
+    tables = table_groups(cells, tolerance)
+    addresses = table_addresses(tables)
+    blanks, headings, printed, lower_print = [], [], set(), {}
     inset = max(1, round(w * .002))
     for cell in cells:
         x, y, a, b = cell
@@ -151,46 +342,87 @@ def boxed_form(image, ink, width, height, words, cells, read_words, body_frames,
                 top = y + iy + int(dark[-1]) + max(4, round(h*.008))
                 if y+b-top >= h*.06:
                     headings.append((cell, top))
+            # Keep the empty top of a labelled cell when signature/date
+            # or other print occupies its lower portion.
+            if a >= w*.30 and b >= h*.08 and dark.size and dark[0]+iy >= b*.50:
+                bottom = y+iy+int(dark[0])-round(h*.035)
+                if bottom-y >= h*.035:
+                    lower_print[cell] = bottom
             continue
-        if a >= w*.038:
+        if a >= w*.038 or cell in addresses:
             blanks.append(cell)
 
-    if len(cells) < 3 or len(blanks) + len(headings) < 2:
+    if len(cells) < 3 or len(blanks) + len(headings) + len(lower_print) < 2:
         return (), ()
     largest = max([a*b for _, _, a, b in blanks] + [a*b for (_, _, a, b), _ in headings]
+                  + [a*b for _, _, a, b in lower_print]
                   + [f.region.width_mm*f.region.height_mm/(sx*sy)
                      for f in body_frames if not f.paper_grid])
     heading_tops = dict(headings)
-    rows = groups(blanks + list(heading_tops), lambda cell: cell[1], max(5, h*.006))
+    grades = scoring_labels(tables, cells, blanks, words, tolerance)
+    rows = groups(blanks + list(heading_tops) + list(lower_print), lambda cell: cell[1], max(5, h*.006))
     body, pending, fields = [], [], []
-    for cell in (c for row in rows for c in sorted(row)):
+    deferred = []
+    for cell in dict.fromkeys(c for row in rows for c in sorted(row)):
         x, y, a, b = cell
         key = "cell_" + uuid4().hex[:12]
         top = heading_tops.get(cell, y+inset)
-        region = Region(key, (x+inset)*sx, top*sy, (a-2*inset)*sx, (y+b-inset-top)*sy)
-        if cell in heading_tops or (b >= h*.085 and a >= w*.42 and a*b >= largest*.84):
-            body.append(TextFrame(key, "正文框", region, order=len(body)+1))
-            continue
+        bottom = lower_print.get(cell, y+b-inset)
+        region = Region(key, (x+inset)*sx, top*sy, (a-2*inset)*sx, (bottom-top)*sy)
         left_cells = [(cx, cy, cw, ch) for cx, cy, cw, ch in printed
                       if 0 <= x-cx-cw <= max(12,w*.025) and min(y+b,cy+ch)>max(y,cy)]
-        if left_cells:
-            l, t, cw, ch = max(left_cells, key=lambda c: c[0]+c[2])
-            window = l+3, max(y, t)+3, l+cw-3, min(y+b,t+ch)-3
-        else:
-            window = max(0, x-round(w*.15)), y+3, x-9, y+b-3
         if (b >= h*.12 and a < b*.65 and left_cells
                 and max(ch for _, _, _, ch in left_cells) < b*.45):
             continue  # A tall attachment slot spans several unrelated printed rows.
-        pending.append((region, window))
+        if cell in grades:
+            pending.append((region, grades[cell]))
+            continue
+        aligned = [c for c in left_cells if abs(c[1]-y) <= tolerance
+                   and abs(c[1]+c[3]-y-b) <= tolerance]
+        if aligned:
+            l, t, cw, ch = max(aligned, key=lambda c: c[0]+c[2])
+            window = l+3, t+3, l+cw-3, t+ch-3
+            read_label = True
+        else:
+            l, t, right, limit = max(0, x-round(w*.17)), y+3, x-7, y+b-3
+            crop = ink[t:limit, l:right]
+            rules = np.flatnonzero(crop.mean(axis=0) > .8) if crop.size else []
+            separated = len(rules) > 0 and rules[-1]+8 < right-l
+            if separated:
+                l += int(rules[-1])+3
+            window = l, t, right, limit
+            read_label = separated or a >= w*.19
+        broad = cell in heading_tops or (b >= h*.085 and a >= w*.42 and a*b >= largest*.84)
+        label = short_caption(printed_caption(words, window)) if read_label else ""
+        deferred.append((region, window, label, addresses.get(cell), broad, cell in lower_print))
+    crops = {i: window for i, (_, window, label, addr, broad, clipped) in enumerate(deferred)
+             if not label and (not addr or broad or clipped) and words}
+    captions = {}
+    if crops:
+        indices = list(crops)
+        captions = {indices[i]: short_caption(text) for i, text in
+                    read_cell_captions(image, ink, list(crops.values()), read_words).items()
+                    if 0 <= i < len(indices)}
+    for i, (region, _, label, address, broad, clipped) in enumerate(deferred):
+        name = label or captions.get(i)
+        if name:
+            pending.append((region, name))
+        elif clipped:
+            continue
+        elif broad:
+            body.append(TextFrame(region.name, "正文框", region, order=len(body)+1))
+        else:
+            pending.append((region, address))
+    pending = [entry for row in groups(pending, lambda entry: entry[0].y_mm, 1.0)
+               for entry in sorted(row, key=lambda entry: entry[0].x_mm)]
     if len(pending) > field_limit:
         ranked = sorted(range(len(pending)),
                         key=lambda i: pending[i][0].width_mm*pending[i][0].height_mm, reverse=True)
         pending = [pending[i] for i in sorted(ranked[:field_limit])]
-    captions = read_cell_captions(image, ink, [window for _, window in pending], read_words)
     frames = list(body)
-    for index, (region, _) in enumerate(pending):
+    for index, (region, name) in enumerate(pending):
         key = region.name
-        label = captions.get(index, "").strip(" _：:，,。")[:60] or f"字段 {index+1}"
+        label = name or f"字段 {index+1}"
         fields.append(NamedField(key, label, required=False))
         frames.append(TextFrame(key, label, region, role="field", field_id=key))
     return tuple(frames), tuple(fields)
@@ -240,10 +472,11 @@ def recognize(background, width, height, read_words, *, field_limit=64):
         if not rows or line[1] - rows[-1][0][1] > line[3] * 0.35:
             rows.append([])
         rows[-1].append(line)
-    for x, y, a, b in (line for row in rows for line in sorted(row)):
+    lines = [line for row in rows for line in sorted(row)]
+    labels = underline_captions(image, ink, lines, words, read_words)
+    for (x, y, a, b), label in zip(lines, labels, strict=True):
         if len(fields) >= field_limit:
             break
-        label = caption(words, x, y, b)
         if label.startswith(("□", "囗", "☐")):
             continue
         if not label and words:

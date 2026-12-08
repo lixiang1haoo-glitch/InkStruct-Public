@@ -1,5 +1,6 @@
 """Read-only capture inventory and checked offline handoff of sample bytes."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -60,6 +61,12 @@ class SampleRow:
     origin: tuple[str, str, str] | None
 
 
+@dataclass(frozen=True)
+class SampleGroup:
+    kind: str
+    writer: str
+
+
 def read_file(path):
     with path.open('rb') as stream:
         raw = stream.read(MAX_RECORD + 1)
@@ -115,6 +122,25 @@ def read_row(row):
             raise ValueError('原始样本与来源记录不符')
         return sample.value
     return value
+
+
+def delete_library_sample(catalog, row, choice):
+    from contextlib import nullcontext
+    from .capture_management import managed_task_lock
+    from .resource_delete import delete_resource, owned_path
+
+    root = catalog.task_root(row.kind)
+    target = owned_path(row.path, root / "samples")
+    entry = next((entry for entry in catalog.tasks() if entry["kind"] == row.kind and entry["task"]
+                  and entry["task"].task_id == row.task and entry["task"].writer_id == row.writer), None)
+    guard = managed_task_lock(entry["path"]) if entry else nullcontext()
+    with guard:
+        read_row(row)
+        legacy = root / "legacy" / row.writer
+        optional = (legacy / f"{row.sample_id}.npy", legacy / row.sample_id, target.with_suffix(".raw"))
+        for path in [owned_path(path, root) for path in optional if path.exists()]:
+            delete_resource(path, root, choice)
+        delete_resource(target, root, choice)
 
 
 @dataclass(frozen=True)
@@ -294,6 +320,36 @@ class SampleLibrary:
     def __init__(self, catalog):
         self.catalog = catalog
         self.lock_path = catalog.lock_path
+
+    @catalog_write
+    def delete_group(self, group, choice):
+        from handwriting_collector.tasks import TaskRepository
+
+        from .capture_management import managed_task_lock
+        from .resource_delete import delete_resource, owned_path
+        from .symbol_revisions import finish_replacements, recover_revisions
+
+        if not valid_writer(group.writer):
+            raise ValueError('样本组的书写者 ID 无效')
+        root = self.catalog.task_root(group.kind)
+        samples = root / 'samples' / group.writer
+        if not owned_path(samples, root).is_dir():
+            raise ValueError('样本组已不在库中')
+        tasks = [entry['path'] for entry in self.catalog.tasks()
+                 if entry['kind'] == group.kind and entry['task'] and entry['task'].writer_id == group.writer]
+        with ExitStack() as locks:
+            for path in tasks:
+                locks.enter_context(managed_task_lock(path))
+            repository = TaskRepository(root)
+            for path in tasks:
+                task = repository.load(path)
+                recover_revisions(root, task)
+                finish_replacements(root, task)
+            legacy = root / 'legacy' / group.writer
+            # Keep the canonical samples available if compatibility-file removal fails.
+            if legacy.exists() or legacy.is_symlink() or legacy.is_junction():
+                delete_resource(legacy, root, choice)
+            delete_resource(samples, root, choice)
 
     def review(self, bundle, writer):
         writers = self.catalog.writers()

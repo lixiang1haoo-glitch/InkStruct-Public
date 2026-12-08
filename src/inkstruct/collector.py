@@ -262,8 +262,8 @@ def main(argv: list[str] | None = None, *, create_only=False, workspace=None, da
                 input_mode = widget.input_mode_picker = QtWidgets.QComboBox()
                 input_mode.setObjectName("captureInputMode")
                 input_mode.setAccessibleName("录制输入")
-                input_mode.setToolTip("触屏和鼠标 / 串流录制笔迹与时间，不采集压感。")
-                for label, mode in (("数位笔", "tablet"), ("触屏", "finger"), ("鼠标 / 串流", "mouse")):
+                input_mode.setToolTip("数位笔和兼容数位板共用笔输入。触屏和鼠标 / 串流录制笔迹与时间，不采集压感。")
+                for label, mode in (("数位笔 / 数位板", "tablet"), ("触屏", "finger"), ("鼠标 / 串流", "mouse")):
                     input_mode.addItem(label, mode)
                 input_label = QtWidgets.QLabel("录制输入")
                 input_label.setBuddy(input_mode)

@@ -230,9 +230,26 @@ class ModelStore:
             for name in (f.name, f.name + ".part"):
                 (root / name).unlink(missing_ok=True)
 
-    def remove(self):
+    def remove(self, *, choice=None):
         with self.lock():
-            self.discard_at(self.root)
+            root = self.root
+            if choice is None:  # Existing programmatic cleanup removes only managed files.
+                self.discard_at(root)
+                return
+            from ..resource_delete import delete_resource
+
+            known = {"ready.json", "runtime", *(f.name for f in FILES), *(f.name + ".part" for f in FILES)}
+            if any(p.name not in known or p.is_symlink() or p.is_junction() for p in root.iterdir()):
+                raise ValueError("模型目录含其他文件，请先移出这些文件")
+            archive = root / "runtime.zip"
+            runtime = root / "runtime"
+            if runtime.is_dir() and any(runtime.iterdir()):
+                verify(archive, FILES[-1])
+                with ZipFile(archive) as pinned:
+                    names = set(pinned.namelist())
+                if any(p.name not in names or not p.is_file() or p.is_symlink() for p in runtime.iterdir()):
+                    raise ValueError("模型运行目录含其他文件，请先移出这些文件")
+            delete_resource(root, root.parent, choice)
 
     def migrate(self, parent, progress, stopped):
         with self.lock():

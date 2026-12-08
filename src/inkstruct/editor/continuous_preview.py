@@ -396,8 +396,10 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
             self._process.cancel(self._job.token)
 
     def event(self, event):
-        if event.type() == QtCore.QEvent.Type.ToolTip and self.position_markers:
-            hint = self.position_markers.tooltip(event.pos())
+        if event.type() == QtCore.QEvent.Type.ToolTip:
+            hint = self.position_markers.tooltip(event.pos()) if self.position_markers else ""
+            if not hint and self.field_at(event.pos()):
+                hint = "双击填写此字段"
             if hint:
                 QtWidgets.QToolTip.showText(event.globalPos(), hint, self)
                 return True
@@ -831,11 +833,20 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                     painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                     painter.drawRect(rect.adjusted(-2, -2, 2, 2))
             if painted and self.isEnabled() and self.field_regions:
-                for _, rect, empty in self.field_regions(index, page):
+                active_field = getattr(self, "active_field_id", None)
+                for field_id, rect, empty in self.field_regions(index, page):
+                    if active_field:
+                        painter.save()
+                        selected = field_id == active_field
+                        painter.setPen(QtGui.QPen(QtGui.QColor("#2563eb" if selected else "#94a3b8"), 2 if selected else 1))
+                        painter.setBrush(QtGui.QColor(37, 99, 235, 36 if selected else 10))
+                        painter.drawRect(rect)
+                        painter.restore()
                     if empty and rect.height() >= 12 and rect.width() >= 44:
                         painter.save()
                         painter.setPen(QtGui.QColor("#425c73"))
-                        painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, "未填写")
+                        hint = "双击填写" if rect.width() >= painter.fontMetrics().horizontalAdvance("双击填写")+4 else "未填写"
+                        painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, hint)
                         painter.restore()
             if self.position_markers:
                 self.position_markers.paint(painter, index, page)
@@ -883,15 +894,20 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                     self.task_activated.emit(fragment)
                 return
 
+    def field_at(self, point):
+        if self.snapshot and self.isEnabled() and self.field_regions and not self._label_placement:
+            index = self.page_at(point.y())
+            for field_id, rect, _ in self.field_regions(index, self.page_rect(index)):
+                if rect.contains(point):
+                    return field_id
+        return None
+
     def mouseDoubleClickEvent(self, event):
-        if (self.snapshot and self.isEnabled() and self.field_regions
-                and event.button() == QtCore.Qt.MouseButton.LeftButton and not self._label_placement):
-            index = self.page_at(event.position().y())
-            page = self.page_rect(index)
-            for field_id, rect, _ in self.field_regions(index, page):
-                if rect.contains(event.position()):
-                    self.field_activated.emit(field_id)
-                    return
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            field_id = self.field_at(event.position())
+            if field_id:
+                self.field_activated.emit(field_id)
+                return
         super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):

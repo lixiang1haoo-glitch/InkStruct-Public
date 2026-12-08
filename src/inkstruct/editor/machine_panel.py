@@ -1600,7 +1600,8 @@ class MachinePanel(QtWidgets.QWidget):
         self.busy = kind
         if kind == "connect":
             args = (*args, self.control_profile.pen_drive, self.control_profile.control_evidence,
-                    bool(self.profile.datum and self.profile.datum.boot_mode == "moving"))
+                    bool(self.profile.datum and self.profile.datum.boot_mode == "moving"),
+                    self.profile.datum is None and self.profile.control_evidence is None)
         if hasattr(self.worker, "z_feed"):
             self.worker.z_feed = self.control_profile.writing_z_feed if self.control_profile else None
         if not self.worker.submit(kind, *args):

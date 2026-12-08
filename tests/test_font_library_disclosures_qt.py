@@ -28,7 +28,7 @@ def test_font_manager_small_window_and_conditional_actions(tmp_path):
     try:
         wait_for(app, lambda: library.use_button.isEnabled() and library.metadata_for(font))
         assert library.use_button.width() >= library.use_button.fontMetrics().horizontalAdvance(library.use_button.text()) + 26
-        assert not library.writer_filter.isVisible() and not library.default_button.isVisible()
+        assert not library.writer_filter.isVisible() and not library.more_button.menu().isVisible()
         assert library.import_button.menu().actions()[0].text() == '导入旧字体并携带压力与时间…'
         assert library.create_button.isVisible()
         library.filter_toggle.setFocus()
@@ -38,17 +38,20 @@ def test_font_manager_small_window_and_conditional_actions(tmp_path):
         library.details_tabs.setCurrentIndex(3)
         wait_for(app, lambda: library.file_verify.isVisible())
         assert 'font_id' in library.file_info.toPlainText() and '读取与验证' in library.file_info.toPlainText()
+        commands = library.more_button.menu()
+        shown = []
+        def dismiss_menu():
+            shown.append([action.text() for action in commands.actions()])
+            commands.hide()
+        commands.aboutToShow.connect(lambda: QtCore.QTimer.singleShot(0, dismiss_menu))
         library.more_button.setFocus()
         QtTest.QTest.keyClick(library.more_button, QtCore.Qt.Key_Space)
-        assert library.default_button.isVisible() and library.export_button.isEnabled()
-        assert library.verify_button.isEnabled() and library.convert_action.isEnabled()
+        assert shown and library.default_button.text() in shown[0]
+        assert library.export_button.isEnabled() and library.verify_button.isEnabled()
+        assert library.convert_action.isEnabled() and library.refresh_button in commands.actions()
         assert library.detail_scroll.verticalScrollBar().maximum() > 0
-        library.detail_scroll.ensureWidgetVisible(library.refresh_button)
-        assert library.detail_scroll.viewport().rect().intersects(
-            QtCore.QRect(library.refresh_button.mapTo(library.detail_scroll.viewport(), QtCore.QPoint()), library.refresh_button.size()))
         picked = []
         library.use_requested.connect(picked.append)
-        library.detail_scroll.ensureWidgetVisible(library.use_button)
         library.use_button.setFocus()
         QtTest.QTest.keyClick(library.use_button, QtCore.Qt.Key_Space)
         assert picked == [str(font)]

@@ -7,7 +7,7 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("coordinate_space", ["work", "machine"])
+@pytest.mark.parametrize("coordinate_space", ["work", "machine", "kenjoy"])
 def test_check_point_pen_and_reopened_page(tmp_path, coordinate_space):
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
     result = run([sys.executable, __file__, str(tmp_path), coordinate_space], env=env, capture_output=True, text=True, timeout=60)
@@ -29,11 +29,20 @@ def exercise(folder, coordinate_space):
     from inkstruct.plotter.grbl import ControlEvidence, PenDrive
     from test_plotter_machine import MachinePositionGrbl, SimulatedGrbl
 
-    machine_only = coordinate_space == "machine"
+    kenjoy = coordinate_space == "kenjoy"
+    machine_only = coordinate_space != "work"
+    coordinate_space = "machine" if machine_only else "work"
+    if kenjoy:
+        from inkstruct.plotter import grbl
+        from test_plotter_handshake_recovery import KenjoyConnectionReplay
+        grbl.KENJOY_STABLE_SECONDS = .05
     native_writer = sys.platform == "win32" and not machine_only
     park = (12., 18., 7.25) if machine_only else (0., 0., 0.)
     def controller():
-        device = MachinePositionGrbl() if machine_only else SimulatedGrbl()
+        if kenjoy:
+            device = KenjoyConnectionReplay()
+        else:
+            device = MachinePositionGrbl() if machine_only else SimulatedGrbl()
         device.position[:] = park
         device.xy_settings = ("$11=0.010", "$110=8000", "$111=8000", "$112=8000",
                               "$120=3000", "$121=3000", "$122=3000")
@@ -64,6 +73,8 @@ def exercise(folder, coordinate_space):
         p.link_button.click()
         wait(p)
         assert not p.needs_control_probe and p.device.coordinate_space == coordinate_space
+        if kenjoy:
+            assert mock.line_changes == 1 and mock.resets == 0
         p.confirm_physical_dock()
         wait(p)
         return p

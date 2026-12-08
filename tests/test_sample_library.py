@@ -7,7 +7,7 @@ import pytest
 
 from inkstruct.capture_management import CaptureCatalog
 from inkstruct.fonts.publication import review_selection
-from inkstruct.sample_library import SampleLibrary, export_bundle, inventory, open_bundle, open_source, read_row
+from inkstruct.sample_library import SampleGroup, SampleLibrary, export_bundle, inventory, open_bundle, open_source, read_row
 from inkstruct.samples import scan_samples
 from test_symbol_provider import specimen
 
@@ -45,6 +45,27 @@ def test_windows_busy_sample_directory(tmp_path, monkeypatch, failures):
         with pytest.raises(PermissionError):
             rename_sample_directory(source, destination)
         assert len(attempts) == 7 and source.exists() and not destination.exists()
+
+
+def test_group_recycle_failure_leaves_canonical_samples(tmp_path, monkeypatch):
+    from inkstruct import resource_delete
+
+    library = SampleLibrary(catalog(tmp_path, 'writer'))
+    sample = tmp_path / 'samples/writer/sample.json'
+    sample.write_bytes(b'sample')
+    legacy = tmp_path / 'legacy/writer'
+    legacy.mkdir(parents=True)
+    removed = []
+
+    def unavailable(path, root, choice):
+        removed.append((path, root, choice))
+        raise OSError('回收站不可用')
+
+    monkeypatch.setattr(resource_delete, 'delete_resource', unavailable)
+    with pytest.raises(OSError, match='回收站不可用'):
+        library.delete_group(SampleGroup('han', 'writer'), 'trash')
+    assert removed == [(legacy, tmp_path, 'trash')]
+    assert sample.read_bytes() == b'sample' and legacy.is_dir()
 
 
 def write(catalog, kind, writer, value):

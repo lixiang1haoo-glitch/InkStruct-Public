@@ -7,8 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.parametrize("startup_moves,machine_only", [(False, False), (True, False), (False, True)])
-def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves, machine_only, monkeypatch):
+@pytest.mark.parametrize("startup_moves,machine_only,kenjoy", [
+    (False, False, False), (True, False, False), (False, True, False), (False, True, True),
+])
+def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves, machine_only, kenjoy, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6 import QtCore, QtWidgets
     from inkstruct.editor.machine_devices import DeviceDialog
@@ -28,7 +30,12 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     port = SimpleNamespace(portName=lambda: "SIM", serialNumber=lambda: "wizard")
-    controller = MachinePositionGrbl() if machine_only else SimulatedGrbl()
+    if kenjoy:
+        from test_plotter_handshake_recovery import KenjoyConnectionReplay
+        controller = KenjoyConnectionReplay(needs_reset=True)
+        monkeypatch.setattr("inkstruct.plotter.grbl.KENJOY_STABLE_SECONDS", .05)
+    else:
+        controller = MachinePositionGrbl() if machine_only else SimulatedGrbl()
     controller.idle_delay = 42
     origin = (12., 18.)
     expected_dock = origin
@@ -230,6 +237,8 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         controller.run_reports = int(startup_moves)
         manager.link.click()
         wait()
+        if kenjoy:
+            assert controller.line_changes == controller.resets == 1
         no_trial()
         visit(commission)
         no_trial()

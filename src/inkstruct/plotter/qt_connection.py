@@ -44,6 +44,7 @@ class N1Serial:
         description = getattr(info, "description", lambda: "")()
         vendor = getattr(info, "vendorIdentifier", lambda: 0)()
         product = getattr(info, "productIdentifier", lambda: 0)()
+        self.supports_kenjoy_lines = (vendor, product) == (0x1A86, 0x7523)
         self.description = f"{description} · VID/PID {vendor:04X}/{product:04X}"
         self.port = QtSerialPort.QSerialPort(info)
         self.buffer = bytearray()
@@ -59,6 +60,12 @@ class N1Serial:
             if port.error() == port.SerialPortError.PermissionError:
                 raise OSError(f"串口 {name} 被占用或无访问权限。{port.errorString()}")
             raise OSError(f"无法打开串口 {name}。{port.errorString()}")
+
+    def set_kenjoy_lines(self):
+        if not self.port.setDataTerminalReady(True) or not self.port.setRequestToSend(True):
+            raise OSError(f"无法设置设备的 DTR／RTS 控制线。{self.port.errorString()}")
+        if self.trace:
+            self.trace.record("串口控制线", "已启用 DTR 和 RTS")
 
     def write(self, data):
         if self.port.write(data) != len(data):
@@ -311,7 +318,9 @@ class N1Worker(QtCore.QThread):
                         self.startup_anchor = None
                         self.startup_guarded = bool(len(args) > 4 and args[4])
                         fresh = link.connect(evidence, commissioning=managed, control=control,
-                                             confirm_stable=True, notice=self.handshake_notice.emit)
+                                             confirm_stable=True, notice=self.handshake_notice.emit,
+                                             new_port=not recovering,
+                                             allow_kenjoy_reset=bool(len(args) > 5 and args[5]))
                         if sys.platform == "win32" and not link.machine_coordinates:
                             from . import openink
                             link.motion_engine = openink

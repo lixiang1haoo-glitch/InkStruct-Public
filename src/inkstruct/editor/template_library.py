@@ -14,7 +14,6 @@ from ..resource_catalog import TemplateStore, workspace_for
 from ..ui_behavior import open_containing_folder
 from .template_manager import catalog_paths, description, perform_template_action
 from .template_viewport import FitSvgPreview
-from .wrapping import WrappingLayout
 
 
 def preview_layouts(template):
@@ -79,7 +78,8 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.recent = QtWidgets.QCheckBox('显示待入库的最近文件')
         self.history = QtWidgets.QCheckBox('显示历史修订')
         self.archived = QtWidgets.QCheckBox('显示已移出模板')
-        for field in (self.kind, self.recent, self.history, self.archived):
+        self.archived.hide()
+        for field in (self.kind, self.recent, self.history):
             filters.addWidget(field)
         self.filters_toggle = section(left, '筛选', filter_fields)
         self.list = QtWidgets.QListWidget()
@@ -96,20 +96,16 @@ class TemplateLibrary(QtWidgets.QWidget):
         detail = QtWidgets.QWidget()
         right = QtWidgets.QVBoxLayout(detail)
         right.setContentsMargins(12, 4, 6, 8)
-        title_row = QtWidgets.QHBoxLayout()
         self.summary = QtWidgets.QLabel()
         self.summary.setProperty('inkRole', 'sectionTitle')
         self.summary.setTextFormat(QtCore.Qt.PlainText)
         self.summary.setWordWrap(True)
-        title_row.addWidget(self.summary, 1)
+        right.addWidget(self.summary)
         self.use_button = QtWidgets.QPushButton('用于当前文档…')
         self.use_button.setProperty('inkRole', 'primary')
         self.use_button.clicked.connect(self.use)
         self.edit_button = QtWidgets.QPushButton('编辑模板…')
         self.edit_button.clicked.connect(self.edit)
-        title_row.addWidget(self.use_button)
-        title_row.addWidget(self.edit_button)
-        right.addLayout(title_row)
         self.page_meta = QtWidgets.QLabel()
         self.page_meta.setWordWrap(True)
         self.page_meta.setTextFormat(QtCore.Qt.PlainText)
@@ -151,25 +147,25 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.info.setMinimumHeight(112)
         self.info.setMaximumHeight(164)
         self.info_toggle = section(right, '版式与资源详情', self.info)
-        more = QtWidgets.QWidget()
-        actions = WrappingLayout(more)
-        def action(label, callback):
-            button = QtWidgets.QPushButton(label)
-            button.clicked.connect(callback)
-            actions.addWidget(button)
-            return button
-        self.default_button = action('设为新文档默认', self.set_default)
-        self.folder_action = action('打开模板所在文件夹', self.open_template_folder)
-        self.export_button = action('导出 JSON…', self.export)
-        self.copy_button = action('另存为新模板…', self.copy_template)
-        self.managed_actions = (
-            action('导入为所选模板的新修订…', self.load_revision),
-            action('修改库内显示名称…', self.rename),
-            action('移出模板库 / 恢复', self.archive),
-        )
-        action('从其他位置导入模板…', self.load)
-        self.migrate_action = action('迁移旧版式为新模板…', self.migrate)
-        self.more_button = section(right, '更多操作', more)
+        from ..resource_commands import ResourceCommandBar, bind_resource_menu
+
+        commands = ResourceCommandBar('模板库操作')
+        commands.add_widget(self.use_button)
+        commands.add_widget(self.edit_button)
+        rename = commands.add_icon('重命名模板…', 'rename', self.rename, view=self.list, shortcut='F2')
+        delete = commands.add_icon('删除模板…', 'remove', self.delete_template, view=self.list, shortcut='Delete')
+        self.default_button = commands.menu_action('设为新文档默认', self.set_default)
+        self.folder_action = commands.menu_action('打开模板所在文件夹', self.open_template_folder)
+        self.export_button = commands.menu_action('导出 JSON…', self.export)
+        self.copy_button = commands.menu_action('另存为新模板…', self.copy_template)
+        revision = commands.menu_action('导入为所选模板的新修订…', self.load_revision)
+        self.managed_actions = (revision, rename, delete)
+        self.migrate_action = commands.menu_action('迁移旧版式为新模板…', self.migrate)
+        self.more_button = commands.add_more()
+        commands.add_stretch()
+        col.addWidget(commands)
+        bind_resource_menu(self.list, rename, delete, self.default_button, self.export_button,
+                           self.copy_button, revision, self.migrate_action, self.folder_action)
         self.error = QtWidgets.QLabel()
         self.error.setWordWrap(True)
         self.error.setTextFormat(QtCore.Qt.PlainText)
@@ -183,7 +179,6 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.kind.currentIndexChanged.connect(self.filter)
         self.recent.toggled.connect(self.refresh)
         self.history.toggled.connect(self.refresh)
-        self.archived.toggled.connect(self.refresh)
         self.list.currentItemChanged.connect(self.describe)
         self.list.itemDoubleClicked.connect(lambda *_: self.show_details())
         self.layouts.currentIndexChanged.connect(self.show_layout)
@@ -431,11 +426,6 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.preview_stack.setVisible(bool(data))
         self.info_toggle.setVisible(bool(data))
         self.info.setVisible(bool(data) and self.info_toggle.isChecked())
-        self.more_button.setVisible(bool(data))
-        if not data:
-            self.more_button.setChecked(False)
-        for button in (self.use_button, self.edit_button):
-            button.setVisible(bool(data))
         allowed = self.template is not None and not (data and data['managed'] and data['managed']['archived'])
         for button in (self.use_button, self.edit_button, self.default_button):
             button.setEnabled(allowed)
@@ -447,7 +437,7 @@ class TemplateLibrary(QtWidgets.QWidget):
             button.setEnabled(has_layout)
         for action in self.managed_actions:
             action.setEnabled(bool(data and data['managed']))
-        self.managed_actions[0].setEnabled(has_layout and bool(data['managed']))
+        self.managed_actions[0].setEnabled(has_layout and bool(data and data['managed']))
         self.migrate_action.setEnabled(self.template is not None and not isinstance(self.template, FlowTemplate))
 
     def show_layout(self, *_):
@@ -630,13 +620,28 @@ class TemplateLibrary(QtWidgets.QWidget):
     def rename(self):
         data = self.selected()
         if data and data['managed']:
-            name, ok = QtWidgets.QInputDialog.getText(self, '修改库内显示名称', '不改变模板文件、字段身份或旧文档', text=data['managed']['name'])
-            if ok:
-                self.guard(lambda: self.store.update(data['managed']['id'], name=name.strip()))
-                self.refresh()
+            self.guard(lambda: self.request_template_rename(data['managed'], self))
 
-    def archive(self):
+    def request_template_rename(self, entry, parent):
+        name, ok = QtWidgets.QInputDialog.getText(parent, '重命名模板', '库内显示名称', text=entry['name'])
+        name = name.strip()
+        if not ok or not name or name == entry['name']:
+            return None
+        try:
+            self.store.update(entry['id'], name=name)
+        except StopIteration as error:
+            raise ValueError('模板已不在库中，请刷新后再试') from error
+        self.refresh()
+        return name
+
+    def delete_template(self):
         data = self.selected()
-        if data and data['managed']:
-            self.guard(lambda: self.store.update(data['managed']['id'], archived=not data['managed']['archived']))
+        if not data or not data["managed"]:
+            return
+        from ..resource_delete import delete_choice
+
+        entry = data["managed"]
+        choice = delete_choice(self, entry["name"], "删除模板库里的副本。外部原稿和已保存文档中的模板保持可用。")
+        if choice:
+            self.guard(lambda: self.store.delete(entry["id"], choice))
             self.refresh()

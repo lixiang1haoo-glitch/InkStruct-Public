@@ -149,7 +149,7 @@ class SourceToolbar(QtWidgets.QWidget):
     def refresh_selection(self):
         enabled = bool(self.field_definitions()) and not self.editor.isReadOnly() and not self.editor.composing
         self.fields.setEnabled(enabled)
-        self.fields.setToolTip("按名称填写当前文档的字段"
+        self.fields.setToolTip("按名称选择字段，或在页面预览中双击要填写的区域"
                                if enabled else "当前模板没有可填写的 Markdown 字段")
         try:
             selection = self.selection()
@@ -186,6 +186,56 @@ class SourceToolbar(QtWidgets.QWidget):
     def open_fields(self, field_id=None):
         if self.fields.isEnabled() and not self.editor.composing:
             self.window.template_content_panel.edit(field_id=field_id)
+
+    def open_inline_field(self, field_id):
+        w = self.window
+        if not self.fields.isEnabled() or self.editor.composing:
+            return
+        current = getattr(self, "inline_field_form", None)
+        if current is not None:
+            if current.source_field_id == field_id or current.configuration() != current.original:
+                current.focus_field(current.source_field_id)
+                return
+            current.reject()
+        from .template_field_form import FieldFormDialog
+
+        view = w.workspace_views
+        if view.mode != "split":
+            view.set_mode("split", persist=False)
+        session, revision, template = w.source_session, w.source_session.revision, w.flow.template
+        form = FieldFormDialog(template, session.source, view.source_pane, only=field_id)
+        form.setWindowFlags(QtCore.Qt.WindowType.Widget)
+        form.setMaximumHeight(235)
+        form.source_button.hide()
+        layout = view.source_pane.layout()
+        layout.insertWidget(layout.indexOf(self.editor), form)
+        self.inline_field_form = form
+        w.canvas.active_field_id = field_id
+
+        def finish(result):
+            self.inline_field_form = None
+            w.canvas.active_field_id = None
+            form.hide()
+            try:
+                if result != QtWidgets.QDialog.DialogCode.Accepted:
+                    return
+                if w.source_session is not session or session.revision != revision or w.flow.template is not template:
+                    w.status.setText("文档已变化，请重新选择字段后再填写。")
+                    return
+                if session.apply_preserving(form.configuration()):
+                    w.template_content_panel.source_edited()
+                    w._display_session()
+                    w.mark_dirty()
+                    w.schedule_layout()
+            finally:
+                layout.removeWidget(form)
+                form.deleteLater()
+                w.canvas.update()
+
+        form.finished.connect(finish)
+        form.show()
+        form.focus_field(field_id)
+        w.canvas.update()
 
     def paste_source(self):
         self.window.workspace_views.focus_source()

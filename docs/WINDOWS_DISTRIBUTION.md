@@ -4,7 +4,7 @@ Windows 版提供安装程序、免安装 ZIP 和对应源码。应用源码、�
 
 ## 构建产物和验证
 
-- 0.1.224 Windows 测试版安装包 `InkStruct-0.1.224-Windows-x64-Installer.exe` 和免安装包 `InkStruct-0.1.224-Windows-x64.zip` 用于实测仅回报机器坐标的 GRBL 写字机连接、初始化、试走和书写。
+- 0.1.230 Windows 测试版安装包 `InkStruct-0.1.230-Windows-x64-Installer.exe` 和免安装包 `InkStruct-0.1.230-Windows-x64.zip` 用于验收设置中样本组的重命名、按类删除和选择状态刷新。
 - 0.1.214 为 Windows 正式版。免安装包 `InkStruct-0.1.214-Windows-x64.zip` 解压后运行 `InkStruct.exe`。安装程序 `InkStruct-0.1.214-Windows-x64-Installer.exe` 默认安装到当前用户的程序目录，补齐字体库中的参考字体。完成时可选桌面快捷方式和开始菜单，默认只勾选桌面。
 - 更新后，写字机的所有 XY 移动共用「运动速度」。已有设备沿用保存的书写速度，新建设备默认 5000 mm/min。[写字机使用说明](USER_GUIDE.md#书写与限位提示)
 

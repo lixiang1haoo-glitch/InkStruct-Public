@@ -86,7 +86,7 @@ for mode in ("light", "dark"):
         assert option.icon.isNull() == (path != old)
         assert option.decorationSize == QtCore.QSize(17, 17)
 
-library.default_button.click()
+library.default_button.trigger()
 wait_until(lambda: library.job is None)
 assert GlobalDefaultsStore().load()[0].run == str(other)
 assert row(other).data(DEFAULT_FONT_ROLE) and not row(old).data(DEFAULT_FONT_ROLE)

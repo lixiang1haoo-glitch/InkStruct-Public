@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from threading import Event
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from .recommended_capture import CUMULATIVE_PREFIX, recording_stages, remaining_entries, stage_key, stage_size
 from .ui_behavior import compact_field
@@ -287,6 +287,8 @@ class RecommendedTaskDialog(QtWidgets.QDialog):
 
 
 class TaskListDialog(QtWidgets.QDialog):
+    change_requested = QtCore.Signal(object, str)
+
     def __init__(self, catalog, parent=None):
         super().__init__(parent)
         self.catalog, self.result_action = catalog, None
@@ -294,34 +296,48 @@ class TaskListDialog(QtWidgets.QDialog):
         self.setObjectName('capture_task_list')
         self.resize(920, 570)
         layout = QtWidgets.QVBoxLayout(self)
+        from .resource_commands import ResourceCommandBar, bind_resource_menu
+
         self.search = QtWidgets.QLineEdit()
-        self.search.setPlaceholderText('搜索任务名称、书写者或任务 ID；包含已完成、已取消及损坏任务')
-        layout.addWidget(self.search)
+        self.search.setAccessibleName('搜索采集任务')
+        self.search.setPlaceholderText('搜索任务、书写者或 ID')
+        self.search.setClearButtonEnabled(True)
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setProperty("inkDataTable", True)
+        self.tree.setAccessibleName('采集任务')
         self.tree.setHeaderLabels(['任务', '类别', '书写者', '状态', '已保存 / 总份数'])
+        commands = ResourceCommandBar('采集任务操作')
+        self.actions = {}
+        self.open_button = QtWidgets.QPushButton('继续采集')
+        self.open_button.setAutoDefault(False)
+        self.open_button.setProperty('inkRole', 'primary')
+        self.open_button.clicked.connect(lambda: self.choose('open'))
+        commands.add_widget(self.open_button)
+        self.actions['open'] = self.open_button
+        self.actions['rename'] = commands.add_icon('重命名任务…', 'rename', lambda: self.choose('rename'),
+                                                   view=self.tree, shortcut='F2')
+        self.actions['delete'] = commands.add_icon('删除任务…', 'remove', lambda: self.choose('delete'),
+                                                   view=self.tree, shortcut='Delete')
+        for action, title in [('copy', '复制未录部分…'), ('cancel', '取消任务…'), ('restore', '恢复任务')]:
+            self.actions[action] = commands.menu_action(title, lambda checked=False, a=action: self.choose(a))
+        self.details_action = commands.menu_action('任务详情…', self.show_task_details)
+        self.more_button = commands.add_more()
+        commands.add_widget(self.search, 1)
+        layout.addWidget(commands)
         layout.addWidget(self.tree, 1)
-        self.info = QtWidgets.QLabel('关闭或取消任务均不删除已有样本。双击可打开；已取消任务需明确恢复。')
+        self.info = QtWidgets.QLabel()
+        self.info.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.info.setWordWrap(True)
         layout.addWidget(self.info)
-        row = QtWidgets.QHBoxLayout()
-        self.actions = {}
-        for action, title in [('open', '打开 / 继续'), ('restore', '恢复任务'), ('cancel', '取消任务…'), ('archive', '归档')]:
-            button = QtWidgets.QPushButton(title)
-            button.clicked.connect(lambda _, a=action: self.choose(a))
-            self.actions[action] = button
-            row.addWidget(button)
-        close = QtWidgets.QPushButton('关闭')
-        close.clicked.connect(self.reject)
-        row.addWidget(close)
-        layout.addLayout(row)
-        secondary = QtWidgets.QHBoxLayout()
-        for action, title in [('rename', '修改任务名称…'), ('copy', '复制未录部分…')]:
-            button = QtWidgets.QPushButton(title)
-            button.clicked.connect(lambda _, a=action: self.choose(a))
-            self.actions[action] = button
-            secondary.addWidget(button)
-        layout.addLayout(secondary)
+        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        close.button(QtWidgets.QDialogButtonBox.StandardButton.Close).setText('关闭')
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
+        self.open_menu_action = QtGui.QAction(self.open_button.text(), self)
+        self.open_menu_action.triggered.connect(lambda: self.choose('open'))
+        bind_resource_menu(self.tree, self.open_menu_action,
+                           *(self.actions[key] for key in ('rename', 'delete', 'copy', 'cancel', 'restore')),
+                           self.details_action)
         self.search.textChanged.connect(self.filter_items)
         self.tree.itemSelectionChanged.connect(self.selection_changed)
         self.tree.itemDoubleClicked.connect(lambda *_: self.choose('open'))
@@ -337,7 +353,11 @@ class TaskListDialog(QtWidgets.QDialog):
                 f'{task.completed_count} / {len(task.items)}' if task else '—'])
             item.setData(0, QtCore.Qt.UserRole, entry)
             self.tree.addTopLevelItem(item)
-        self.tree.resizeColumnToContents(0)
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        for column in range(1, self.tree.columnCount()):
+            header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         self.selection_changed()
 
     def filter_items(self, text):
@@ -345,20 +365,69 @@ class TaskListDialog(QtWidgets.QDialog):
             item = self.tree.topLevelItem(i)
             entry = item.data(0, QtCore.Qt.UserRole)
             item.setHidden(text.casefold() not in (' '.join(item.text(c) for c in range(5)) + str(entry['path'])).casefold())
+        self.selection_changed()
+
+    def selected_entry(self):
+        item = self.tree.currentItem()
+        if item is not None and item.isSelected() and not item.isHidden():
+            return item.data(0, QtCore.Qt.UserRole)
+        return None
 
     def selection_changed(self):
-        items = self.tree.selectedItems()
-        entry = items[0].data(0, QtCore.Qt.UserRole) if items else None
-        for action, button in self.actions.items():
-            button.setEnabled(bool(entry and entry['task'] and (action != 'open' or entry['state'] not in ('cancelled', 'archived'))))
-        if entry:
-            self.info.setText(str(entry['path']) + ('\n需要修复，原文件未修改：' + entry['error'] if entry['error'] else '\n取消只停止剩余任务，已有样本和进度保留。'))
+        entry = self.selected_entry()
+        task = entry['task'] if entry else None
+        inactive = bool(task and entry['state'] in ('cancelled', 'archived'))
+        title = '打开任务' if task and task.is_complete else '继续采集'
+        self.open_button.setText(title)
+        self.open_menu_action.setText(title)
+        self.open_button.setEnabled(bool(task and not inactive))
+        self.open_menu_action.setEnabled(self.open_button.isEnabled())
+        for action in ('rename', 'delete'):
+            self.actions[action].setEnabled(bool(task))
+        self.actions['copy'].setEnabled(bool(task and not task.is_complete))
+        self.actions['cancel'].setVisible(bool(task and not inactive and not task.is_complete))
+        self.actions['restore'].setVisible(inactive)
+        self.details_action.setEnabled(entry is not None)
+        self.more_button.setEnabled(entry is not None)
+        error = entry['error'] if entry else ''
+        self.info.setText('需要修复，原文件未修改：' + error if error else '')
+        self.info.setVisible(bool(error))
+
+    def show_task_details(self):
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        dialog = QtWidgets.QMessageBox(self)
+        dialog.setWindowTitle('任务详情')
+        dialog.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        dialog.setText(entry['task'].name if entry['task'] else entry['path'].parent.name)
+        dialog.setInformativeText(str(entry['path']))
+        dialog.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        dialog.exec()
 
     def choose(self, action):
-        items = self.tree.selectedItems()
-        if items and self.actions[action].isEnabled():
-            self.result_action = items[0].data(0, QtCore.Qt.UserRole), action
+        entry = self.selected_entry()
+        control = self.actions[action]
+        if entry is None or not control.isEnabled() or not control.isVisible():
+            return
+        if action in ('rename', 'delete'):
+            self.change_requested.emit(entry, action)
+        else:
+            self.result_action = entry, action
             self.accept()
+
+    def update_task_row(self, entry, task):
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            if item.data(0, QtCore.Qt.UserRole)['path'] != entry['path']:
+                continue
+            if task is None:
+                self.tree.takeTopLevelItem(index)
+            else:
+                item.setText(0, task.name)
+                item.setData(0, QtCore.Qt.UserRole, dict(entry, task=task))
+            break
+        self.filter_items(self.search.text())
 
 
 class CaptureLifecycleMixin:
@@ -397,6 +466,7 @@ class CaptureLifecycleMixin:
         QtWidgets.QMessageBox.warning(self, '采集操作未完成', str(error) + '\n原任务和样本保留；可在任务列表查看数据路径。')
 
     def set_task(self, task):
+        self._replacement = None
         if getattr(self, '_capture_catalog', None):
             root = self._capture_catalog.task_root(self._capture_kind)
             self._managed_root = root
@@ -429,6 +499,7 @@ class CaptureLifecycleMixin:
                 self.capture_workspace.refresh()
 
     def _close_task(self):
+        self._replacement = None
         self.task = None
         self._managed_root, self._managed_stamp = None, None
         if hasattr(self, '_task_root'):
@@ -542,8 +613,9 @@ class CaptureLifecycleMixin:
             if not self.task or self._managed_root is None:
                 yield
                 return
-            path = self._managed_root / 'tasks' / self.task.task_id / '.capture.lock'
-            lock = QtCore.QLockFile(str(path))
+            from .capture_management import managed_task_lock_path
+            path = self._managed_root / 'tasks' / self.task.task_id / 'state.json'
+            lock = QtCore.QLockFile(str(managed_task_lock_path(path)))
             if not lock.tryLock(0):
                 raise ValueError('另一窗口正在保存此任务，请稍后重试')
             try:
@@ -551,7 +623,7 @@ class CaptureLifecycleMixin:
                 state = self._capture_catalog.read()['tasks'].get(self._capture_kind + ':' + self.task.task_id, 'active')
                 if state != 'active':
                     raise ValueError('此任务已暂停、取消或归档，请在任务列表恢复或重新打开')
-                if expected is not None and task_hash(path.parent / 'state.json') != expected:
+                if expected is not None and task_hash(path) != expected:
                     raise ValueError('任务已被其他窗口修改，请重新打开；当前笔迹保留')
                 yield
             finally:
@@ -568,13 +640,21 @@ class CaptureLifecycleMixin:
             with self.task_lock():
                 if self.task and not self.canvas.pen_down:
                     check_capture_paths(self._managed_root, self.task.writer_id)
-                    super().save_current()
+                    if getattr(self, "_replacement", None):
+                        self.save_replacement()
+                    else:
+                        super().save_current()
         except (OSError, ValueError) as error:
             self._capture_error(error)
         finally:
             self._capture_saving = False
 
     def skip_current(self):
+        if getattr(self, "_replacement", None):
+            slot = self._replacement[1][0]
+            if self._can_switch() and self._replacement and slot == self._replacement[1][0]:
+                self.next_replacement()
+            return
         if not getattr(self, '_capture_catalog', None):
             return super().skip_current()
         if self._can_switch():
@@ -686,7 +766,7 @@ class CaptureLifecycleMixin:
             state = catalog.read()['tasks'].get(f'{self._capture_kind}:{task.task_id}', 'paused')
             if (entry['root'] != catalog.task_root(self._capture_kind)
                     or state not in ('active', 'paused') or stamp != task_hash(path)):
-                raise ValueError('任务已变化，请刷新任务列表后重试')
+                raise ValueError('任务已变化，请重新打开任务列表')
             if recovered:
                 TaskRepository(entry['root']).save(task)
             if self.task and self.task.task_id != task.task_id:
@@ -696,28 +776,29 @@ class CaptureLifecycleMixin:
     def task_list(self):
         try:
             dialog = TaskListDialog(self._capture_catalog, self)
-            if dialog.exec() != QtWidgets.QDialog.Accepted:
+            dialog.change_requested.connect(lambda entry, action: self.change_list_task(dialog, entry, action))
+            try:
+                result = dialog.exec()
+                decision = dialog.result_action
+            finally:
+                dialog.deleteLater()
+            if result != QtWidgets.QDialog.Accepted:
                 return
-            entry, action = dialog.result_action
+            entry, action = decision
             target = self._capture_window.single_widget if entry['kind'] == 'han' else self._capture_window.symbol_widget
             if action == 'open':
                 target.capture_workspace.resume(entry)
-            elif action in ('rename', 'copy'):
+            elif action == 'copy':
                 self.edit_task(entry, action, target)
             elif action == 'restore':
                 self._capture_catalog.set_state(entry['kind'], entry['task'].task_id, 'paused')
                 target.capture_workspace.resume(entry)
-            else:
+            elif action == 'cancel':
                 if target.task and target.task.task_id == entry['task'].task_id:
-                    if action == 'cancel':
-                        target.cancel_task()
-                    else:
-                        target.pause_task()
-                        if target.task is None:
-                            self._capture_catalog.set_state(entry['kind'], entry['task'].task_id, 'archived')
-                elif action != 'cancel' or QtWidgets.QMessageBox.question(self, '取消任务', '停止剩余采集并保留样本，可恢复？',
+                    target.cancel_task()
+                elif QtWidgets.QMessageBox.question(self, '取消任务', '停止剩余采集并保留样本，可恢复？',
                     QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No) == QtWidgets.QMessageBox.Yes:
-                    self._capture_catalog.set_state(entry['kind'], entry['task'].task_id, 'cancelled' if action == 'cancel' else 'archived')
+                    self._capture_catalog.set_state(entry['kind'], entry['task'].task_id, 'cancelled')
         except (OSError, ValueError) as error:
             self._capture_error(error)
 
@@ -725,6 +806,63 @@ class CaptureLifecycleMixin:
             for widget in (self._capture_window.single_widget, self._capture_window.symbol_widget):
                 widget.capture_workspace.recent_key = None
                 widget.refresh()
+
+    def change_list_task(self, dialog, entry, action):
+        target = self._capture_window.single_widget if entry['kind'] == 'han' else self._capture_window.symbol_widget
+        title = '重命名任务' if action == 'rename' else '删除任务'
+        try:
+            if action == 'rename':
+                if task := target.rename_managed_task(entry, dialog):
+                    dialog.update_task_row(entry, task)
+            elif target.delete_managed_task(entry, dialog):
+                dialog.update_task_row(entry, None)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            QtWidgets.QMessageBox.warning(dialog, title, str(error))
+
+    def rename_managed_task(self, entry, parent):
+        from handwriting_collector.tasks import TaskRepository
+
+        original = entry['task']
+        name, ok = QtWidgets.QInputDialog.getText(parent, '重命名任务', '新名称：', text=original.name)
+        name = name.strip()
+        if not ok or not name or name == original.name:
+            return None
+        path = entry['path']
+        repository = TaskRepository(entry['root'])
+        with managed_task_lock(path):
+            task = repository.load(path)
+            if task.to_dict() != original.to_dict():
+                raise ValueError('任务已变化，请重新打开任务列表')
+            task.name = name
+            repository.save(task)
+            if self.task and self.task.task_id == task.task_id:
+                # Keep the live task and any unfinished ink on its canvas.
+                self.task.name = name
+                self._managed_stamp = task_hash(path)
+        self.capture_workspace.recent_key = None
+        self.refresh()
+        return task
+
+    def delete_managed_task(self, entry, parent):
+        from handwriting_collector.tasks import TaskRepository
+
+        from .resource_delete import delete_choice, delete_resource
+
+        task = entry['task']
+        if self.task and self.task.task_id == task.task_id:
+            raise ValueError('请先暂停正在打开的采集任务')
+        choice = delete_choice(parent, task.name, '删除任务和进度。已保存的样本仍保留在样本库中。')
+        if not choice:
+            return False
+        path = entry['path']
+        with managed_task_lock(path):
+            current = TaskRepository(entry['root']).load(path)
+            if current.to_dict() != task.to_dict():
+                raise ValueError('任务已变化，请刷新任务列表后重试')
+            delete_resource(path.parent, entry['root'] / 'tasks', choice)
+        self.capture_workspace.recent_key = None
+        self.refresh()
+        return True
 
     def edit_task(self, entry, action, target):
         import json
@@ -735,26 +873,7 @@ class CaptureLifecycleMixin:
         from .symbol_tasks import CUSTOM_PREFIXES, source_configuration
         repository = TaskRepository(entry['root'])
         if action == 'rename':
-            name, ok = QtWidgets.QInputDialog.getText(self, '修改任务名称', '新名称：', text=entry['task'].name)
-            if not ok or not name.strip():
-                return
-            lock = QtCore.QLockFile(str(entry['path'].parent / '.capture.lock'))
-            if not lock.tryLock(0):
-                raise ValueError('任务正在其他窗口保存，请稍后重试')
-            try:
-                task = repository.load(entry['path'])
-                if task.to_dict() != entry['task'].to_dict():
-                    raise ValueError('任务已变化，请重新打开任务列表')
-                task.name = name.strip()
-                repository.save(task)
-                if target.task and target.task.task_id == task.task_id:
-                    # Do not clear an unsaved canvas while only renaming a task.
-                    target.task.name = task.name
-                    target._managed_stamp = task_hash(entry['path'])
-                    target.refresh()
-            finally:
-                lock.unlock()
-            return
+            return target.rename_managed_task(entry, self)
         pending = [i for i in entry['task'].items if i.status != 'completed']
         if not pending:
             raise ValueError('该任务没有未录份次；已完成样本可通过重录入口处理')
@@ -800,21 +919,70 @@ class CaptureLifecycleMixin:
         repository.save(task)
         QtWidgets.QMessageBox.information(self, '新任务已创建', '原任务不变；请在任务列表选择新任务后继续采集。')
 
+    def start_replacement(self, ids):
+        original = self._replacement[0] if getattr(self, "_replacement", None) else self.task
+        if not original:
+            raise ValueError("请先打开采集任务")
+        positions = [i for i, item in enumerate(original.items)
+                     if item.item_id in ids and item.status == "completed"]
+        if not positions:
+            raise ValueError("所选样本已变化，请刷新任务后重试")
+        self._replacement = original, positions
+        self.show_replacement()
+
+    def show_replacement(self):
+        original, positions = self._replacement
+        clone = type(original).from_dict(original.to_dict())
+        clone.cursor = positions[0]
+        clone.items[clone.cursor].status = "pending"
+        self.task = clone
+        self.canvas.clear()
+        if hasattr(self, "variant_note"):
+            self.variant_note.clear()
+        self.task_help.setText(f"正在重录「{clone.items[clone.cursor].character}」 · 剩余 {len(positions)} 份 · 保存后替换原样本")
+        self.refresh()
+
+    def next_replacement(self):
+        original, positions = self._replacement
+        positions.pop(0)
+        if positions:
+            self.show_replacement()
+        else:
+            self.task = original
+            self._replacement = None
+            self.canvas.clear()
+            self.task_help.clear()
+            self.refresh()
+
+    def save_replacement(self):
+        if not self.canvas.trajectory.point_count:
+            return
+        if self._capture_kind == "han":
+            check = self._stroke_check()
+            if not check or (not check.matches and (not self.connected_mode.isChecked() or check.expected is None)):
+                raise ValueError(check.message if check else "无法核对笔画数量")
+        if not self.boundary_guard.allow_save():
+            return
+        from .symbol_revisions import replace_completed
+
+        original, positions = self._replacement
+        root, _, storage = self._task_dependencies()
+        replace_completed(root, original, original.items[positions[0]], storage, self.canvas)
+        self.next_replacement()
+
     def review_saved(self):
         if not self.task or not self.task.completed_count:
             return
         from .symbol_review_dialog import SymbolReviewDialog
-        from .symbol_revisions import requeue_completed
-        dialog = SymbolReviewDialog(self.task, self._task_dependencies()[0], self)
-        if dialog.exec() == QtWidgets.QDialog.Accepted and self._can_switch():
-            try:
-                with self.task_lock():
-                    root, repository, _ = self._task_dependencies()
-                    requeue_completed(root, self.task, repository, dialog.selected_ids())
-                self.canvas.clear()
-                self.refresh()
-            except (OSError, ValueError) as error:
-                self._capture_error(error)
+        original = self._replacement[0] if getattr(self, "_replacement", None) else self.task
+        dialog = SymbolReviewDialog(original, self._task_dependencies()[0], self, replace_in_place=True)
+        try:
+            if dialog.exec() == QtWidgets.QDialog.Accepted and self._can_switch():
+                self.start_replacement(dialog.selected_ids())
+        except (OSError, ValueError) as error:
+            self._capture_error(error)
+        finally:
+            dialog.deleteLater()
 
 
 def install_capture_management(window, root):

@@ -142,7 +142,7 @@ class FontManagement:
         self.show_history = QtWidgets.QCheckBox('历史版本')
         self.show_archived = QtWidgets.QCheckBox('已移出')
         filters.addWidget(self.show_history)
-        filters.addWidget(self.show_archived)
+        self.show_archived.hide()
         self.filter_toggle = section(side, "筛选", filter_panel)
         self.library_count = QtWidgets.QLabel()
         self.library_count.setObjectName('font_library_count')
@@ -168,10 +168,7 @@ class FontManagement:
         self.font_meta.setObjectName('font_selected_meta')
         self.font_meta.setTextFormat(QtCore.Qt.PlainText)
         self.font_meta.setWordWrap(True)
-        title_row = QtWidgets.QHBoxLayout()
-        title_row.addWidget(self.font_title, 1)
-        title_row.addWidget(self.use_button)
-        header_col.addLayout(title_row)
+        header_col.addWidget(self.font_title)
         header_col.addWidget(self.font_meta)
         right_col.addWidget(self.font_header)
         self.detail_stack = QtWidgets.QStackedWidget()
@@ -348,32 +345,32 @@ class FontManagement:
         self.character_list.itemClicked.connect(self.choose_character)
         self.character_list.itemActivated.connect(self.choose_character)
         self.list.itemActivated.connect(lambda *_: self.show_details())
-        management = QtWidgets.QWidget()
-        controls = QtWidgets.QGridLayout(management)
-        controls.setContentsMargins(4, 0, 0, 0)
-        self.more_button = section(right_col, '更多操作', management)
-        self.default_button = QtWidgets.QPushButton('设为新文档默认')
+        from ..resource_commands import ResourceCommandBar, bind_resource_menu
+
+        commands = ResourceCommandBar('字体库操作')
+        commands.add_widget(self.use_button)
+        self.rename_action = commands.add_icon('重命名字体…', 'rename', self.rename_font,
+                                               view=self.list, shortcut='F2')
+        self.archive_action = commands.add_icon('删除字体…', 'remove', self.delete_font,
+                                                view=self.list, shortcut='Delete')
+        self.default_button = commands.menu_action('设为新文档默认', self.default_font)
         self.default_button.setToolTip('只改变以后新建文档的默认字体。')
-        self.export_button = QtWidgets.QPushButton('导出字体包…')
-        self.verify_button = QtWidgets.QPushButton('完整验证')
-        self.convert_action = QtWidgets.QPushButton('转换并保留原包…')
-        self.folder_action = QtWidgets.QPushButton('打开字体包所在文件夹')
-        self.rename_action = QtWidgets.QPushButton('修改库内显示名称…')
-        self.archive_action = QtWidgets.QPushButton('移出字体库 / 恢复')
-        self.refresh_button = QtWidgets.QPushButton('刷新资源列表')
-        actions = ((self.default_button, self.default_font), (self.export_button, self.export_user),
-                   (self.verify_button, self.verify), (self.convert_action, lambda: self.convert_installed(self.selected())),
-                   (self.folder_action, self.open_font_folder), (self.rename_action, self.rename_font),
-                   (self.archive_action, self.archive_font), (self.refresh_button, self.retry_font_reads))
-        for index, (button, action) in enumerate(actions):
-            button.clicked.connect(action)
-            controls.addWidget(button, index // 2, index % 2)
+        self.export_button = commands.menu_action('导出字体包…', self.export_user)
+        self.verify_button = commands.menu_action('完整验证', self.verify)
+        self.convert_action = commands.menu_action('转换并保留原包…', lambda: self.convert_installed(self.selected()))
+        self.folder_action = commands.menu_action('打开字体包所在文件夹', self.open_font_folder)
+        self.refresh_button = commands.menu_action('刷新资源列表', self.retry_font_reads)
+        self.more_button = commands.add_more()
+        commands.add_stretch()
+        layout.insertWidget(1, commands)
+        bind_resource_menu(self.list, self.rename_action, self.archive_action, self.default_button,
+                           self.export_button, self.verify_button, self.convert_action, self.folder_action)
         self.selection_buttons.extend((self.default_button, self.export_button, self.verify_button))
 
-        order = [self.import_button, self.create_button, self.search, self.filter_toggle, self.writer_filter,
-                 self.show_history, self.show_archived, self.list, self.use_button, self.details_tabs,
-                 self.preview_mode, self.edit_preview_button, self.preview_text, self.preview_details_button,
-                 self.more_button, *(button for button, _ in actions)]
+        order = [self.import_button, self.create_button, self.use_button, *commands.icon_buttons, self.more_button,
+                 self.search, self.filter_toggle, self.writer_filter, self.show_history, self.show_archived, self.list,
+                 self.details_tabs, self.preview_mode, self.edit_preview_button, self.preview_text,
+                 self.preview_details_button]
         for first, second in pairwise(order):
             QtWidgets.QWidget.setTabOrder(first, second)
 
@@ -494,7 +491,7 @@ class FontManagement:
             path = Path(item.data(QtCore.Qt.UserRole))
             data = self.catalog.get(path.name, {})
             summary = self.metadata_for(path)
-            if summary and not data.get('archived'):
+            if summary:
                 key = summary['manifest']['font_id']
                 stamp = path.stat().st_mtime_ns
                 if key not in newest or stamp > newest[key][0]:
@@ -512,7 +509,7 @@ class FontManagement:
             owner = summary['manifest']['writer_alias'] if summary else ''
             item.setHidden(needle not in hay.casefold() or (writer and writer != owner)
                            or (historical and not self.show_history.isChecked() and not is_default)
-                           or (data.get('archived', False) and not self.show_archived.isChecked()))
+                           )
         selected = self.list.currentItem()
         if selected and selected.isHidden():
             self.list.setCurrentRow(next((i for i in range(self.list.count()) if not self.list.item(i).isHidden()), -1))
@@ -696,7 +693,7 @@ class FontManagement:
             self.version_list.clear()
             for name, entry in self.catalog.items():
                 other = entry.get('summary', {}).get('manifest', {})
-                if other.get('font_id') == manifest['font_id'] and not entry.get('archived'):
+                if other.get('font_id') == manifest['font_id'] and (self.root / name).is_file():
                     item = QtWidgets.QListWidgetItem((entry.get('alias') or other['name'])+' · 内容版本 '+other['font_version'])
                     item.setData(QtCore.Qt.UserRole, str(self.root/name))
                     self.version_list.addItem(item)
@@ -719,25 +716,43 @@ class FontManagement:
                 self.list.setCurrentRow(i)
                 break
 
-    def change_metadata(self, **changes):
-        path = self.selected()
+    def change_metadata(self, *, path=None, **changes):
+        if path is None:
+            path = self.selected()
         self.management.update(path.name, **changes)
-        self.catalog.setdefault(path.name, {}).update(changes)
         self.refresh()
+
+    def request_font_rename(self, path, name, parent):
+        if self.job or self.review_job:
+            raise ValueError('请等待字体操作完成')
+        text, ok = QtWidgets.QInputDialog.getText(parent, '重命名字体', '库内显示名称', text=name)
+        text = text.strip()
+        if not ok or not text or text == name:
+            return None
+        self.change_metadata(path=path, alias=text)
+        return text
 
     def rename_font(self):
         try:
             path = self.selected()
-            text, ok = QtWidgets.QInputDialog.getText(self, '库内显示名称', '不修改字体包或冻结身份', text=self.catalog.get(path.name, {}).get('alias', ''))
-            if ok and text.strip():
-                self.change_metadata(alias=text.strip())
+            self.request_font_rename(path, self.font_title.text() or path.stem, self)
         except (OSError, ValueError) as error:
             self.failed(str(error))
 
-    def archive_font(self):
+    def delete_font(self):
+        from ..resource_delete import delete_choice, delete_resource
         try:
+            if self.job or self.review_job:
+                raise ValueError("请等待字体操作完成")
             path = self.selected()
-            self.change_metadata(archived=not self.catalog.get(path.name, {}).get('archived', False))
+            if not path:
+                return
+            name = self.catalog.get(path.name, {}).get("alias") or self.font_title.text() or path.name
+            choice = delete_choice(self, name, "删除库内字体包。已保存文档保留已内嵌的字形；以后新增字符可能需要重新选字体。")
+            if choice:
+                self.clear_font_details()
+                delete_resource(path, self.root, choice)
+                self.refresh()
         except (OSError, ValueError) as error:
             self.failed(str(error))
 

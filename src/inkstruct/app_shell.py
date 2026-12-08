@@ -16,6 +16,7 @@ _PATHS = {
     'ccw': '<path d="M5 9a8 8 0 1 1 0 6M5 3v6h6"/>',
     'add': '<path d="M12 5v14M5 12h14"/>',
     'group': '<path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5"/><rect x="9" y="9" width="6" height="6"/>',
+    'rename': '<path d="M3 5h6v14H3zM15 5h6v14h-6M12 3v18M10 3h4m-4 18h4"/>',
     'remove': '<path d="M5 6h14M9 6V4h6v2m2 0-1 13H8L7 6m3 3v7m4-7v7"/>',
     'more': '<circle cx="5" cy="12" r=".6"/><circle cx="12" cy="12" r=".6"/><circle cx="19" cy="12" r=".6"/>',
     'drawing': '<path d="M3 17c4-9 4 6 8-1s4-4 6-5m-6-2 6-6 4 4-6 6-5 1z"/>',
@@ -64,10 +65,11 @@ def _on_accent(accent):
 class PaletteIcon(QtCore.QObject):
     """Keep a button icon in the same palette as its label."""
 
-    def __init__(self, button, name, *, action=None):
+    def __init__(self, button, name, *, action=None, dim_disabled=False):
         super().__init__(button)
         self.name = name
         self.action = action
+        self.dim_disabled = dim_disabled
         self.color = None
         button.installEventFilter(self)
         if button.property("inkRole") == "navigation":
@@ -77,7 +79,8 @@ class PaletteIcon(QtCore.QObject):
     def refresh(self):
         button = self.parent()
         palette = button.palette()
-        group = QtGui.QPalette.ColorGroup.Active
+        group = (QtGui.QPalette.ColorGroup.Disabled if self.dim_disabled and not button.isEnabled()
+                 else QtGui.QPalette.ColorGroup.Active)
         color = palette.color(group, QtGui.QPalette.ColorRole.ButtonText).name()
         if (button.property("inkRole") == "navigation" and button.isChecked()
                 and QtWidgets.QApplication.instance().property("inkstructDesktopStyle") == "windows11"):
@@ -88,7 +91,9 @@ class PaletteIcon(QtCore.QObject):
             target.setIcon(line_icon(self.name, color))
 
     def eventFilter(self, watched, event):
-        if event.type() in (QtCore.QEvent.Type.PaletteChange, QtCore.QEvent.Type.Polish):
+        kind = event.type()
+        if (kind in (QtCore.QEvent.Type.PaletteChange, QtCore.QEvent.Type.Polish)
+                or (self.dim_disabled and kind == QtCore.QEvent.Type.EnabledChange)):
             self.refresh()
         return False
 

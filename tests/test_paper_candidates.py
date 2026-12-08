@@ -149,6 +149,47 @@ def test_boxed_fields_without_large_body_and_field_limit():
     assert len(limited) == len(declared) == 3
 
 
+def test_grade_headers_name_cells_with_separate_row_labels_and_merged_score_header():
+    from inkstruct.document.form_recognition import scoring_labels, table_groups
+
+    # The wide printed-description column separates these three row-label
+    # boxes structurally from the adjacent A/B/C-and-score grid.
+    row_labels = [(50, y, 30, 56) for y in (110, 170, 230)]
+    headings = [(x, 50, 46, 28) for x in (200, 250, 300)]
+    score = (350, 35, 46, 71)
+    blanks = [(x, y, 46, 56) for y in (110, 170, 230) for x in (200, 250, 300, 350)]
+    cells = row_labels + headings + [score] + blanks
+    words = [("A", 218, 60, 10, 10), ("B", 268, 60, 10, 10), ("C", 318, 60, 10, 10),
+             ("得分", 363, 59, 20, 12), ("目标", 54, 128, 20, 12),
+             ("目标2", 54, 188, 20, 12), ("目标3", 54, 248, 20, 12)]
+    names = scoring_labels(table_groups(cells, 8), cells, blanks, words, 8)
+    assert len(names) == len(blanks)
+    assert names[(250, 110, 46, 56)] == "目标 1 · B 档"
+    assert names[(350, 230, 46, 56)] == "目标 3 · 得分"
+
+
+def test_large_report_sections_with_own_captions_are_independent_fields():
+    from inkstruct.document.form_recognition import recognize
+
+    image = Image.new("RGB", (800, 1120), "white")
+    pen = ImageDraw.Draw(image)
+    pen.rectangle((80, 120, 710, 1010), outline="black", width=3)
+    pen.line((205, 120, 205, 1010), fill="black", width=3)
+    pen.line((80, 450, 710, 450), fill="black", width=3)
+    pen.line((80, 800, 710, 800), fill="black", width=3)
+    for y in (250, 620, 890):
+        pen.rectangle((115, y, 175, y+20), fill="black")
+
+    background = pack_reference_image(image.convert("RGBA"))
+    words = [("实验方案", 115, 250, 60, 20), ("实验步骤", 115, 620, 60, 20),
+             ("实验结论", 115, 890, 60, 20)]
+    frames, fields = recognize(background, 210, 297, lambda _: words)
+    assert [field.label for field in fields] == ["实验方案", "实验步骤", "实验结论"]
+    assert all(frame.role == "field" for frame in frames)
+    assert [frame.field_id for frame in frames] == [field.field_id for field in fields]
+    PageLayout("report", "report", frames)
+
+
 def test_rule_with_near_edge_margin_guide_is_lined_paper():
     image = Image.new("RGB", (800, 1120), "white")
     pen = ImageDraw.Draw(image)

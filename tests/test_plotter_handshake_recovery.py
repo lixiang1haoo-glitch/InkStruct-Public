@@ -34,6 +34,115 @@ class LateWelcome(SimulatedGrbl):
         return f"<{state}|MPos:11,22,33|FS:0,0|WCO:1,2,3>"
 
 
+class KenjoyConnectionReplay(MachinePositionGrbl):
+    supports_kenjoy_lines = True
+
+    def __init__(self, *, needs_reset=False, stays_unstable=False):
+        super().__init__()
+        self.needs_reset = needs_reset
+        self.stays_unstable = stays_unstable
+        self.line_changes = 0
+        self.resets = 0
+        self.events = []
+
+    def set_kenjoy_lines(self):
+        self.events.append("DTR/RTS")
+        self.line_changes += 1
+        # The line transition can leave startup output in the serial buffer.
+        self.responses.extend([WELCOME, "ok"])
+
+    def write_line(self, data):
+        self.events.append(data)
+        if data == b"$$\n" and (self.stays_unstable or (self.needs_reset and not self.resets)):
+            self.commands.append(data)
+            # A welcome from the next boot invalidates an incomplete reply.
+            self.responses.extend(["$1=25", WELCOME])
+            return
+        if data == b"\x18":
+            self.resets += 1
+        super().write_line(data)
+
+
+@pytest.fixture
+def quick_kenjoy(monkeypatch):
+    monkeypatch.setattr(grbl, "KENJOY_STABLE_SECONDS", .05)
+    monkeypatch.setattr(grbl, "KENJOY_QUERY_TIMEOUT", .3)
+
+
+@pytest.mark.parametrize("needs_reset", [False, True])
+def test_kenjoy_prefers_read_only_and_falls_back_once_on_first_open(quick_kenjoy, needs_reset):
+    serial = KenjoyConnectionReplay(needs_reset=needs_reset)
+    serial.responses.extend([WELCOME, WELCOME])
+    link = GrblLink(serial)
+    state = link.connect(commissioning=True, confirm_stable=True, allow_kenjoy_reset=True)
+    assert state.reference == ("machine", None) and link.stable_on_connect and not serial.closed
+    assert serial.line_changes == 1 and serial.resets == int(needs_reset)
+    assert serial.events.index(b"$I\n") < serial.events.index("DTR/RTS") < serial.events.index(b"$$\n")
+    if needs_reset:
+        before = serial.events[:serial.events.index(b"\x18")]
+        assert before.count(b"$$\n") == 2 and before[-2:] == [b"?", b"?"]
+        assert serial.commands[serial.commands.index(b"\x18") + 1] == b"$$\n"
+    assert set(serial.commands) <= READ_ONLY | {b"\x18"} and serial.motion == []
+
+
+@pytest.mark.parametrize("new_port,established", [(False, False), (True, True)])
+def test_kenjoy_recovery_and_calibrated_profiles_do_not_reset(quick_kenjoy, new_port, established):
+    serial = KenjoyConnectionReplay(needs_reset=True)
+    link = GrblLink(serial)
+    evidence = ControlEvidence(serial.firmware, 1., 1., link.drive, "machine") if established else None
+    with pytest.raises(MachineError, match="连续启动"):
+        link.connect(evidence, commissioning=True, new_port=new_port, allow_kenjoy_reset=True)
+    assert serial.line_changes == int(new_port) and serial.resets == 0 and not serial.closed
+
+
+def test_kenjoy_persistent_restart_after_reset_fails_without_a_second_reset(quick_kenjoy):
+    serial = KenjoyConnectionReplay(stays_unstable=True)
+    with pytest.raises(MachineError, match="初次握手后仍未稳定"):
+        GrblLink(serial).connect(commissioning=True, allow_kenjoy_reset=True)
+    assert serial.resets == 1 and set(serial.commands) <= READ_ONLY | {b"\x18"} and not serial.closed
+
+
+@pytest.mark.parametrize("report", ["<Jog|MPos:0,0,0>", "ALARM:1"])
+def test_kenjoy_does_not_reset_with_queued_motion_or_alarm(quick_kenjoy, report):
+    serial = KenjoyConnectionReplay(needs_reset=True)
+
+    def pending_report(data):
+        if data == b"?" and serial.commands.count(b"?") == 4:
+            serial.responses.append(report)
+
+    serial.on_write = pending_report
+    with pytest.raises(MachineError, match="尚未稳定|ALARM:1"):
+        GrblLink(serial).connect(commissioning=True, allow_kenjoy_reset=True)
+    assert serial.resets == 0 and set(serial.commands) <= READ_ONLY and not serial.closed
+
+
+def test_kenjoy_startup_during_idle_verification_retries_before_reset(quick_kenjoy):
+    serial = KenjoyConnectionReplay()
+    idle_checks = 0
+
+    def inject_during_second_poll(data):
+        nonlocal idle_checks
+        if data == b"$$\n":
+            idle_checks = 0
+        if data == b"?" and b"$$\n" in serial.commands and not serial.resets:
+            idle_checks += 1
+            if idle_checks == 2 and serial.commands.count(b"$$\n") <= 2:
+                serial.responses.appendleft(WELCOME)
+
+    serial.on_write = inject_during_second_poll
+    assert GrblLink(serial).connect(commissioning=True, allow_kenjoy_reset=True).coordinate_space == "machine"
+    assert serial.resets == 1 and serial.commands.count(b"$$\n") == 3
+
+
+def test_ch340_with_a_different_firmware_keeps_normal_control_lines(quick_kenjoy, monkeypatch):
+    monkeypatch.setattr(grbl, "WCO_WAIT_SECONDS", .05)
+    serial = KenjoyConnectionReplay()
+    serial.firmware = "[VER:1.1h:]"
+    assert GrblLink(serial).connect(allow_kenjoy_reset=True).coordinate_space == "machine"
+    assert serial.line_changes == serial.resets == 0
+    assert set(serial.commands) <= READ_ONLY
+
+
 def test_late_welcome_after_six_idle_reports_recovers_in_one_open_port():
     serial = LateWelcome()
     trace, messages = CommunicationLog(), []

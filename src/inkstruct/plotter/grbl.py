@@ -27,6 +27,10 @@ STATUS_INTERVAL = .04
 ENDPOINT_POLL = .008
 WCO_WAIT_SECONDS = 3.
 CONNECT_TIMEOUT = 50.
+KENJOY_FIRMWARE = "[VER:1.1f.20240527:]"
+# The reported COM6 startup messages were roughly two seconds apart.
+KENJOY_STABLE_SECONDS = 2.25
+KENJOY_QUERY_TIMEOUT = 1.2
 
 
 class MachineError(RuntimeError):
@@ -40,6 +44,10 @@ class _HandshakeReset(MachineError):
 
 
 class StatusTimeout(MachineError):
+    pass
+
+
+class CommandTimeout(MachineError):
     pass
 
 
@@ -342,6 +350,9 @@ class GrblLink:
         self.status_at = 0.0
         self.preview_observer = None
         self.saw_reset = False
+        self.welcome_count = 0
+        self.kenjoy_lines_set = False
+        self.kenjoy_reset_sent = False
         self.startup_motion_seen = False
         self.observing_startup = False
         self._connection_deadline = None
@@ -384,7 +395,7 @@ class GrblLink:
             raise MachineError(f"连接超时：{self._connection_stage}。")
         return remaining
 
-    def pump(self, timeout=.05, *, local_hold=False):
+    def pump(self, timeout=.05, *, local_hold=False, draining_handshake=False):
         line = self.serial.readline(min(timeout, self._remaining_connection_time()))
         if not line:
             return
@@ -435,13 +446,16 @@ class GrblLink:
         elif line.startswith("Grbl"):
             repeated = self.saw_reset
             self.saw_reset = True
+            self.welcome_count += 1
             if self._connection_deadline is not None:
                 if self.trace:
                     self.trace.record("握手启动提示", f"阶段={self._connection_stage} · "
                                       f"已有状态={self.last_status is not None} · "
                                       f"已有工作坐标={bool(self.last_status and self.last_status.position is not None)} · "
                                       f"已有偏置={self.native_offset is not None} · 重复={repeated} · {line}")
-                if self.last_status is not None or repeated:
+                if draining_handshake:
+                    self.discard_handshake_epoch()
+                elif self.last_status is not None or repeated:
                     raise _HandshakeReset(repeated)
             elif self.last_status is not None:
                 raise MachineError("设备已复位，请重新核对工作坐标。")
@@ -449,6 +463,7 @@ class GrblLink:
             self.responses.append(line)
         else:
             raise MachineError("设备返回了过多的未确认响应。")
+        return True
 
     def page_stop_requested(self, control):
         return self.machine_coordinates and control.park_on_stop and control.stop_requested.is_set()
@@ -527,10 +542,10 @@ class GrblLink:
             self.pump()
         raise StatusTimeout("设备未返回状态。")
 
-    def command(self, command: str, control=None):
+    def command(self, command: str, control=None, *, timeout=15):
         self.checkpoint(control)
         self.send(command + "\n")
-        end = self.motion_time() + 15
+        end = self.motion_time() + timeout
         lines = []
         while self.motion_time() < end:
             # A page stop during a stationary manual Z adjustment must consume
@@ -544,7 +559,7 @@ class GrblLink:
                 lines.append(line)
             else:
                 self.pump()
-        raise MachineError(f"设备未确认 {command}。")
+        raise CommandTimeout(f"设备未确认 {command}。")
 
     def startup_idle(self, status, control=None, *, timeout=15.):
         deadline = monotonic() + timeout
@@ -591,29 +606,19 @@ class GrblLink:
         return self.require_idle(control)
 
     def connect(self, evidence=None, *, commissioning=False, control=None,
-                confirm_stable=False, notice=lambda _text: None):
+                confirm_stable=False, notice=lambda _text: None, new_port=True, allow_kenjoy_reset=False):
         initial_connection = self.last_status is None and not self.motion_active
         self._connection_deadline = monotonic() + CONNECT_TIMEOUT
-        self.observing_startup = commissioning
+        self.observing_startup = commissioning or allow_kenjoy_reset
         try:
             for attempt in (1, 2):
                 try:
                     return self._connect_attempt(evidence, commissioning, control, confirm_stable,
-                                                 notice, attempt)
+                                                 notice, attempt, new_port, allow_kenjoy_reset)
                 except _HandshakeReset as error:
                     if not initial_connection:
                         raise
-                    # Discard the previous controller epoch before polling again.
-                    self.responses.clear()
-                    self.native_status = self.native_offset = self.last_status = None
-                    self.status_at = 0.
-                    self.mm_per_report_unit = None
-                    self.referenced_idle_xy = None
-                    self.stable_on_connect = False
-                    self.firmware_report = ""
-                    self.packet_bytes = 120
-                    self.control_verified = False
-                    self.machine_coordinates = False
+                    self.discard_handshake_epoch()
                     if error.repeated:
                         raise MachineError("连接期间再次收到设备启动提示，请等待设备稳定后重新读取状态。") from error
         except (MachineError, OSError) as error:
@@ -624,15 +629,137 @@ class GrblLink:
             self.observing_startup = False
             self._connection_deadline = None
 
+    def discard_handshake_epoch(self):
+        self.responses.clear()
+        self.native_status = self.native_offset = self.last_status = None
+        self.status_at = 0.
+        self.mm_per_report_unit = None
+        self.referenced_idle_xy = None
+        self.stable_on_connect = False
+        self.firmware_report = ""
+        self.packet_bytes = 120
+        self.control_verified = False
+        self.machine_coordinates = False
+
     def _report_connection_stage(self, stage, notice, attempt):
         self._connection_stage = stage
         if self.trace:
             self.trace.record("握手阶段", f"第 {attempt} 轮 · {stage}")
         notice(stage + "…")
 
-    def _connect_attempt(self, evidence, commissioning, control, confirm_stable, notice, attempt):
+    def drain_handshake_input(self, control):
+        # Consume a queued burst without accepting it as a reply to the next
+        # command. Alarms and invalid reports still go through pump.
+        deadline = monotonic() + .35
+        while monotonic() < deadline:
+            self.checkpoint(control)
+            if not self.pump(.06, draining_handshake=True):
+                break
+        self.discard_handshake_epoch()
+
+    def identify_kenjoy(self, control, notice, attempt):
+        self._report_connection_stage("正在核对兼容设备的固件信息（$I）", notice, attempt)
+        for _ in range(2):
+            self.drain_handshake_input(control)
+            try:
+                identity = self.command("$I", control, timeout=KENJOY_QUERY_TIMEOUT)
+            except (_HandshakeReset, CommandTimeout):
+                continue
+            except CommandRejected:
+                return False
+            if any(line.startswith("[VER:") for line in identity):
+                return KENJOY_FIRMWARE in identity
+        return False
+
+    @staticmethod
+    def report_unit(settings, *, allow_missing):
+        lines = [line for line in settings if re.match(r"^\$13\s*=", line)]
+        unit = (re.fullmatch(r"\$13\s*=\s*([01])(?:\.0+)?\s*(?:\([^()]*\))?", lines[0])
+                if len(lines) == 1 else None)
+        if unit is None and (lines or not allow_missing):
+            raise MachineError("无法确认 Grbl 的 $13 回报单位。需要 0（毫米）或 1（英寸）。")
+        return unit[1] if unit else None
+
+    def kenjoy_idle_position(self, control):
+        state = self.status(control, timeout=.8)
+        position = state.machine_position or state.position
+        if state.state != "Idle" or position is None:
+            raise MachineError("设备尚未停稳或没有返回有效坐标，请核对设备状态。")
+        return position
+
+    def read_kenjoy_settings(self, control, notice, attempt):
+        self.drain_handshake_input(control)
+        self._report_connection_stage("正在读取设备设置（$$）", notice, attempt)
+        settings = self.command("$$", control, timeout=KENJOY_QUERY_TIMEOUT)
+        if not settings:
+            raise CommandTimeout("设备未返回本轮设置。")
+        unit = self.report_unit(settings, allow_missing=False)
+        identity = self.command("$I", control, timeout=KENJOY_QUERY_TIMEOUT)
+        if KENJOY_FIRMWARE not in identity:
+            raise MachineError("当前握手未确认同一设备的固件身份。")
+        scale = 25.4 if unit == "1" else 1.
+        self._report_connection_stage("正在核对设备静止读数", notice, attempt)
+        position = self.kenjoy_idle_position(control)
+        deadline = monotonic() + KENJOY_STABLE_SECONDS
+        # Check for a spontaneous restart across a full observed banner interval.
+        while monotonic() < deadline:
+            sleep(min(.15, max(0., deadline - monotonic())))
+            if math.dist(position, self.kenjoy_idle_position(control)) * scale > STATIONARY_TOLERANCE_MM:
+                raise MachineError("设备坐标尚未稳定，请等设备停稳后重新读取状态。")
+        return settings, identity
+
+    def connect_kenjoy(self, control, notice, attempt, new_port, allow_reset):
+        if new_port and not self.kenjoy_lines_set:
+            self._report_connection_stage("正在设置兼容设备的串口控制线", notice, attempt)
+            self.kenjoy_idle_position(control)
+            self.serial.set_kenjoy_lines()
+            self.kenjoy_lines_set = True
+        for _ in range(2):
+            try:
+                return self.read_kenjoy_settings(control, notice, attempt)
+            except (_HandshakeReset, CommandTimeout, StatusTimeout) as error:
+                if self.trace:
+                    self.trace.record("兼容设备握手", f"只读验证未完成：{error}")
+        if not allow_reset or self.kenjoy_reset_sent or self.startup_motion_seen:
+            raise MachineError("设备连续启动或未返回完整握手，请等设备稳定后重新读取状态。")
+
+        self._report_connection_stage("正在核对初次连接的设备状态", notice, attempt)
+        try:
+            self.drain_handshake_input(control)
+            position = self.kenjoy_idle_position(control)
+            sleep(.08)
+            fresh = self.kenjoy_idle_position(control)
+            # Check for a queued motion or alarm report behind the second reply.
+            until = monotonic() + .05
+            while monotonic() < until and self.pump(.02):
+                self.checkpoint(control)
+            latest = self.last_status
+            if (self.startup_motion_seen or latest.state != "Idle"
+                    or fresh != (latest.machine_position or latest.position)
+                    or math.dist(position, fresh) * 25.4 > STATIONARY_TOLERANCE_MM):
+                raise MachineError("设备尚未稳定，无法完成初次连接。")
+
+            self._report_connection_stage("正在完成兼容设备的初次握手", notice, attempt)
+            generation = self.welcome_count
+            self.checkpoint(control)
+            self.kenjoy_reset_sent = True
+            self.send("\x18")
+            deadline = monotonic() + KENJOY_QUERY_TIMEOUT
+            while self.welcome_count == generation and monotonic() < deadline:
+                self.checkpoint(control)
+                self.pump(.05, draining_handshake=True)
+            if self.welcome_count == generation:
+                raise MachineError("设备没有返回初次握手所需的启动提示。")
+            return self.read_kenjoy_settings(control, notice, attempt)
+        except (_HandshakeReset, CommandTimeout, StatusTimeout) as error:
+            raise MachineError("设备初次握手后仍未稳定，请重新读取设备状态。") from error
+
+    def _connect_attempt(self, evidence, commissioning, control, confirm_stable, notice, attempt,
+                         new_port, allow_kenjoy_reset):
         stage = "串口已打开，正在识别 GRBL" if attempt == 1 else "检测到设备启动提示，正在通过原串口重新识别 GRBL"
         self._report_connection_stage(stage, notice, attempt)
+        if attempt == 1 and getattr(self.serial, "supports_kenjoy_lines", False):
+            self.drain_handshake_input(control)
         try:
             state = self.status(control)
         except StatusTimeout as error:
@@ -641,7 +768,15 @@ class GrblLink:
             state = self.startup_idle(state, control)
         if state.state != "Idle":
             raise MachineError(f"设备报告 {state.state}，请在设备侧检查并恢复到 Idle 后重新连接。")
-        if state.position is None:
+        negotiated = None
+        if (state.position is None and state.machine_position is not None
+                and getattr(self.serial, "supports_kenjoy_lines", False)):
+            if self.identify_kenjoy(control, notice, attempt):
+                negotiated = self.connect_kenjoy(control, notice, attempt, new_port,
+                                                 new_port and allow_kenjoy_reset and evidence is None)
+            elif self.last_status is not None and self.last_status.position is not None:
+                state = self.last_status
+        if negotiated is None and state.position is None:
             self._report_connection_stage("设备有回包，正在读取工作坐标与偏置", notice, attempt)
             grace = WCO_WAIT_SECONDS if state.machine_position is not None else 5.
             deadline = monotonic() + grace
@@ -656,11 +791,13 @@ class GrblLink:
             raise MachineError("设备有回包，但尚未取得可核对的坐标。")
         if state.state != "Idle":
             raise MachineError(f"设备报告 {state.state}，请在设备侧检查并恢复到 Idle 后重新读取状态。")
-        # CX-Elite can send a startup acknowledgement before the first status.
-        # No line command has been sent on this connection yet.
-        self.responses.clear()
-        self._report_connection_stage("正在读取设备设置（$$）", notice, attempt)
-        settings = self.command("$$", control)
+        if negotiated is None:
+            # Some controllers send a startup acknowledgement before the first status.
+            self.responses.clear()
+            self._report_connection_stage("正在读取设备设置（$$）", notice, attempt)
+            settings, identity = self.command("$$", control), None
+        else:
+            settings, identity = negotiated
         from .motion_timing import MotionLimits
         self.timing_limits = MotionLimits.from_grbl(settings)
         self.reported_idle_delay = self.step_idle_delay(settings)
@@ -675,17 +812,14 @@ class GrblLink:
             len(rates) == 2 and all(math.isfinite(rate) and rate >= 60 for rate in rates)
         ) else None
         # CX-Elite appends the setting description after the numeric value.
-        unit_settings = [line for line in settings if re.match(r"^\$13\s*=", line)]
-        unit = (re.fullmatch(r"\$13\s*=\s*([01])(?:\.0+)?\s*(?:\([^()]*\))?", unit_settings[0])
-                if len(unit_settings) == 1 else None)
-        if unit is None and (unit_settings or not commissioning):
-            raise MachineError("无法确认 Grbl 的 $13 回报单位。需要 0（毫米）或 1（英寸）。")
-        self.declared_scale = (25.4 if unit[1] == "1" else 1.0) if unit else None
+        unit = self.report_unit(settings, allow_missing=commissioning)
+        self.declared_scale = (25.4 if unit == "1" else 1.0) if unit is not None else None
         self.mm_per_report_unit = self.declared_scale or 1.
         if self.trace:
-            self.trace.record("回报单位", f"$13={unit[1]} · 每单位 {self.mm_per_report_unit:g} mm" if unit else "未声明，等待实测")
-        self._report_connection_stage("正在读取固件信息（$I）", notice, attempt)
-        identity = self.command("$I", control)
+            self.trace.record("回报单位", f"$13={unit} · 每单位 {self.mm_per_report_unit:g} mm" if unit is not None else "未声明，等待实测")
+        if identity is None:
+            self._report_connection_stage("正在读取固件信息（$I）", notice, attempt)
+            identity = self.command("$I", control)
         self.firmware_report = next((line for line in identity if line.startswith("[VER:")), "")
         for line in identity:
             capacity = re.fullmatch(r"\[OPT:[^,]*,\d+,(\d+)\]", line)

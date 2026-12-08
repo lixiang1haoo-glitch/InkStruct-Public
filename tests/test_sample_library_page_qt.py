@@ -81,7 +81,7 @@ def test_capture_shortcut_and_sample_page_exchange(tmp_path):
         assert page.variants.count() == 2 and page.preview.value['sample_id'] == 'one'
         page.variants.setCurrentRow(1)
         assert page.preview.value['sample_id'] == 'two'
-        page.refresh_button.click()
+        page.refresh_button.trigger()
         assert_loading()
         wait(lambda: page.job is None)
         assert page.detail_panel.isVisible() and page.preview.value['sample_id'] == 'two'
@@ -138,7 +138,7 @@ def test_capture_shortcut_and_sample_page_exchange(tmp_path):
         QtTest.QTest.mouseClick(page.table.viewport(), QtCore.Qt.LeftButton, pos=page.table.visualRect(page.table.indexFromItem(second, 0)).center())
         assert page.table.currentItem() is first
         assert [row.sample_id for row in page.selected_samples()] == ['three']
-        page.clear_button.click()
+        page.clear_button.trigger()
         app.processEvents()
         alternate = page.variants.model().index(0, 0)
         check = page.variants.itemDelegate().check_rect(page.variants, alternate)
@@ -146,7 +146,7 @@ def test_capture_shortcut_and_sample_page_exchange(tmp_path):
         QtTest.QTest.mouseClick(page.variants.viewport(), QtCore.Qt.LeftButton, pos=check.center())
         assert page.preview.value['sample_id'] == 'two'
         assert [row.sample_id for row in page.selected_samples()] == ['one']
-        page.clear_button.click()
+        page.clear_button.trigger()
 
         page.category.setCurrentIndex(page.category.findData('punctuation'))
         assert page.table.topLevelItemCount() == 0
@@ -191,7 +191,7 @@ def test_capture_shortcut_and_sample_page_exchange(tmp_path):
         wait(lambda: page.job is None)
         assert page.preview_message.text() == '此书写者的样本库为空'
         with patch('inkstruct.sample_library_ui.inventory', side_effect=OSError('测试读取失败')):
-            page.refresh_button.click()
+            page.refresh_button.trigger()
             assert_loading()
             wait(lambda: page.job is None)
             assert page.preview_message.text() == '无法读取样本库'

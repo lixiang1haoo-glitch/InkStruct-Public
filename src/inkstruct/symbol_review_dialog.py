@@ -73,16 +73,23 @@ class InkPreview(QtWidgets.QWidget):
 
 
 class SymbolReviewDialog(QtWidgets.QDialog):
-    def __init__(self, task, root, parent=None):
+    def __init__(self, task, root, parent=None, *, replace_in_place=False):
         super().__init__(parent)
         self.task, self.root = task, root
         self.items = {i.item_id:i for i in task.items if i.status == 'completed'}
         self.setWindowTitle('重录已保存样本')
         self.resize(760, 510)
         layout = QtWidgets.QVBoxLayout(self)
-        hint = QtWidgets.QLabel('选择误录的份次（可用 Ctrl/Shift 多选）。重录后退回待采，原始笔迹保留备份，不再参与字体制作。已有字体和文档不会自动改写。')
+        hint = QtWidgets.QLabel('选择误录的份次（可用 Ctrl/Shift 多选）。' +
+            ('新笔迹保存前仍保留原样本，保存后直接替换。' if replace_in_place else
+             '重录后退回待采，原始笔迹保留备份。'))
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        search = QtWidgets.QLineEdit()
+        search.setPlaceholderText("查找字符、写法或份次")
+        search.setClearButtonEnabled(True)
+        layout.addWidget(search)
+        search.textChanged.connect(self.filter_items)
         row = QtWidgets.QHBoxLayout()
         self.list = QtWidgets.QListWidget()
         self.list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
@@ -102,13 +109,24 @@ class SymbolReviewDialog(QtWidgets.QDialog):
         self.info.setWordWrap(True)
         layout.addWidget(self.info)
         self.buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
-        self.buttons.button(QtWidgets.QDialogButtonBox.Ok).setText('重录所选（保留旧样本）')
+        self.buttons.button(QtWidgets.QDialogButtonBox.Ok).setText('重录所选' if replace_in_place else '重录所选（保留旧样本）')
         self.buttons.button(QtWidgets.QDialogButtonBox.Cancel).setText('取消')
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
         self.list.itemSelectionChanged.connect(self.selection_changed)
         self.list.setCurrentRow(self.list.count()-1)
+        self.selection_changed()
+
+    def filter_items(self, text):
+        query = text.strip().casefold()
+        with QtCore.QSignalBlocker(self.list):
+            for index in range(self.list.count()):
+                entry = self.list.item(index)
+                hidden = bool(query and query not in entry.text().casefold())
+                entry.setHidden(hidden)
+                if hidden:
+                    entry.setSelected(False)
         self.selection_changed()
 
     def selected_ids(self):
@@ -124,7 +142,7 @@ class SymbolReviewDialog(QtWidgets.QDialog):
             for row in range(self.list.count()):
                 entry = self.list.item(row)
                 item = self.items[entry.data(QtCore.Qt.UserRole)]
-                entry.setSelected(item.character==current.character and item_letter_style(self.task,item)==style)
+                entry.setSelected(not entry.isHidden() and item.character==current.character and item_letter_style(self.task,item)==style)
         self.selection_changed()
 
     def selection_changed(self):

@@ -113,9 +113,12 @@ elif case=='font-library':
     chosen=browser.selected();content=chosen.read_bytes()
     browser.change_metadata(alias='显示别名')
     assert chosen.read_bytes()==content
-    browser.archive_font();browser.show_archived.setChecked(True)
-    browser.list.setCurrentRow(next(i for i in range(3) if browser.list.item(i).data(QtCore.Qt.UserRole)==str(chosen)))
-    browser.archive_font();assert chosen.read_bytes()==content
+    from inkstruct import resource_delete
+    choose=resource_delete.delete_choice
+    resource_delete.delete_choice=lambda *_:None
+    browser.delete_font()
+    resource_delete.delete_choice=choose
+    assert chosen.read_bytes()==content and browser.show_archived.isHidden()
     before=document_token(w)
     browser.default_font();wait(lambda:browser.job is None)
     assert GlobalDefaultsStore().load()[0].run==str(chosen.resolve())
@@ -150,11 +153,19 @@ elif case=='template-library':
     assert any('库内' in picker.list.item(i).text() for i in range(picker.list.count()))
     picker.list.setCurrentRow(2);assert picker.template==template
     picker.reject()
-    library.archive();assert library.list.count()==1 and library.selected()['builtin']
-    library.archived.setChecked(True);assert library.list.count()==2
-    library.list.setCurrentRow(1)
-    library.archive();library.archived.setChecked(False)
-    assert library.list.count()==2
+    from inkstruct import resource_delete
+    choose,delete=resource_delete.delete_choice,resource_delete.delete_resource
+    entry=library.store.entries()[0]
+    managed=library.store.path(entry['id'])
+    recycled=root/'recycled-template.json'
+    resource_delete.delete_choice=lambda *_:'trash'
+    resource_delete.delete_resource=lambda path, _, choice: path.rename(recycled)
+    library.delete_template()
+    resource_delete.delete_choice,resource_delete.delete_resource=choose,delete
+    assert library.list.count()==1 and library.selected()['builtin'] and recycled.is_file()
+    recycled.rename(managed)
+    library.refresh()
+    assert library.list.count()==2 and library.store.read(library.store.entries()[0])==template
     assert w.source_session.source==raw and w.resolver.selection_records()==initial
     library.close()
 elif case=='template-apply':
@@ -290,7 +301,7 @@ elif case=='template-workflow':
     wait(lambda:not library.preview_jobs and not library.metadata_jobs)
     assert library.preview.renderer().defaultSize().height()>1800
     assert library.height()==460
-    assert not library.default_button.isVisible()
+    assert library.default_button in library.more_button.menu().actions() and not library.more_button.menu().isVisible()
     for button in (library.use_button,library.edit_button,library.more_button):
         assert button.isVisible() and library.rect().contains(button.mapTo(library,button.rect().center()))
     library.search.setText('零匹配')

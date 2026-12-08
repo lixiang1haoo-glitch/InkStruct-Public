@@ -183,11 +183,16 @@ def task_hash(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def managed_task_lock_path(path):
+    # The lock must stay on disk when a user recycles the task directory.
+    return path.parent.parent / (".capture-" + path.parent.name + ".lock")
+
+
 @contextmanager
 def managed_task_lock(path):
     from PySide6.QtCore import QLockFile
 
-    lock = QLockFile(str(path.parent / '.capture.lock'))
+    lock = QLockFile(str(managed_task_lock_path(path)))
     if not lock.tryLock(0):
         raise ValueError('另一窗口正在保存此任务，请稍后重试')
     try:
@@ -200,9 +205,28 @@ def reconcile_pending_samples(root, task, kind):
     """Recover a committed sample whose task item was not yet saved."""
     from handwriting_collector.storage import sanitize_writer_id
 
+    from .symbol_revisions import sample_path
+
+    # A sample deleted from the library becomes a task slot to fill again.
+    # Do this only for a missing canonical file, while the capture root is available.
+    samples = root / "samples"
+    missing = 0
+    if samples.is_dir():
+        for index, item in enumerate(task.items):
+            if item.status != "completed":
+                continue
+            try:
+                path = sample_path(root, task, item)
+                # Older schemas could use nonstandard character folders.
+                if not path.is_file() and not any(path.parent.parent.glob("*/" + path.name)):
+                    item.status, item.sample_id = "pending", None
+                    task.cursor = min(task.cursor, index)
+                    missing += 1
+            except (OSError, ValueError):
+                continue
     pending = {item.item_id: item for item in task.items if item.status != 'completed'}
     if not pending:
-        return 0
+        return missing
     writer_id = task.writer_id if kind == 'symbol' else sanitize_writer_id(task.writer_id)
     writer = root / 'samples' / writer_id
     codes = {f'U+{ord(item.character):04X}' for item in pending.values()}
@@ -211,7 +235,7 @@ def reconcile_pending_samples(root, task, kind):
     matching = [folder for folder in folders if folder.name.upper() in codes]
     # Some older records use a nonstandard character folder inside the writer directory.
     matching.extend(folder for folder in folders if not re.fullmatch(r'U\+[0-9A-F]{4,6}', folder.name, re.I))
-    recovered = 0
+    recovered = missing
     for folder in matching:
         for path in sorted(folder.glob('*.json')):
             try:
@@ -235,7 +259,7 @@ def reconcile_pending_samples(root, task, kind):
 def prepare_managed_task(entry, catalog):
     from handwriting_collector.tasks import TaskRepository
 
-    from .symbol_revisions import recover_revisions
+    from .symbol_revisions import finish_replacements, recover_revisions
 
     root, path, kind = entry['root'], entry['path'], entry['kind']
     with managed_task_lock(path):
@@ -245,6 +269,7 @@ def prepare_managed_task(entry, catalog):
                 or state not in ('active', 'paused')):
             raise ValueError('任务状态或书写者已变化，请刷新任务列表后重试')
         recover_revisions(root, task)
+        finish_replacements(root, task)
         stamp = task_hash(path)
         recovered = reconcile_pending_samples(root, task, kind)
     return task, stamp, recovered

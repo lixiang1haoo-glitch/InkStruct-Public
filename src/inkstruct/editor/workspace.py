@@ -215,7 +215,7 @@ def organize_workspace(w):
     from .template_content import TemplateContentPanel
     w.template_content_panel = TemplateContentPanel(w)
     w.canvas.field_regions = w.source_toolbar.preview_fields
-    w.canvas.field_activated.connect(w.source_toolbar.open_fields)
+    w.canvas.field_activated.connect(w.source_toolbar.open_inline_field)
     w.source_toolbar.refresh()
     resources_scroll = QtWidgets.QScrollArea()
     resources_scroll.setWidgetResizable(True)

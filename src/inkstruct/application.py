@@ -134,6 +134,7 @@ class InkStructWindow(QtWidgets.QMainWindow):
         from .editor.template_library import TemplateLibrary
         self.template_library = TemplateLibrary(self.editor)
         self.sample_library = SampleLibraryPage(self.collector.single_widget._capture_catalog)
+        self.sample_library.replacement_requested.connect(self.rerecord_library_sample)
         from .drawing.page import DrawingPage
         self.drawing = DrawingPage(self)
         self.sample_library_writer = None
@@ -218,6 +219,27 @@ class InkStructWindow(QtWidgets.QMainWindow):
         if self.tabs.widget(index) is self.sample_library:
             writer, self.sample_library_writer = self.sample_library_writer, None
             self.sample_library.open_catalog(self.collector.single_widget._capture_catalog, writer)
+
+    def rerecord_library_sample(self, row, item_id):
+        target = self.collector.single_widget if row.kind == "han" else self.collector.symbol_widget
+        catalog = self.sample_library.library.catalog
+        try:
+            if catalog.root != target._capture_catalog.root:
+                raise ValueError("请先切换到此样本所属的采集目录")
+            entry = next((e for e in catalog.tasks() if e["kind"] == row.kind and e["task"]
+                          and e["task"].task_id == row.task and e["task"].writer_id == row.writer), None)
+            if not entry:
+                raise ValueError("此样本的原任务不在库中，可删除后另行采集")
+            if entry["state"] in ("cancelled", "archived"):
+                raise ValueError("请先在采集任务管理中恢复原任务")
+            if not target._can_switch():
+                return
+            target.open_managed_task(entry, check_switch=False)
+            target.start_replacement({item_id})
+            self.tabs.setCurrentIndex(0)
+            self.collector.tabs.setCurrentWidget(target)
+        except (OSError, ValueError) as error:
+            QtWidgets.QMessageBox.warning(self, "重录样本", str(error))
 
     def open_sample_library(self, writer):
         self.sample_library_writer = writer
