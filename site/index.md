@@ -14,7 +14,7 @@ hero:
       link: /guide/
     - theme: alt
       text: 下载 Windows 版
-      link: https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases/latest
+      link: /guide/install-windows
 ---
 
 ## 开始使用
@@ -35,6 +35,7 @@ hero:
 | 改字高、行距、公式或预览设置 | [设置参考](./guide/settings) |
 | 比较原始笔迹、管理字体和纸样 | [样本库](./guide/samples) · [字体库](./guide/fonts) · [模板库](./guide/template-library) |
 | 把现成的纸样变成模板 | [纸张与模板](./guide/templates) |
+| 下载写字机插件、试写轻笔和重笔 | [插件库](./guide/plugins) |
 | 查找缺字、安装、设备等问题 | [常见问题](./guide/faq) |
 | 查文件格式、命令行和构建 | [开发者文档](./developers/) |
 

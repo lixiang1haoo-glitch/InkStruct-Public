@@ -4,7 +4,15 @@ outline: 2
 
 # 历史版本记录
 
-[GitHub 发布页](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases)提供近期各版本的记录和下载。以下保留文档站早期版本的记录，安装和操作请参阅 [0.1.200 使用指南](./)。
+[GitHub 发布页](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases)提供各版本的记录和下载。安装和操作请参阅[使用指南](./)。
+
+## 0.2.16 Windows 正式版
+
+- 「书写压力变换」从插件库打开设置。右侧可平面点动，左侧可调笔高和试写 3 mm。试写结束后自动抬笔，可以记录试写时的笔高。
+- 「本子转向书写」的预览和重新对位共用纸面原点。旋转时底纸、笔迹和原点一起转向。
+- 插件库统一管理启用与移除。插件声明设置后，详情页提供「设置」入口。
+
+[0.2.16 正式发布与下载](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases/tag/app-v0.2.16) · [插件库使用指南](./plugins)
 
 ## 0.1.200 Windows 正式版
 

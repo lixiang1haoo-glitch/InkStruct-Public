@@ -6,6 +6,8 @@ InkStruct 是一款本地运行的手写排版与写字机工具。可以用随�
 
 [下载 Windows 正式版](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases/latest) · [文档站](https://lixiang1haoo-glitch.github.io/InkStruct-Public/) · [版本记录](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases)
 
+**Windows 0.2.16** 可在插件库校准轻笔和重笔，支持平面点动和试写。本子转向时，预览和重新对位共用版式的纸面原点。 [0.2.16 发行说明](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases/tag/app-v0.2.16) · [插件库使用指南](https://lixiang1haoo-glitch.github.io/InkStruct-Public/guide/plugins.html)
+
 [功能一览](#功能一览) · [下载安装](#下载安装) · [快速上手](#快速上手) · [常见问题](#常见问题) · [反馈与贡献](#反馈与贡献)
 
 ![InkStruct 排版界面，完整的 A4 单摆实验记录包含手写正文、装置图、测量表格和计算公式](docs/images/inkstruct-readme-overview.png)
@@ -54,7 +56,7 @@ InkStruct 可以直接控制炽写 N1 等兼容设备。第一次连接时，在
 
 | 版本 | 文件名后缀 | 怎么用 |
 | --- | --- | --- |
-| 安装版 | `-Windows-x64-Installer.exe` | 双击安装。最后一步可选添加桌面快捷方式或添加到开始菜单，默认只勾选桌面快捷方式。安装时会在需要时向字体库添加参考字体。 |
+| 安装版 | `-Windows-x64-Installer.exe` | 双击运行。升级时先按提示退出正在运行的 InkStruct 或 MCP，然后选择快捷方式。默认添加桌面快捷方式，并在安装完成后启动。 |
 | 免安装版 | `-Windows-x64.zip` | 完整解压，再双击目录里的 `InkStruct.exe`。若字体库没有参考字体，用 **导入字体…** 选择解压目录里的 `参考字体.inkfont`。 |
 
 两种包都需要 **Microsoft Visual C++ x64 运行库 14.51 或更新版本**。若安装器有提示，安装微软的 x64 运行库后再运行安装器。免安装版则在安装运行库后重新打开 `InkStruct.exe`。 [运行库安装说明](https://lixiang1haoo-glitch.github.io/InkStruct-Public/guide/faq.html#runtime)

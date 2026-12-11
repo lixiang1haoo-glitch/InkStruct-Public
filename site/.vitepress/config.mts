@@ -1,7 +1,6 @@
 import { defineConfig } from 'vitepress'
 
 const repository = 'https://github.com/lixiang1haoo-glitch/InkStruct-Public'
-const releases = `${repository}/releases/latest`
 
 
 export default defineConfig({
@@ -17,7 +16,7 @@ export default defineConfig({
       { text: '文档首页', link: '/' },
       { text: '使用指南', link: '/guide/', activeMatch: '^/guide/' },
       { text: '开发者文档', link: '/developers/', activeMatch: '^/developers/' },
-      { text: '下载', link: releases },
+      { text: '下载', link: '/guide/install-windows' },
     ],
     sidebar: {
       '/guide/': [
@@ -39,6 +38,7 @@ export default defineConfig({
           { text: '样本库', link: '/guide/samples' },
           { text: '字体库', link: '/guide/fonts' },
           { text: '模板库', link: '/guide/template-library' },
+          { text: '插件库', link: '/guide/plugins' },
         ] },
         { text: '模板制作', items: [
           { text: '选择和制作模板', link: '/guide/templates' },
@@ -63,6 +63,7 @@ export default defineConfig({
           { text: '项目文档 .inkdoc', link: '/developers/inkdoc' },
           { text: '字体包 .inkfont', link: '/developers/inkfont' },
           { text: '排版输入与模板', link: '/developers/layout-inputs' },
+          { text: '声明式插件', link: '/developers/plugins' },
         ] },
         { text: '源码与贡献', items: [
           { text: '采集、生成与字形来源', link: '/developers/glyph-sources' },
