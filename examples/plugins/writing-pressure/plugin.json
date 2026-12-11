@@ -2,9 +2,9 @@
   "manifest_version": 1,
   "id": "org.inkstruct.writing-pressure",
   "name": "书写压力变换",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "InkStruct",
   "description": "把字体记录的压力映射为轻笔与重笔之间的落笔高度。",
-  "host": {"min": "0.2.12", "max_exclusive": "0.3.0"},
+  "host": {"min": "0.2.14", "max_exclusive": "0.3.0"},
   "ui": "pressure.ui.json"
 }

@@ -9,7 +9,7 @@ import re
 from zipfile import BadZipFile, ZipFile
 from zlib import error as ZipDataError
 
-from .review import atomic_write, file_hash
+from .review import atomic_write
 from .plugin_contract import HOOK_PERMISSIONS, PERMISSION_TEXT
 from .plugin_options import effective_options, read_options, validate_options
 from ..fonts import APP_VERSION
@@ -54,6 +54,7 @@ class Contribution:
     options: tuple = ()
     hooks: dict | None = None
     module: bytes = b""
+    settings_view: dict | None = None
 
 
 def read_icon(read, name):
@@ -126,10 +127,18 @@ def read_declaration(read):
         raise ValueError("插件需要当前宿主支持的界面权限。")
     commands = tuple(ui["commands"])
     views = {view["id"]: view for view in ui["views"]}
+    settings_id = ui.get("settings_view")
+    if settings_id is not None and (
+            not isinstance(settings_id, str) or settings_id not in views
+            or views[settings_id]["kind"] != "plotter.pressure_mapping"
+            or views[settings_id]["context"] != "plugin.settings"):
+        raise ValueError("插件设置须引用已开放的设置视图。")
     if len(commands) > 32 or len(views) != len(ui["views"]) or len(views) > 32:
         raise ValueError("插件的界面数量或标识无效。")
     if len({item["id"] for item in commands}) != len(commands):
         raise ValueError("插件命令标识重复。")
+    panel_commands = []
+    settings_view = views.get(settings_id)
     for command in commands:
         if command["open_view"] not in views or not 1 <= len(command["placements"]) <= 12:
             raise ValueError("插件命令缺少视图或挂载位置。")
@@ -146,6 +155,16 @@ def read_declaration(read):
                 raise ValueError("插件命令需要未开放的挂载位置。")
             if placement["overflow"] != "more":
                 raise ValueError("当前书写面板仅支持移至更多菜单。")
+        view = views[command["open_view"]]
+        if view["context"] == "plugin.settings":
+            raise ValueError("插件设置只能从插件库打开。")
+        if view["kind"] == "plotter.pressure_mapping":
+            # Previously installed pressure packages declared a plotter menu command.
+            if settings_view is not None and settings_view != view:
+                raise ValueError("插件只能声明一个设置入口。")
+            settings_view = view
+        else:
+            panel_commands.append(command)
     for view in views.values():
         if not ui_text(view["title"]):
             raise ValueError("插件弹窗缺少标题。")
@@ -160,9 +179,9 @@ def read_declaration(read):
             if set(view) != {"id", "kind", "title", "context"}:
                 raise ValueError("纸面方向视图由宿主提供预览、对位和确认。")
             continue
-        if view["kind"] == "plotter.pressure_mapping" and view["context"] == "plotter.page_task":
-            if not {"plotter.plan.read", "plotter.pressure.propose"} <= granted:
-                raise ValueError("请声明读取本页任务和设置书写笔高的权限。")
+        if view["kind"] == "plotter.pressure_mapping" and view == settings_view:
+            if "plotter.pressure.propose" not in granted:
+                raise ValueError("请声明试调和设置书写笔高的权限。")
             if set(view) != {"id", "kind", "title", "context"}:
                 raise ValueError("书写压力视图由宿主提供笔高范围和映射确认。")
             continue
@@ -175,9 +194,11 @@ def read_declaration(read):
             raise ValueError("插件界面状态过多。")
         validate_tree(view["root"], granted, state, set())
     options = read_options(load(manifest["options_schema"])) if manifest.get("options_schema") else ()
-    return Contribution(plugin_id, commands, views, name, version, author, description,
+    if options and settings_view:
+        raise ValueError("插件只能声明一个设置入口。")
+    return Contribution(plugin_id, tuple(panel_commands), views, name, version, author, description,
                         minimum, maximum, compatible, frozenset(granted.union(*hooks.values())),
-                        read_icon(read, manifest.get("icon")), options, hooks, module)
+                        read_icon(read, manifest.get("icon")), options, hooks, module, settings_view)
 
 
 def member_path(value, suffix):
@@ -397,10 +418,7 @@ class PluginCatalog:
         self.refresh()
         return target.name
 
-    def previous_package(self, item):
-        return self.folder / "previous" / (item.contribution.plugin_id + ".inkplugin")
-
-    def switch_package(self, key, content, *, rollback=False):
+    def switch_package(self, key, content):
         item = self.entries[key]
         current = item.contribution
         if not item.path or current is None or len(content) > MAX_PACKAGE_BYTES:
@@ -408,15 +426,13 @@ class PluginCatalog:
         new = read_archive(content)
         if new.plugin_id != current.plugin_id or not new.compatible or not self.supports_permissions(new.permissions):
             raise ValueError("插件标识或宿主版本不匹配。")
-        if not rollback and version_tuple(new.version) <= version_tuple(current.version):
+        if version_tuple(new.version) <= version_tuple(current.version):
             raise ValueError("更新包须使用更高的插件版本号。")
         old = self.package_bytes(item.path)
         if read_archive(old) != current:
             raise ValueError("插件文件已变化，请刷新后重试。")
         if not new.permissions <= current.permissions:
             self.save_choice(current.plugin_id, False)
-        previous = self.previous_package(item)
-        atomic_write(previous, old, file_hash(previous))
         atomic_write(item.path, content, sha256(old).hexdigest())
         self.refresh()
 

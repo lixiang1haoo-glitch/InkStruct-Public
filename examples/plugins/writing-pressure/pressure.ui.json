@@ -1,22 +1,12 @@
 {
   "schema_version": 1,
-  "permissions": ["ui.contribute", "plotter.plan.read", "plotter.pressure.propose"],
-  "commands": [{
-    "id": "writing-pressure",
-    "label": "书写压力变换",
-    "open_view": "pressure",
-    "enabled_when": [],
-    "placements": [{
-      "surface": "plotter.menu",
-      "anchor": "plotter.operations",
-      "position": "within",
-      "overflow": "more"
-    }]
-  }],
+  "permissions": ["ui.contribute", "plotter.pressure.propose"],
+  "commands": [],
+  "settings_view": "pressure",
   "views": [{
     "id": "pressure",
     "kind": "plotter.pressure_mapping",
     "title": "书写压力变换",
-    "context": "plotter.page_task"
+    "context": "plugin.settings"
   }]
 }

@@ -84,15 +84,17 @@ class AlignmentCanvas(InkViewport):
         # The paper itself can be aligned even without a background image.
         return True
 
+    def paper_pose(self):
+        return preview_registration(self.view.bounds.width(), self.view.bounds.height(), self.orientation)
+
     def orient(self, point):
-        pose = preview_registration(self.view.bounds.width(), self.view.bounds.height(), self.orientation)
-        return QtCore.QPointF(*pose.place((point.x(), point.y())))
+        return QtCore.QPointF(*self.paper_pose().place((point.x(), point.y())))
 
     def ink_clicked(self, position):
         inverse, invertible = self.drawing_transform().inverted()
-        spot = self.orient(inverse.map(position))
+        spot = inverse.map(position)
         if (self.editable or self.checking) and invertible and self.view.bounds.contains(spot):
-            self.picked.emit(spot.x(), spot.y())
+            self.picked.emit(*self.paper_pose().unplace((spot.x(), spot.y())))
 
     def paintEvent(self, _event):
         painter = QtGui.QPainter(self)
@@ -104,12 +106,10 @@ class AlignmentCanvas(InkViewport):
         painter.save()
         painter.setClipRect(rect)
         if not self.backdrop.isNull() or not self.plan.isEmpty():
-            page_to_view = QtGui.QTransform(transform)
-            if self.orientation == 180:
-                page_to_view.translate(self.view.bounds.width(), self.view.bounds.height())
-                page_to_view.scale(-1, -1)
+            pose = self.paper_pose()
+            paper_to_view = QtGui.QTransform(pose.cosine, 0, 0, pose.cosine, *pose.origin) * transform
             painter.save()
-            painter.setWorldTransform(page_to_view)
+            painter.setWorldTransform(paper_to_view)
             if not self.backdrop.isNull():
                 painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
                 painter.drawImage(self.view.bounds, self.backdrop)
@@ -119,9 +119,12 @@ class AlignmentCanvas(InkViewport):
                 painter.setPen(QtGui.QPen(QtGui.QColor("#477aa6"), .24, QtCore.Qt.PenStyle.DashLine))
                 painter.drawRect(self.plan.boundingRect().adjusted(-.8, -.8, .8, .8))
             painter.restore()
+        painter.restore()
         labels = {}
         for title, (x, y) in self.points:
             spot = transform.map(self.orient(QtCore.QPointF(x, y)))
+            if not self.rect().adjusted(-7, -7, 7, 7).contains(spot.toPoint()):
+                continue
             if title == "停靠点":
                 painter.setPen(QtGui.QPen(QtGui.QColor("#2456ad"), 2))
                 painter.drawRect(QtCore.QRectF(spot.x() - 6, spot.y() - 6, 12, 12))
@@ -138,13 +141,13 @@ class AlignmentCanvas(InkViewport):
         for (px, py), titles in labels.items():
             spot = QtCore.QPointF(px, py)
             title = metrics.elidedText(" · ".join(titles), QtCore.Qt.TextElideMode.ElideRight,
-                                       max(1, int(rect.width()) - 16))
+                                       max(1, self.width() - 16))
             width = metrics.horizontalAdvance(title)
-            x = spot.x() + 8 if spot.x() + 8 + width <= rect.right() else spot.x() - width - 8
-            x = max(rect.left() + 4, x)
-            y = spot.y() + 15 if spot.y() + 15 <= rect.bottom() else spot.y() - 8
+            x = spot.x() + 8 if spot.x() + 8 + width <= self.width() - 4 else spot.x() - width - 8
+            x = max(4, x)
+            y = spot.y() + 15 if spot.y() + 15 <= self.height() - 4 else spot.y() - 8
+            y = max(metrics.ascent() + 4, y)
             painter.drawText(QtCore.QPointF(x, y), title)
-        painter.restore()
 
 
 class PageOrientationDialog(QtWidgets.QDialog):
@@ -163,7 +166,7 @@ class PageOrientationDialog(QtWidgets.QDialog):
         self.heading = label("")
         layout.addWidget(self.heading)
         self.canvas = AlignmentCanvas((page.width_mm, page.height_mm), backdrop, page=page)
-        self.canvas.setAccessibleName("转向预览 · 页首、对位点和计划笔迹")
+        self.canvas.setAccessibleName("转向预览 · 底纸、纸面原点和计划笔迹")
         layout.addWidget(self.canvas, 1)
         self.scopes = QtWidgets.QComboBox()
         self.scopes.setObjectName("orientation_scope")
@@ -191,13 +194,15 @@ class PageOrientationDialog(QtWidgets.QDialog):
         layout.addWidget(self.loop_check)
         self.guide = label("")
         layout.addWidget(self.guide)
+        if mark is None:
+            layout.addWidget(label("本页尚未选定纸面原点。摆好纸后，在「重新对位」中选点。"))
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Cancel)
         apply = buttons.addButton("应用摆放方向", QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
         apply.setObjectName("apply_page_orientation")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.canvas.points = [("原稿页首", (page.width_mm / 2, min(7, page.height_mm / 8))), ("对位点", mark.a)]
+        self.canvas.points = [("纸面原点", mark.a)] if mark else []
         self.scopes.currentIndexChanged.connect(self.refresh)
         self.directions.currentIndexChanged.connect(self.refresh)
         self.loop_check.toggled.connect(self.refresh)
@@ -221,10 +226,10 @@ class PageOrientationDialog(QtWidgets.QDialog):
         angle = (self.orientation if self.scope == "this_page" else
                  within_rule if within_rule is not None else self.override or 0)
         self.canvas.orientation = angle
-        heading = "旋转 180°" if angle == 180 else "正常摆放 0°"
+        heading = f"第 {self.page.index + 1} 页"
         if rule and within_rule is None:
             heading += " · 起始页"
-        self.heading.setText(f"第 {self.page.index + 1} 页 · {heading}")
+        self.heading.setText(heading)
         self.directions.setVisible(self.scope == "this_page")
         self.loop_check.setVisible(bool(rule and self.loop_available))
         if rule:
@@ -260,7 +265,9 @@ class AlignmentDialog(QtWidgets.QDialog):
         if archived:
             col.addWidget(label(f'请放入此版式的原规格印刷纸（{size[0]:g} × {size[1]:g} mm）。'))
         if orientation is not None:
-            col.addWidget(label(f"按预览的 {orientation}° 方向摆纸。可重新选定对位点，再将笔尖移到对应位置。"))
+            col.addWidget(label("对照底纸摆放页面，把抬起的笔尖移到纸面原点。可在预览中重新选点。"
+                                if mark else
+                                "请在预览中选择纸面原点，再把抬起的笔尖移到纸上对应的位置。"))
         else:
             col.addWidget(label("请按原挡边摆纸，把笔尖移到标记。" if self.mark else
                                 "请点击纸面标记，再把笔尖移到该处。"))

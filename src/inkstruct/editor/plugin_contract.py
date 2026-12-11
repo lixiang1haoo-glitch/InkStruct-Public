@@ -27,7 +27,7 @@ PERMISSION_TEXT = {
     "ui.view.propose": "提供自定义面板的显示内容",
     "plotter.plan.read": "查看本页的笔画和执行顺序",
     "plotter.start_at.propose": "在你确认后提交所选起笔位置",
-    "plotter.pressure.propose": "为直连书写设置轻笔与重笔高度",
+    "plotter.pressure.propose": "在你操作时试调笔高并保存轻笔与重笔标定",
     "plotter.orientation.propose": "为当前页选择摆放方向，并要求重新对位",
     "drawing.document.create": "把生成的横线保存为新绘图并打开",
     "generation.samples.read": "查看你为本次生成提供的笔迹样本",

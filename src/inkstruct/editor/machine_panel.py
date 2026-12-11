@@ -18,7 +18,7 @@ from ..plotter.communication import CommunicationLog
 from ..plotter.eta_history import EtaHistory
 from ..plotter.motion_timing import ActiveWritingTime
 from ..plotter.page_orientation import ParityOrientation, has_double_loop, preview_registration
-from ..plotter.grbl import CARTESIAN_REPORT, DEFAULT_WRITE_FEED, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM
+from ..plotter.grbl import CARTESIAN_REPORT, DEFAULT_WRITE_FEED, PIN_INTERIOR_MM, XY_TOLERANCE_MM, Z_TOLERANCE_MM, manual_z_feed
 from ..plotter.physical import PaperRegistration, machine_point, position_page
 from ..plotter.profiles import DeviceDatum, PageAlignment, PlotterProfiles
 from ..plotter.qt_connection import N1Worker, serial_ports
@@ -218,6 +218,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.setup_profile = None
         self.session_lock = None
         self.temporary = None
+        self.turning_mark_hint = None
         self.page_orientations = {}
         self.orientation_rules = {}
         self.orientation_trial_job = None
@@ -357,7 +358,6 @@ class MachinePanel(QtWidgets.QWidget):
         actions = pair_widget((self.write_button, self.stop_button))
         self.plugin_commands = PanelPlugins(self, actions.layout(), self.write_button)
         self.mounted_plugins = ()
-        self.pressure_settings = {}
         self.plugin_feed = None
         self.active_write_feed = None
         root.addWidget(actions)
@@ -396,6 +396,7 @@ class MachinePanel(QtWidgets.QWidget):
         if self.device is not None or self.busy is not None:
             raise ValueError("请先断开写字机，再切换工作区。")
         self.frame = self.dock_trial = self.temporary = None
+        self.turning_mark_hint = None
         self.page_orientations.clear()
         self.orientation_rules.clear()
         self.orientation_trial_job = None
@@ -883,7 +884,11 @@ class MachinePanel(QtWidgets.QWidget):
         snapshot, page = self.snapshot, self.paper_page
         background = snapshot.pages[page.index].background
         image = QtGui.QImage.fromData(background.png_bytes(), "PNG") if background else QtGui.QImage()
-        mark = self.fixture_placement.alignment if self.fixture_placement else PageAlignment((0, 0))
+        try:
+            mark = self.turning_paper_mark()
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            self.message(f"无法读取本机纸面原点：{error}", error=True)
+            return
         document = snapshot.document_id
         rule = self.orientation_rules.get(document)
         dialog = PageOrientationDialog(self, page, image, title, target, mark,
@@ -939,7 +944,7 @@ class MachinePanel(QtWidgets.QWidget):
             self.orientation_rules[document] = rule
         name = {"even": "偶数页旋转 180°", "odd": "奇数页旋转 180°"}
         text = name[rule.rotate] if rule else "已关闭奇偶页规则"
-        if self.page_orientation is not None or position is not None:
+        if self.page_orientation != position:
             self.orientation_changed(text + "。")
         else:
             self.update_page_states()
@@ -947,6 +952,9 @@ class MachinePanel(QtWidgets.QWidget):
         return True
 
     def orientation_changed(self, text):
+        if self.temporary and self.profile and self.temporary[0] == self.sheet_context()[0]:
+            key, fixture = self.temporary
+            self.turning_mark_hint = key, self.profile.id, PageAlignment(fixture.alignment.a)
         self.temporary = None
         self.unplaced_preview = None
         self.reload_sheet()
@@ -962,6 +970,21 @@ class MachinePanel(QtWidgets.QWidget):
             record = self.store.sheet(self.profile, key)
         return record
 
+    def turning_paper_mark(self):
+        """Read a paper coordinate independently of any confirmed device position."""
+        key, size, legacy, _ = self.sheet_context()
+        profile_id = self.profile.id if self.profile else None
+        if self.temporary and self.temporary[0] == key and self.datum_located:
+            mark = self.temporary[1].alignment
+        elif self.turning_mark_hint and self.turning_mark_hint[:2] == (key, profile_id):
+            mark = self.turning_mark_hint[2]
+        else:
+            record = self.store.sheet(self.profile, key) if self.profile else None
+            mark = PageAlignment(record["mark"]) if record else legacy
+        if mark:
+            mark.validate_size(*size)
+        return mark
+
     def toggle_temporary(self):
         if self.temporary:
             self.temporary = None
@@ -973,20 +996,21 @@ class MachinePanel(QtWidgets.QWidget):
         if not self.current_page_ready() or not self.device or self.busy or self.dock_trial:
             return
         key, _, legacy, title = self.sheet_context()
+        recovery = not self.datum_located
+        orientation = self.page_orientation
+        if orientation is not None and recovery:
+            self.message("纸面方向已更改。请先恢复设备停靠点，再重新对位。")
+            return
         try:
-            record = self.sheet_record(key, legacy)
+            if orientation is not None:
+                mark = self.turning_paper_mark()
+                temporary = True
+            else:
+                record = self.sheet_record(key, legacy)
+                mark = PageAlignment(record["mark"]) if record else None
         except (OSError, ValueError, TypeError, KeyError) as error:
             self.message(f"无法读取本机纸面原点：{error}", error=True)
             return
-        mark = PageAlignment(record["mark"]) if record else None
-        recovery = not self.datum_located
-        orientation = self.page_orientation
-        if orientation is not None:
-            if recovery:
-                self.message("纸面方向已更改。请先恢复设备停靠点，再重新对位。")
-                return
-            mark = self.fixture_placement.alignment if self.fixture_placement else mark or PageAlignment((0, 0))
-            temporary = True
         if recovery and not self.profile.accepts_sheet(record):
             self.message("此版式尚无可恢复的纸面原点。请选择已实测的版式，或在设备管理中初始化。")
             return
@@ -1019,6 +1043,7 @@ class MachinePanel(QtWidgets.QWidget):
             if orientation is not None:
                 adjusted = PageAlignment(mark.a, angle=pi if orientation == 180 else 0)
                 self.temporary = (key, FixturePlacement(adjusted, point, f"本张纸 {orientation}° 对位"))
+                self.turning_mark_hint = key, self.profile.id, PageAlignment(mark.a)
             elif temporary:
                 self.temporary = (key, FixturePlacement(mark, point, "本张纸临时对位"))
             else:
@@ -1060,7 +1085,8 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def is_moving(self):
-        return self.busy in {"setup-xy", "setup-z", "setup-line", "probe-units", "dry", "write", "axis-trial", "jog", "device-jog", "return", "page-return", "pen"}
+        return self.busy in {"setup-xy", "setup-z", "pressure-z", "setup-line", "pressure-line", "probe-units",
+                             "dry", "write", "axis-trial", "jog", "device-jog", "return", "page-return", "pen"}
 
     @property
     def pen_raised(self):
@@ -1178,6 +1204,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.placement_error = ""
         index = self.page_list.currentRow()
         self.temporary = None
+        self.turning_mark_hint = None
         self.orientation_trial_job = None
         paper = self.snapshot.page_profile
         # Direct writing preflights only the selected page. Preserve its original
@@ -1506,12 +1533,20 @@ class MachinePanel(QtWidgets.QWidget):
     def update_preview(self):
         coords = self.registration
         display = None
+        marks = (coords.origin,) if coords else ()
         if self.preview_enabled and self.paper_page:
             index = self.paper_page.index
             if self.preview_source != (id(self.snapshot), index):
                 self.preview.set_paper(self.snapshot, index)
                 self.preview_source = id(self.snapshot), index
             display = preview_registration(self.paper_page.width_mm, self.paper_page.height_mm, self.page_orientation)
+            if not coords and self.page_orientation is not None and self.current_page_ready():
+                try:
+                    mark = self.turning_paper_mark()
+                    if mark:
+                        marks = (display.place(mark.a),)
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
             if self.paper_page.strokes and not coords and (
                     self.unplaced_preview is None or self.unplaced_preview.registration != display):
                 try:
@@ -1522,7 +1557,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.update_estimate()
         if self.preview_enabled:
             self.preview.set_paths(self.job if coords else self.unplaced_preview, coords, self.confirmed_area if coords else None,
-                                   (coords.origin,) if coords else (), self.done if self.uncertain else None,
+                                   marks, self.done if self.uncertain else None,
                                    display=display, dock=self.frame if coords and self.page_orientation is not None else None)
         page = f"第 {self.raw_page.index + 1} 页" if self.raw_page else "当前页"
         if self.page_orientation == 180:
@@ -1732,7 +1767,13 @@ class MachinePanel(QtWidgets.QWidget):
         setup_action = kind in {"setup-xy", "setup-z", "setup-line"}
         if setup_action and self.setup_profile is None:
             return False
-        recovery_action = probe_action or setup_action or kind in {"jog", "device-jog", "pen"}
+        pressure_action = kind in {"pressure-z", "pressure-line"}
+        if pressure_action:
+            reason = self.pressure_trial_blocker(planar=kind == "pressure-line")
+            if reason:
+                self.message(reason, error=True)
+                return False
+        recovery_action = probe_action or setup_action or pressure_action or kind in {"jog", "device-jog", "pen"}
         if motion and not self.datum_located and not recovery_action and not (commissioning and kind == "axis-trial"):
             self.message("请先恢复停靠点。", error=True)
             return False
@@ -1879,7 +1920,8 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def can_pause_for_pen(self):
-        return self.is_moving and self.busy not in {"pen", "probe-units", "setup-z", "setup-xy", "setup-line"}
+        return self.is_moving and self.busy not in {
+            "pen", "probe-units", "setup-z", "pressure-z", "setup-xy", "setup-line", "pressure-line"}
 
     def eventFilter(self, watched, event):
         if (watched is getattr(self, "pen_button", None) and not watched.isEnabled()
@@ -1986,42 +2028,74 @@ class MachinePanel(QtWidgets.QWidget):
         finally:
             dialog.deleteLater()
 
-    def pressure_profile_key(self):
-        profile = self.profile
-        return (profile.id, profile.active_pen, profile.pen_drive) if profile else None
-
     def pressure_for(self, job, start=0):
-        if job is None or not any(any(p is not None for p in s.pressures) for s in job.strokes[start:]):
+        if not self.profile or job is None or not any(
+                any(p is not None for p in s.pressures) for s in job.strokes[start:]):
             return None
-        key = self.pressure_profile_key()
-        plugins = {plugin.plugin_id for plugin in self.mounted_plugins}
-        return next((value for (owner, profile), value in self.pressure_settings.items()
-                     if owner in plugins and profile == key), None)
-
-    def open_pressure_dialog(self, plugin, title):
-        key = self.pressure_profile_key()
-        if key is None or self.busy:
-            if key is None:
-                self.message("请先在写字机面板选择设备并完成升降笔初始化。", error=True)
-            return
-        strokes = self.paper_page.strokes if self.paper_page else ()
-        coverage = sum(any(p is not None for p in stroke.pressures) for stroke in strokes), len(strokes)
-        setting = plugin.plugin_id, key
-        dialog = PressureDialog(self, title, self.profile, coverage, self.pressure_settings.get(setting))
         try:
-            if dialog.exec() and key == self.pressure_profile_key() and not self.busy:
-                mapping = dialog.selection()
-                if mapping is None:
-                    self.pressure_settings.pop(setting, None)
-                    self.message("已关闭压力映射，书写使用设备落笔高度。")
-                else:
-                    # A device/pen has one active map. A second plugin using
-                    # the same contribution point replaces its session map.
-                    self.pressure_settings = {k: v for k, v in self.pressure_settings.items() if k[1] != key}
-                    self.pressure_settings[setting] = mapping
-                    self.message(f"压力映射已启用 · 轻笔 {mapping.light:g} mm · 重笔 {mapping.heavy:g} mm")
+            for plugin in self.mounted_plugins:
+                if plugin.settings_view:
+                    mapping = self.store.pressure_mapping(self.profile, plugin.plugin_id)
+                    if mapping is not None:
+                        return mapping
+        except (TypeError, ValueError, OSError) as error:
+            self.communication.record("压力映射", f"无法读取标定，使用常规落笔高度。{error}")
+        return None
+
+    def pressure_trial_blocker(self, *, planar=False):
+        if self.closing or self.busy is not None or self.setup_profile is not None or self.dock_trial is not None:
+            return "请等当前设备操作结束。"
+        if self.device is None or self.profile is None:
+            return "请先在写字机面板连接并选择要标定的设备和笔具。"
+        if getattr(self.worker, "retained_port", None) or self.startup_pending or self.device.state != "Idle":
+            return "请先在设备管理确认写字机已停稳并可用。"
+        if self.needs_control_probe or self.profile.pen_drive.down is None:
+            return "请先在设备管理完成升降笔初始化。"
+        if planar and self.profile.limit_area_enabled and self.confirmed_area is None:
+            return "平面移动和试写前，请在写字机面板恢复停靠点以确认工作范围。"
+        return self.stepper_motion_blocker
+
+    def open_pressure_dialog(self, parent, plugin):
+        profile = self.profile
+        try:
+            current = self.store.pressure_mapping(profile, plugin.plugin_id) if profile else None
+        except (TypeError, ValueError, OSError) as error:
+            parent.feedback(f"无法读取书写压力设置。{error}")
+            return False
+
+        def save(mapping):
+            if self.profile != profile or plugin not in self.plugin_catalog.active():
+                raise ValueError("当前设备或插件已变化，请重新打开设置。")
+            self.store.save_pressure_mapping(profile, plugin.plugin_id, mapping)
+
+        dialog = PressureDialog(parent, self, plugin.settings_view["title"], profile, current, save)
+        try:
+            return dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
         finally:
             dialog.deleteLater()
+
+    def move_pressure_z(self, operation, value=0.):
+        if reason := self.pressure_trial_blocker():
+            self.message(reason, error=True)
+            return False
+        profile = self.profile
+        speed = profile.writing_z_feed or manual_z_feed(profile.pen_drive.positive)
+        return self.submit("pressure-z", operation, value, profile.writing_height, speed, self.confirmed_area)
+
+    def jog_pressure(self, x, y, feed):
+        if reason := self.pressure_trial_blocker(planar=True):
+            self.message(reason, error=True)
+            return False
+        return self.submit("device-jog", self.profile.axes.map(x, y), self.confirmed_area,
+                           min(feed, self.xy_feed_limit))
+
+    def write_pressure_trial(self, height, feed):
+        if reason := self.pressure_trial_blocker(planar=True):
+            self.message(reason, error=True)
+            return False
+        profile = self.profile
+        return self.submit("pressure-line", profile.axes, self.confirmed_area,
+                           min(feed, self.xy_feed_limit), height, profile.job_z_feed)
 
     def confirmed_stroke_text(self, done):
         skipped = self.journal.skipped_prefix if self.journal else 0
@@ -2326,7 +2400,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.device = status
         if kind == "dry" and self.page_orientation is not None:
             self.orientation_trial_job = self.job
-        if kind in {"connect", "disconnect", "pen", "setup-z"}:
+        if kind in {"connect", "disconnect", "pen", "setup-z", "pressure-z", "pressure-line"}:
             self.pen_height_uncertain = False
         message = {"disconnect": "已断开。", "dry": "抬笔试走完成，可以开始书写。",
                    "write": "书写完成。设备已抬笔并处于 Idle。",
@@ -2337,6 +2411,7 @@ class MachinePanel(QtWidgets.QWidget):
                    "page-return": "本页已写完，笔尖已抬起并回停靠点，可以取纸。",
                    "pen": "设备回报已到达抬笔高度。" if self.pen_raised else "设备回报已到达落笔高度。",
                    "axis-trial": "X/Y 试画完成。设备已抬笔。",
+                   "pressure-line": "试写完成。设备已抬笔。",
                    "debug-console": "已退出高级调试。"}.get(kind, "已记录位置。")
         if kind == "debug-console" and self.worker.control.manual_reference_lost:
             self.dock_trial = None
@@ -2418,7 +2493,8 @@ class MachinePanel(QtWidgets.QWidget):
                 return
             if move is not None:
                 message += " 回停靠点的操作未能开始。"
-        if kind in {"pen", "setup-z", "setup-line"} and getattr(self.worker.control, "manual_reference_lost", False):
+        if kind in {"pen", "setup-z", "pressure-z", "setup-line", "pressure-line"} and getattr(
+                self.worker.control, "manual_reference_lost", False):
             self.dock_trial = None
             self.invalidate_datum()
             message += " XY 参考位置已变化，自动移动前请恢复位置。"
@@ -2472,7 +2548,7 @@ class MachinePanel(QtWidgets.QWidget):
                 detail += f" 第 {self.job.index + 1} 页已确认完成 {done}/{len(self.job.strokes)} 笔。"
             if self.uncertain and done < len(self.job.strokes):
                 detail += f"请从第 {done + 1} 笔起核对纸面笔迹。"
-        if kind in {"pen", "setup-z", "setup-line"} and not disconnected:
+        if kind in {"pen", "setup-z", "pressure-z", "setup-line", "pressure-line"} and not disconnected:
             observed = getattr(self.worker, "pen_observed", None)
             if observed is not None:
                 self.device = observed

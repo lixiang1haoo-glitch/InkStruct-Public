@@ -157,9 +157,7 @@ class PluginLibrary(QtWidgets.QWidget):
         self.options_button.clicked.connect(self.configure_selected)
         self.run_button = QtWidgets.QPushButton("运行扩展")
         self.run_button.setObjectName("plugin_run")
-        self.rollback_button = QtWidgets.QPushButton("恢复上一版本…")
-        self.rollback_button.clicked.connect(self.rollback_selected)
-        for button in (self.options_button, self.run_button, self.rollback_button, self.remove_button):
+        for button in (self.options_button, self.run_button, self.remove_button):
             actions.addWidget(button)
         actions.addStretch(1)
         body.addLayout(actions)
@@ -281,7 +279,6 @@ class PluginLibrary(QtWidgets.QWidget):
         self.remove_button.setVisible(bool(item and item.path))
         self.options_button.hide()
         self.run_button.hide()
-        self.rollback_button.hide()
         self.permissions_title.hide()
         self.permissions.hide()
         self.metadata.clear()
@@ -302,9 +299,10 @@ class PluginLibrary(QtWidgets.QWidget):
         plugin = item.contribution
         if plugin is None:
             return
-        self.options_button.setVisible(bool(plugin.options))
-        self.rollback_button.setVisible(bool(item.path and self.catalog.previous_package(item).is_file()))
-        self.rollback_button.setEnabled(not self.writing)
+        self.options_button.setVisible(bool(plugin.options or plugin.settings_view))
+        blocked = item.reason or ("请先启用插件。" if plugin.settings_view and not item.enabled else "")
+        self.options_button.setEnabled(not blocked)
+        self.options_button.setToolTip(blocked)
         self.run_button.setVisible(bool(plugin.hooks))
         self.run_button.setEnabled(item.enabled and not item.reason and not self.writing)
         if plugin.hooks:
@@ -397,14 +395,14 @@ class PluginLibrary(QtWidgets.QWidget):
         if previous is None:
             self.present_import(self.catalog.install_content(content))
             return True
-        if not self.confirm_switch(previous, plugin, "更新"):
+        if not self.confirm_update(previous, plugin):
             return False
         self.catalog.switch_package(previous.key, content)
         self.apply_changes(previous.key)
         self.feedback(f"已更新「{plugin.name}」至 {plugin.version}。")
         return True
 
-    def confirm_switch(self, previous, replacement, action):
+    def confirm_update(self, previous, replacement):
         if self.writing:
             raise ValueError("本页作业结束后可以更换插件版本。")
         additions = replacement.permissions - previous.contribution.permissions
@@ -413,31 +411,22 @@ class PluginLibrary(QtWidgets.QWidget):
             message += "\n\n这次更换后插件将停用。新增权限\n" + "\n".join(
                 PERMISSION_TEXT[key] for key in sorted(additions))
         return QtWidgets.QMessageBox.question(
-            self, action + "插件", message,
+            self, "更新插件", message,
             QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
             QtWidgets.QMessageBox.StandardButton.Cancel) == QtWidgets.QMessageBox.StandardButton.Yes
 
-    def rollback_selected(self):
-        from .plugin_catalog import read_archive
-        item = self.selected()
-        if not item or not item.path:
-            return
-        try:
-            content = self.catalog.package_bytes(self.catalog.previous_package(item))
-            replacement = read_archive(content)
-            if self.confirm_switch(item, replacement, "恢复"):
-                self.catalog.switch_package(item.key, content, rollback=True)
-                self.apply_changes(item.key)
-                self.feedback(f"已恢复「{item.name}」版本 {replacement.version}。")
-        except PLUGIN_ERRORS as error:
-            self.feedback(str(error))
-
     def configure_selected(self):
-        from .plugin_settings_dialog import PluginSettingsDialog
         item = self.selected()
-        if not item or not item.contribution or not item.contribution.options:
+        if not item or not item.contribution or item.reason:
             return
         plugin = item.contribution
+        if plugin.settings_view:
+            if self.panel and item.enabled and self.panel.open_pressure_dialog(self, plugin):
+                self.feedback(f"已保存「{item.name}」的设置。")
+            return
+        if not plugin.options:
+            return
+        from .plugin_settings_dialog import PluginSettingsDialog
         try:
             current = self.catalog.options_for(plugin)
         except PLUGIN_ERRORS as error:

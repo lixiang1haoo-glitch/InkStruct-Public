@@ -141,14 +141,20 @@ class PositionMarkers(QtCore.QObject):
         virtual = record["virtual"] if panel.profile.accepts_sheet(record) else None
         orientation = panel.orientation_for(snapshot, index, panel.candidate_template)
         if orientation is not None:
-            measured = (panel.snapshot is snapshot and panel.current_page_ready() and
-                        panel.paper_page.index == index and panel.registration is not None and
+            current = (panel.snapshot is snapshot and panel.current_page_ready() and panel.paper_page.index == index)
+            measured = (current and panel.registration is not None and
                         panel.inherited_placement is not None and panel.datum_located)
             if measured:
                 registration = panel.registration
                 items = {"origin": Marker(registration.anchor, NAMES["origin"]),
                          **paper_landmarks(panel, registration)}
             else:
+                if current:
+                    try:
+                        selection = panel.turning_paper_mark()
+                        mark = selection.a if selection else None
+                    except (OSError, ValueError, KeyError, TypeError):
+                        mark = None
                 items = {"origin": Marker(mark, "纸面原点 · 待重新对位")} if mark is not None else {}
             return index, {key: items[key] for key in NAMES if key in items and self.actions[key].isChecked()}
         if (panel.temporary and panel.temporary[0] == self.sheet_key and panel.datum_located

@@ -443,21 +443,38 @@ class N1Worker(QtCore.QThread):
                             result = link.set_pen(down, area, control, height=height, feed=speed)
                     elif kind == "setup-xy":
                         result = link.setup_xy(*args, control)
-                    elif kind == "setup-z":
+                    elif kind in {"setup-z", "pressure-z"}:
                         from .openink import manual_pen
-                        value, relative, feed = args
                         start = link.require_idle(control, check_reference=False)
-                        target = round(start.position[2] + value, 3) if relative else value
+                        if kind == "setup-z":
+                            value, relative, feed = args
+                            target = round(start.position[2] + value, 3) if relative else value
+                        else:
+                            operation, delta, normal, feed, area = args
+                            if operation == "lift":
+                                target = self.drive.up
+                            elif operation == "normal" and self.drive.accepts_down(normal):
+                                target = normal
+                            elif operation == "step" and 0 < abs(delta) <= .1:
+                                target = round(start.position[2] + delta, 3)
+                                target = (max if self.drive.positive else min)(target, self.drive.up)
+                            else:
+                                raise ValueError("试调笔高的操作或步长无效。")
+                            if area is not None and target != self.drive.up:
+                                area.require(start.position[:2], "试调笔高位置")
                         if not isfinite(target):
                             raise ValueError("请输入有效的 Z 坐标。")
                         result = (manual_pen(link, control, target, feed, initial=start)
                                   if link.motion_engine is not None else
                                   link.set_pen(True, None, control, height=target, feed=feed))
-                    elif kind == "setup-line":
+                    elif kind in {"setup-line", "pressure-line"}:
                         from .openink import manual_pen, write_page
                         from .physical import MachinePage, MachineStroke
                         axes, area, feed, height, z_feed = args
                         state = link.require_idle(control, for_motion=True)
+                        if kind == "pressure-line" and (not self.drive.accepts_down(height)
+                                or abs(state.position[2] - height) > Z_TOLERANCE_MM):
+                            raise ValueError("当前笔高已变化。请重新点动笔高后再试写。")
                         start = state.position[:2]
                         registration = axes.register((0, 0), start)
                         delta = axes.map(3., 0.)

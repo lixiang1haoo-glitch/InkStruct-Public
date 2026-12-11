@@ -51,7 +51,7 @@ def package(wasm, hook, version="1.0.0"):
     return raw.getvalue()
 
 
-def test_configured_worker_updates_and_rolls_back(tmp_path):
+def test_configured_worker_updates_and_keeps_settings(tmp_path):
     hook = "document.import"
     catalog = PluginCatalog(tmp_path)
     key = catalog.install_content(package(module({"markdown": "测试"}), hook))
@@ -69,8 +69,9 @@ def test_configured_worker_updates_and_rolls_back(tmp_path):
     catalog.switch_package(key, replacement)
     assert not catalog.entries[key].enabled
     assert catalog.entries[key].contribution.version == "1.1.0"
-    catalog.switch_package(key, catalog.previous_package(catalog.entries[key]).read_bytes(), rollback=True)
-    assert catalog.entries[key].contribution.version == "1.0.0"
+    with pytest.raises(ValueError, match="更高"):
+        catalog.switch_package(key, package(module({"markdown": "测试"}), hook))
+    assert not (catalog.folder / "previous").exists()
     assert catalog.options_for(catalog.entries[key].contribution) == {"active": False}
 
 

@@ -1,5 +1,6 @@
 """Pressure stays attached to placed strokes through routing and Z execution."""
 from dataclasses import replace
+import json
 
 import pytest
 
@@ -88,7 +89,7 @@ def test_plugin_settings_and_native_serial_job(tmp_path, monkeypatch):
     from inkstruct.editor.machine_panel import MachinePanel
     from inkstruct.editor.plugin_library import PluginLibrary
     from inkstruct.editor.pressure_dialog import PressureDialog
-    from inkstruct.plotter.profiles import DeviceDatum, DeviceProfile, PageAlignment
+    from inkstruct.plotter.profiles import DeviceDatum, DeviceProfile, PageAlignment, PlotterProfiles
     from inkstruct.plotter.qt_connection import N1Worker
     from inkstruct.scene.schema import LayoutSnapshot, Page, PaintOp
 
@@ -104,7 +105,7 @@ def test_plugin_settings_and_native_serial_job(tmp_path, monkeypatch):
     panel = MachinePanel(None, worker_factory=lambda parent: N1Worker(parent, serial_factory=lambda _: wire),
                          ports=lambda: [SimpleNamespace(portName=lambda: "SIM")])
     library = PluginLibrary(tmp_path, panel)
-    profile = DeviceProfile("test", "模拟设备", "SIM")
+    profile = DeviceProfile("test", "模拟设备", "SIM", pen_drive=PenDrive(down=-1.25))
     panel.save_profile(replace(wire.verified_profile(profile),
                                datum=replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")))
     ops = tuple(PaintOp(stroke.stroke_id, stroke.points, stroke.width_mm, pressures=stroke.pressures)
@@ -125,48 +126,143 @@ def test_plugin_settings_and_native_serial_job(tmp_path, monkeypatch):
             assert monotonic() < end, (panel.busy, panel.report.text(), panel.primary_hint.text())
             QtTest.QTest.qWait(10)
 
-    def configure():
+    def configure(*, save=True):
         dialog = app.activeModalWidget()
         try:
             assert isinstance(dialog, PressureDialog)
-            assert not dialog.apply.isEnabled()
-            dialog.light.setValue(-1.25)
-            dialog.heavy.setValue(-2.)
+            assert dialog.apply.isEnabled() is (not save)
+            assert not dialog.records["light"][1].isEnabled()
+            assert not dialog.test_line.isEnabled()
+            if save:
+                x, y = panel.device.position[:2]
+                dialog.xy.step.setCurrentIndex(dialog.xy.step.findData(2))
+                dialog.xy.feed.setCurrentIndex(dialog.xy.feed.findData(500))
+                dialog.xy.buttons[(1, 0)].click()
+                wait(lambda: not dialog.pending and not panel.busy)
+                dialog.xy.buttons[(0, 1)].click()
+                wait(lambda: not dialog.pending and not panel.busy)
+                assert panel.device.position[:2] == pytest.approx((x + 2, y + 2))
+                assert panel.pen_raised
+            start = len(wire.commands)
+            dialog.normal.click()
+            wait(lambda: not dialog.pending and not panel.busy)
+            assert panel.device.position[2] == -1.25
+            assert all(b" X" not in command and b" Y" not in command for command in wire.commands[start:])
+            if save:
+                x, y = panel.device.position[:2]
+                assert dialog.test_line.isEnabled()
+                original_area = panel.confirmed_area
+                panel.confirmed_area = WorkArea(x - 1, y - 1, x + 2, y + 1)
+                start = len(wire.commands)
+                try:
+                    dialog.test_line.click()
+                    wait(lambda: not dialog.pending and not panel.busy)
+                    assert "超出已确认的工作范围" in dialog.detail.text()
+                    assert not dialog.records["light"][1].isEnabled()
+                    assert not any(b" X" in command or b" Y" in command for command in wire.commands[start:])
+                finally:
+                    panel.confirmed_area = original_area
+                dialog.normal.click()
+                wait(lambda: not dialog.pending and not panel.busy)
+                start = len(wire.commands)
+                dialog.test_line.click()
+                wait(lambda: not dialog.pending and not panel.busy)
+                assert panel.device.position[:2] == pytest.approx((x + 3, y))
+                assert panel.pen_raised and not dialog.test_line.isEnabled()
+                assert any(b"F500" in command and b" X" in command for command in wire.commands[start:])
+                assert dialog.written_height == -1.25
+                dialog.records["light"][1].click()
+                wait(lambda: not dialog.pending and not panel.busy)
+                assert dialog.heights["light"] == -1.25
+                dialog.normal.click()
+                wait(lambda: not dialog.pending and not panel.busy)
+            dialog.lower.click()
+            wait(lambda: not dialog.pending and not panel.busy)
+            assert panel.device.position[2] == -1.3
+            dialog.records["heavy"][1].click()
+            wait(lambda: not dialog.pending and not panel.busy)
+            assert dialog.heights["heavy"] == -1.3
             assert dialog.apply.isEnabled()
-            dialog.apply.click()
+            if not save:
+                dialog.lower.click()
+                wait(lambda: not dialog.pending and not panel.busy)
+                dialog.records["heavy"][1].click()
+                wait(lambda: not dialog.pending and not panel.busy)
+                dialog.reject()
+            else:
+                dialog.apply.click()
+            wait(lambda: not dialog.isVisible())
+            assert panel.pen_raised and panel.device.position[2] == panel.profile.pen_drive.up
+        except Exception as error:
+            outcomes.append(error)
         finally:
             if isinstance(dialog, PressureDialog) and dialog.isVisible():
-                dialog.reject()
+                dialog.done(QtWidgets.QDialog.DialogCode.Rejected)
 
+    outcomes = []
     try:
-        panel.set_document(snapshot, 0, True)
         panel.show()
+        library.show()
         panel.refresh_ports()
         library.install_online(package.getvalue())
+        assert library.options_button.isVisible() and not library.options_button.isEnabled()
         assert not any("书写压力变换" in action.text() for action in panel.plugin_commands.menu.actions())
         library.toggle.setChecked(True)
-        action = next(a for a in panel.plugin_commands.menu.actions() if a.text() == "书写压力变换…")
-        QtCore.QTimer.singleShot(30, configure)
-        action.trigger()
+        assert library.options_button.isEnabled()
+        assert not any("书写压力变换" in action.text() for action in panel.plugin_commands.menu.actions())
         panel.link_button.click()
         wait(lambda: panel.device and not panel.busy)
         panel.confirm_physical_dock()
         wait(lambda: panel.datum_located and not panel.busy)
+        assert panel.paper_page is None
+        for save in (True, False):
+            QtCore.QTimer.singleShot(30, lambda: configure(save=save))
+            library.options_button.click()
+            if outcomes:
+                raise outcomes[0]
+        stored = PlotterProfiles(tmp_path)
+        owner = library.selected().contribution.plugin_id
+        assert stored.pressure_mapping(panel.profile, owner) == PressureHeights(-1.25, -1.3)
+        assert stored.pressure_mapping(replace(panel.profile, pen_drive=PenDrive(down=-1.1)), owner) is None
+        panel.set_document(snapshot, 0, True)
         panel.measure_sheet(panel.sheet_context()[0], PageAlignment((0, 0)), panel.device)
         wait(lambda: panel.job and not panel.busy)
-        assert panel.pressure_for(panel.job) == PressureHeights(-1.25, -2.)
+        assert panel.pressure_for(panel.job) == PressureHeights(-1.25, -1.3)
+        start = len(wire.commands)
         panel.dry_button.click()
         wait(lambda: not panel.busy)
-        assert not any(b" X" in command and b" Z" in command for command in wire.commands)
+        assert not any(b" X" in command and b" Z" in command for command in wire.commands[start:])
         panel.write_button.click()
         wait(lambda: not panel.busy)
-        assert any(b" X" in command and b" Z" in command for command in wire.commands)
+        assert any(b" X" in command and b" Z" in command for command in wire.commands[start:])
         assert panel.journal.read() == (3, False)
         assert panel.device.position[2] == panel.profile.pen_drive.up
-        assert "轻笔 -1.25 mm，重笔 -2 mm" in accepted[-1]
+        assert "轻笔 -1.25 mm，重笔 -1.3 mm" in accepted[-1]
         library.toggle.setChecked(False)
         assert panel.pressure_for(panel.job) is None
     finally:
         panel.shutdown()
         library.close()
         panel.close()
+
+
+def test_legacy_pressure_command_opens_from_settings():
+    from inkstruct.editor.plugin_catalog import read_declaration
+
+    manifest = {"id": "org.inkstruct.writing-pressure", "manifest_version": 1,
+                "host": {"min": "0.2.12"}, "ui": "pressure.json"}
+    view = {"id": "pressure", "kind": "plotter.pressure_mapping", "context": "plotter.page_task",
+            "title": "书写压力变换"}
+    ui = {"schema_version": 1, "permissions": ["ui.contribute", "plotter.plan.read", "plotter.pressure.propose"],
+          "views": [view], "commands": [{"id": "writing-pressure", "label": "书写压力变换",
+                                        "open_view": "pressure", "enabled_when": [],
+                                        "placements": [{"surface": "plotter.menu", "anchor": "plotter.operations",
+                                                        "position": "within", "overflow": "more"}]}]}
+    files = {"plugin.json": manifest, "pressure.json": ui}
+    plugin = read_declaration(lambda name: json.dumps(files[name]).encode())
+    assert plugin.settings_view == view
+    assert plugin.commands == ()
+    view["context"] = "plugin.settings"
+    ui["settings_view"] = "pressure"
+    with pytest.raises(ValueError, match="只能从插件库打开"):
+        read_declaration(lambda name: json.dumps(files[name]).encode())

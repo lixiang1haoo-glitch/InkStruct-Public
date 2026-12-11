@@ -9,6 +9,7 @@ from uuid import uuid4
 from ..resource_catalog import atomic_json, catalog_write
 from .grbl import CARTESIAN_REPORT, COREXY_MOTOR_REPORT, DEFAULT_WRITE_FEED, MAX_WRITE_FEED, ControlEvidence, PenDrive, validate_z_feed
 from .physical import PaperRegistration, WorkArea, machine_point
+from .pressure import PressureHeights
 
 
 @dataclass(frozen=True)
@@ -288,6 +289,37 @@ class PlotterProfiles:
             records.pop(profile.id, None)
         atomic_json(self.path, data)
 
+    @staticmethod
+    def pressure_identity(profile):
+        return {"device": profile.serial or profile.port, "drive": asdict(profile.pen_drive),
+                "writing_height": profile.writing_height, "hold_required": profile.z_hold_required}
+
+    def pressure_mapping(self, profile, owner):
+        data = self.read()
+        record = data.get("pressure_mappings", {}).get(profile.id, {}).get(profile.active_pen, {})
+        if record.get("owner") != owner or record.get("identity") != self.pressure_identity(profile):
+            return None
+        try:
+            mapping = PressureHeights(**record["heights"])
+            mapping.validate(profile.pen_drive)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return mapping
+
+    @catalog_write
+    def save_pressure_mapping(self, profile, owner, mapping):
+        data = self.read()
+        if profile.id not in data["devices"]:
+            raise ValueError("写字机档案已移除。")
+        current = self._read_profile(data, profile.id)
+        identity = self.pressure_identity(profile)
+        if current.active_pen != profile.active_pen or self.pressure_identity(current) != identity:
+            raise ValueError("当前笔具或笔高已变化，请重新打开设置。")
+        mapping.validate(profile.pen_drive)
+        pens = data.setdefault("pressure_mappings", {}).setdefault(profile.id, {})
+        pens[profile.active_pen] = {"owner": owner, "identity": identity, "heights": asdict(mapping)}
+        atomic_json(self.path, data)
+
     @catalog_write
     def save(self, profile, *, select=True):
         data = self.read()
@@ -310,7 +342,8 @@ class PlotterProfiles:
         if identifier not in data["devices"]:
             raise ValueError("该写字机档案已移除。")
         del data["devices"][identifier]
-        for section in ("paper_marks", "reconnect_positions", "device_jog_steps", "stepper_delays", "corexy_control"):
+        for section in ("paper_marks", "reconnect_positions", "device_jog_steps", "stepper_delays",
+                        "corexy_control", "pressure_mappings"):
             data.get(section, {}).pop(identifier, None)
         if data["selected"] == identifier:
             data["selected"] = next(iter(data["devices"]), "")

@@ -48,8 +48,6 @@ class PanelPlugins:
     def mount(self, command, view, plugin):
         if view["kind"] == "plotter.page_orientation":
             callback = lambda: self.panel.open_orientation_dialog(view["title"])
-        elif view["kind"] == "plotter.pressure_mapping":
-            callback = lambda: self.panel.open_pressure_dialog(plugin, view["title"])
         else:
             callback = lambda: self.panel.open_plot_plugin(view, plugin) if plugin.options else self.panel.open_plot_plugin(view)
         placements = command["placements"]
