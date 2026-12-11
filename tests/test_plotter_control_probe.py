@@ -248,3 +248,78 @@ def test_saved_height_across_write_travel_pause_and_parking(drive):
     assert parked and end.position == (0., 0., drive.up)
     assert set(heights()) == {drive.up}
     assert link.confirm_datum_position(control).position == end.position
+
+
+@pytest.mark.parametrize("report_machine_position", [True, False])
+def test_corexy_reconnect_uses_fresh_offset_and_cartesian_motion(report_machine_position):
+    from inkstruct.plotter.grbl import COREXY_MOTOR_REPORT
+    from inkstruct.plotter.openink import SerialJob
+    from test_plotter_machine import CoreXYGrbl
+
+    serial = CoreXYGrbl()
+    serial.report_machine_position = report_machine_position
+    serial.position[:] = (15., 5., 4.)
+    drive = PenDrive(True, up=4., down=5.)
+    evidence = ControlEvidence(serial.firmware, 1., 1., drive, xy_report=COREXY_MOTOR_REPORT)
+    link, control = GrblLink(serial, drive=drive), MotionControl(drive=drive)
+    assert link.connect(evidence, confirm_stable=True).position == (15., 5., 4.)
+    assert link.control_verified and not any(c.startswith((b"$J=", b"G1 ")) for c in serial.commands)
+    session = SerialJob(link, control, None, 0, None)
+    session.receive_line(serial.motor_report("Idle", "15,5,4"))
+    assert b"WPos:15.0,5.0,4.0" in session.rx
+    link.move_to((17., 6.), WorkArea(0, 0, 20, 20), control, feed=2500)
+    assert serial.position == [17., 6., 4.]
+    assert any(b"X17.0000 Y6.0000" in command for command in serial.commands)
+    commands = len(serial.commands)
+    serial.offset = (1., 0., 8.)
+    with pytest.raises(MachineError, match="非零"):
+        link.move_to((18., 6.), None, control, feed=2500)
+    assert set(serial.commands[commands:]) <= {b"?"}
+
+
+@pytest.mark.parametrize("fault", ["wrong_y", "changed_reference"])
+def test_corexy_requires_independent_and_consistent_second_axis(fault):
+    from inkstruct.plotter.qt_connection import N1Worker
+    from test_plotter_machine import CoreXYGrbl
+
+    serial = CoreXYGrbl()
+    serial.position[:] = (15., 5., 0.)
+    link, control = GrblLink(serial), MotionControl()
+    link.connect(commissioning=True)
+    worker = N1Worker()
+    worker.needs_probe = True
+    assert worker.probe_coordinates(link, control, None, True, (1., 0.)).position == (16., 5., 0.)
+    assert worker.measured_control is None and worker.needs_probe
+    serial.commands.clear()
+    serial.bad_y = fault == "wrong_y"
+    if fault == "changed_reference":
+        serial.offset = (0., 0., 7.)
+    with pytest.raises(MachineError):
+        worker.probe_coordinates(link, control, None, True, (0., 1.))
+    assert worker.measured_control is None and worker.needs_probe
+    assert not any(c.startswith(b"G1 ") for c in serial.commands)
+    if fault == "changed_reference":
+        assert set(serial.commands) <= {b"?"}
+
+
+def test_corexy_profile_keeps_legacy_device_catalogue_readable(tmp_path):
+    from dataclasses import replace
+    from inkstruct.plotter.grbl import COREXY_MOTOR_REPORT
+    from inkstruct.plotter.profiles import DeviceProfile, PlotterProfiles
+
+    catalogue = PlotterProfiles(tmp_path)
+    drive = PenDrive()
+    cartesian = replace(DeviceProfile.create("Cartesian", "COM81"),
+                        control_evidence=ControlEvidence("[VER:1.1f:]", 1., 1., drive))
+    motor = replace(DeviceProfile.create("CoreXY", "COM82"),
+                    control_evidence=ControlEvidence("[VER:1.3a:]", 1., 1., drive, xy_report=COREXY_MOTOR_REPORT))
+    catalogue.save(cartesian)
+    catalogue.save(motor)
+    legacy_records = catalogue.read()["devices"]
+    assert "xy_report" not in legacy_records[cartesian.id]["control_evidence"]
+    assert legacy_records[motor.id]["control_evidence"] is None
+    assert {p.id: p.control_evidence for p in catalogue.devices()} == {
+        cartesian.id: cartesian.control_evidence, motor.id: motor.control_evidence,
+    }
+    catalogue.remove_device(motor.id)
+    assert motor.id not in catalogue.read().get("corexy_control", {})

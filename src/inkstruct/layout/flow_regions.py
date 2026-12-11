@@ -86,6 +86,19 @@ def ordinary_body_bounds(template, page, index, margins, pen):
     return free_body_bounds(bounds, margins, page, pen)
 
 
+def body_regions(flow, page, index, pen):
+    if not flow.named_fields:
+        return (ordinary_body_bounds(flow.template, page, index, flow.body_margins, pen),)
+    cursor = RegionCursor(flow.template, flow.body_margins, pen)
+    cursor.page_index = index
+    layout = flow.template.layout(index)
+    result = []
+    for i in range(len(cursor.frames[layout.layout_id])):
+        cursor.frame_index = i
+        result.append(cursor.bounds())
+    return tuple(result)
+
+
 class RegionCursor:
     def __init__(self, template, margins=(0, 0, 0, 0), pen=0):
         self.template = template

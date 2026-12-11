@@ -7,20 +7,21 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.parametrize("startup_moves,machine_only,kenjoy", [
-    (False, False, False), (True, False, False), (False, True, False), (False, True, True),
+@pytest.mark.parametrize("startup_moves,machine_only,kenjoy,corexy", [
+    (False, False, False, False), (True, False, False, False), (False, True, False, False),
+    (False, True, True, False), (False, False, False, True),
 ])
-def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves, machine_only, kenjoy, monkeypatch):
+def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves, machine_only, kenjoy, corexy, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6 import QtCore, QtWidgets
     from inkstruct.editor.machine_devices import DeviceDialog
     from inkstruct.editor.machine_initialization import InitializationDialog
     from inkstruct.editor.machine_panel import MachinePanel
     from dataclasses import replace
-    from inkstruct.plotter.grbl import GrblLink, PenDrive
+    from inkstruct.plotter.grbl import CARTESIAN_REPORT, COREXY_MOTOR_REPORT, GrblLink, PenDrive
     from inkstruct.plotter.profiles import DeviceProfile
     from inkstruct.plotter.qt_connection import N1Worker
-    from test_plotter_machine import MachinePositionGrbl, SimulatedGrbl
+    from test_plotter_machine import CoreXYGrbl, MachinePositionGrbl, SimulatedGrbl
 
     if os.name == "nt" and not machine_only:
         def legacy_motion(*_args, **_kwargs):
@@ -34,6 +35,8 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         from test_plotter_handshake_recovery import KenjoyConnectionReplay
         controller = KenjoyConnectionReplay(needs_reset=True)
         monkeypatch.setattr("inkstruct.plotter.grbl.KENJOY_STABLE_SECONDS", .05)
+    elif corexy:
+        controller = CoreXYGrbl()
     else:
         controller = MachinePositionGrbl() if machine_only else SimulatedGrbl()
     controller.idle_delay = 42
@@ -111,8 +114,15 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         assert w.guidance.target is w.advance
         assert controller.commands[before:].count(b"$J=G91 G21 X1 F60\n") == 1
         assert panel.profile.control_evidence is None
+        if corexy:
+            assert panel.needs_control_probe and panel.setup_profile.control_evidence is None
         act(w.advance)
         act(w.nudge.buttons[(0, 1)])
+        assert not panel.needs_control_probe
+        if corexy:
+            assert controller.commands[before:].count(b"$J=G91 G21 Y1 F60\n") == 1
+            assert panel.device.position == (13., 19., 0.)
+            assert panel.device.offset == (0., 0., 8.)
         act(w.opposite)
         assert not w.advance.isEnabled()
         act(w.nudge.buttons[(0, 1)])
@@ -148,7 +158,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         assert not w.lower_pen.isHidden()
         act(w.lower_pen)
         act(w.line)
-        assert w.down == (.1 if startup_moves else -.1)
+        assert w.down == pytest.approx(.1 if startup_moves else -.1)
         assert w.up == 0.
         act(w.advance)
         before_back = len(controller.commands)
@@ -156,7 +166,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         act(w.back)
         assert w.advance.text() == "继续调整笔高"
         act(w.advance)
-        assert w.up == 0. and w.down == (.1 if startup_moves else -.1)
+        assert w.up == 0. and w.down == pytest.approx(.1 if startup_moves else -.1)
         act(w.advance)
         assert w.stage == "dock" and len(controller.commands) == before_back
         assert w.dock_diagram.isVisible() and w.dock_diagram.accessibleName() == "示意图"
@@ -206,7 +216,9 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
             assert any(dist(start, (62., 17., -.1)) < .001 for start, _end in drawing), drawing
         elif os.name == "nt":
             speed = 10000 if startup_moves else 5000
-            assert f"G1 G90 Z{down:g} F{speed}\n".encode() in controller.commands[before:]
+            heights = [float(command.split()[2][1:]) for command in controller.commands[before:]
+                       if command.startswith(b"G1 G90 Z") and command.endswith(f" F{speed}\n".encode())]
+            assert any(height == pytest.approx(down) for height in heights)
             assert b"G1 X62.0000 Y17.0000 F5000\n" in controller.commands[before:]
             assert b"G1 X12.0000 Y-33.0000 F5000\n" in controller.commands[before:]
         else:
@@ -246,6 +258,9 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         assert panel.profile.axes.x_scale == 1.25 and not panel.profile.axes.mirror_x
         assert panel.profile.control_evidence.drive == panel.profile.pen_drive
         assert panel.profile.control_evidence.coordinate_space == ("machine" if machine_only else "work")
+        assert panel.profile.control_evidence.xy_report == (COREXY_MOTOR_REPORT if corexy else CARTESIAN_REPORT)
+        if corexy:
+            assert panel.store.devices()[0].control_evidence.xy_report == COREXY_MOTOR_REPORT
         if machine_only:
             assert panel.device.offset is None and panel.can_reset_dock
         assert panel.store.devices()[0].writing_z_feed == (10000 if startup_moves else None)

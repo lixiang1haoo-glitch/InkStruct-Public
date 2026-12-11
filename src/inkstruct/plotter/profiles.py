@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..resource_catalog import atomic_json, catalog_write
-from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, ControlEvidence, PenDrive, validate_z_feed
+from .grbl import CARTESIAN_REPORT, COREXY_MOTOR_REPORT, DEFAULT_WRITE_FEED, MAX_WRITE_FEED, ControlEvidence, PenDrive, validate_z_feed
 from .physical import PaperRegistration, WorkArea, machine_point
 
 
@@ -236,12 +236,37 @@ class PlotterProfiles:
                 # Preserve motor calibration and pen settings. A legacy datum
                 # was a user-named paper corner, never a verified parking spot.
                 profile = DeviceProfile.from_storage(item)
-                device = asdict(replace(profile, datum=None))
-                data["devices"][key] = device
+                self._store_profile(data, replace(profile, datum=None), key)
         return data
 
+    @staticmethod
+    def _read_profile(data, key):
+        profile = DeviceProfile.from_storage(data["devices"][key])
+        supplemental = data.get("corexy_control", {}).get(key)
+        if profile.control_evidence is None and supplemental:
+            evidence = ControlEvidence(**supplemental)
+            if evidence.xy_report == COREXY_MOTOR_REPORT and evidence.drive == profile.pen_drive:
+                return replace(profile, control_evidence=evidence)
+        return profile
+
     def devices(self):
-        return [DeviceProfile.from_storage(profile) for profile in self.read()["devices"].values()]
+        data = self.read()
+        return [self._read_profile(data, key) for key in data["devices"]]
+
+    @staticmethod
+    def _store_profile(data, profile, key):
+        record = asdict(profile)
+        evidence = record["control_evidence"]
+        supplemental = data.get("corexy_control", {})
+        if evidence and evidence["xy_report"] == COREXY_MOTOR_REPORT:
+            # Older releases must require commissioning on this device.
+            data.setdefault("corexy_control", {})[key] = evidence
+            record["control_evidence"] = None
+        else:
+            supplemental.pop(key, None)
+            if evidence and evidence["xy_report"] == CARTESIAN_REPORT:
+                evidence.pop("xy_report")
+        data["devices"][key] = record
 
     def stepper_record(self, profile):
         record = self.read().get("stepper_delays", {}).get(profile.id, {})
@@ -266,8 +291,7 @@ class PlotterProfiles:
     @catalog_write
     def save(self, profile, *, select=True):
         data = self.read()
-        device = asdict(profile)
-        data["devices"][profile.id] = device
+        self._store_profile(data, profile, profile.id)
         if select:
             data["selected"] = profile.id
         atomic_json(self.path, data)
@@ -286,7 +310,7 @@ class PlotterProfiles:
         if identifier not in data["devices"]:
             raise ValueError("该写字机档案已移除。")
         del data["devices"][identifier]
-        for section in ("paper_marks", "reconnect_positions", "device_jog_steps", "stepper_delays"):
+        for section in ("paper_marks", "reconnect_positions", "device_jog_steps", "stepper_delays", "corexy_control"):
             data.get(section, {}).pop(identifier, None)
         if data["selected"] == identifier:
             data["selected"] = next(iter(data["devices"]), "")
@@ -339,7 +363,7 @@ class PlotterProfiles:
     def move_dock(self, profile, old_origin, new_origin):
         data = self.read()
         stored = data["devices"].get(profile.id)
-        if stored is None or DeviceProfile.from_storage(stored) != profile:
+        if stored is None or self._read_profile(data, profile.id) != profile:
             raise ValueError("设备档案已变化，请重新读取后再设定停靠点。")
         old_datum = profile.datum
         if old_datum is None or not old_datum.boot_mode:
@@ -363,7 +387,7 @@ class PlotterProfiles:
             if profile.accepts_sheet(record):
                 record.update(virtual=rebase(record["virtual"]), generation=datum.id)
                 count += 1
-        data["devices"][profile.id] = asdict(updated)
+        self._store_profile(data, updated, profile.id)
         data.get("reconnect_positions", {}).pop(profile.id, None)
         atomic_json(self.path, data)
         return updated, count

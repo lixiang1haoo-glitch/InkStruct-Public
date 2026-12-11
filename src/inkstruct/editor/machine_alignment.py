@@ -7,6 +7,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..document.flow_template import FlowTemplate
 from ..document.schema import digest
 from ..document.template import PageTemplate
+from ..plotter.page_orientation import ParityOrientation, has_double_loop, preview_registration
 from ..plotter.profiles import PageAlignment
 from ..sample_preview import InkViewport, SampleView
 from ..settings_pages import label
@@ -56,12 +57,22 @@ class FixturePlacement:
 class AlignmentCanvas(InkViewport):
     picked = QtCore.Signal(float, float)
 
-    def __init__(self, size, backdrop):
+    def __init__(self, size, backdrop, *, page=None):
         view = SampleView()
         super().__init__(view)
         view.bounds = QtCore.QRectF(0, 0, *size)
         view.reset()
         self.backdrop = backdrop
+        self.orientation = 0
+        self.plan = QtGui.QPainterPath()
+        if page:
+            for stroke in page.strokes:
+                x, y = stroke.points[0]
+                self.plan.moveTo(x, y)
+                for x, y in stroke.points[1:]:
+                    self.plan.lineTo(x, y)
+                if len(stroke.points) == 1:
+                    self.plan.lineTo(x + .02, y)
         self.points = []
         self.editable = False
         self.checking = False
@@ -73,9 +84,13 @@ class AlignmentCanvas(InkViewport):
         # The paper itself can be aligned even without a background image.
         return True
 
+    def orient(self, point):
+        pose = preview_registration(self.view.bounds.width(), self.view.bounds.height(), self.orientation)
+        return QtCore.QPointF(*pose.place((point.x(), point.y())))
+
     def ink_clicked(self, position):
         inverse, invertible = self.drawing_transform().inverted()
-        spot = inverse.map(position)
+        spot = self.orient(inverse.map(position))
         if (self.editable or self.checking) and invertible and self.view.bounds.contains(spot):
             self.picked.emit(spot.x(), spot.y())
 
@@ -86,22 +101,144 @@ class AlignmentCanvas(InkViewport):
         transform = self.drawing_transform()
         rect = transform.mapRect(self.view.bounds)
         painter.fillRect(rect, QtGui.QColor("white"))
-        if not self.backdrop.isNull():
-            painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
-            painter.drawImage(rect, self.backdrop)
         painter.save()
         painter.setClipRect(rect)
+        if not self.backdrop.isNull() or not self.plan.isEmpty():
+            page_to_view = QtGui.QTransform(transform)
+            if self.orientation == 180:
+                page_to_view.translate(self.view.bounds.width(), self.view.bounds.height())
+                page_to_view.scale(-1, -1)
+            painter.save()
+            painter.setWorldTransform(page_to_view)
+            if not self.backdrop.isNull():
+                painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawImage(self.view.bounds, self.backdrop)
+            painter.setPen(QtGui.QPen(QtGui.QColor("#334155"), .27))
+            painter.drawPath(self.plan)
+            if not self.plan.isEmpty():
+                painter.setPen(QtGui.QPen(QtGui.QColor("#477aa6"), .24, QtCore.Qt.PenStyle.DashLine))
+                painter.drawRect(self.plan.boundingRect().adjusted(-.8, -.8, .8, .8))
+            painter.restore()
+        labels = {}
         for title, (x, y) in self.points:
-            spot = transform.map(QtCore.QPointF(x, y))
-            painter.setPen(QtGui.QPen(QtGui.QColor("#005c92"), 2))
-            painter.drawLine(spot - QtCore.QPointF(7, 0), spot + QtCore.QPointF(7, 0))
-            painter.drawLine(spot - QtCore.QPointF(0, 7), spot + QtCore.QPointF(0, 7))
-            painter.drawText(spot + QtCore.QPointF(7, 15), title)
+            spot = transform.map(self.orient(QtCore.QPointF(x, y)))
+            if title == "停靠点":
+                painter.setPen(QtGui.QPen(QtGui.QColor("#2456ad"), 2))
+                painter.drawRect(QtCore.QRectF(spot.x() - 6, spot.y() - 6, 12, 12))
+            elif title == "当前笔尖":
+                painter.setPen(QtGui.QPen(QtGui.QColor("#cf253c"), 2))
+                painter.drawEllipse(spot, 3, 3)
+            else:
+                painter.setPen(QtGui.QPen(QtGui.QColor("#198348"), 2))
+                painter.drawLine(spot - QtCore.QPointF(7, 0), spot + QtCore.QPointF(7, 0))
+                painter.drawLine(spot - QtCore.QPointF(0, 7), spot + QtCore.QPointF(0, 7))
+            labels.setdefault((spot.x(), spot.y()), []).append(title)
+        painter.setPen(QtGui.QColor("#005c92"))
+        metrics = painter.fontMetrics()
+        for (px, py), titles in labels.items():
+            spot = QtCore.QPointF(px, py)
+            title = metrics.elidedText(" · ".join(titles), QtCore.Qt.TextElideMode.ElideRight,
+                                       max(1, int(rect.width()) - 16))
+            width = metrics.horizontalAdvance(title)
+            x = spot.x() + 8 if spot.x() + 8 + width <= rect.right() else spot.x() - width - 8
+            x = max(rect.left() + 4, x)
+            y = spot.y() + 15 if spot.y() + 15 <= rect.bottom() else spot.y() - 8
+            painter.drawText(QtCore.QPointF(x, y), title)
         painter.restore()
 
 
+class PageOrientationDialog(QtWidgets.QDialog):
+    def __init__(self, panel, page, backdrop, title, orientation, mark, *, template=None, page_count=1,
+                 rule=None, single_page=False, override=None):
+        super().__init__(panel)
+        self.setWindowTitle(title)
+        self.resize(590, 570)
+        self.setObjectName("page_orientation_dialog")
+        self.page = page
+        self.template = template
+        self.override = override
+        self.parity_allowed = not single_page and (page_count > 1 or has_double_loop(template))
+        self.loop_available = has_double_loop(template) and bool(template.start_pages)
+        layout = QtWidgets.QVBoxLayout(self)
+        self.heading = label("")
+        layout.addWidget(self.heading)
+        self.canvas = AlignmentCanvas((page.width_mm, page.height_mm), backdrop, page=page)
+        self.canvas.setAccessibleName("转向预览 · 页首、对位点和计划笔迹")
+        layout.addWidget(self.canvas, 1)
+        self.scopes = QtWidgets.QComboBox()
+        self.scopes.setObjectName("orientation_scope")
+        self.scopes.setAccessibleName("纸面摆放规则")
+        self.scopes.addItem("只设置当前页", "this_page")
+        if self.parity_allowed:
+            self.scopes.addItem("奇数页 0°，偶数页旋转 180°", "even")
+            self.scopes.addItem("奇数页旋转 180°，偶数页 0°", "odd")
+            if rule:
+                self.scopes.addItem("关闭奇偶页规则", "off")
+                self.scopes.setCurrentIndex(self.scopes.findData(rule.rotate))
+            layout.addWidget(self.scopes)
+        else:
+            self.scopes.hide()
+        self.directions = QtWidgets.QComboBox()
+        self.directions.setObjectName("orientation_angle")
+        self.directions.setAccessibleName("纸面摆放方向")
+        self.directions.addItem("旋转 180°", 180)
+        self.directions.addItem("正常摆放 0°", 0)
+        self.directions.setCurrentIndex(self.directions.findData(orientation))
+        layout.addWidget(self.directions)
+        self.loop_check = QtWidgets.QCheckBox("仅应用于循环页，跳过起始页")
+        self.loop_check.setObjectName("orientation_loop_only")
+        self.loop_check.setChecked(bool(self.loop_available and rule and rule.loop_only))
+        layout.addWidget(self.loop_check)
+        self.guide = label("")
+        layout.addWidget(self.guide)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        apply = buttons.addButton("应用摆放方向", QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
+        apply.setObjectName("apply_page_orientation")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.canvas.points = [("原稿页首", (page.width_mm / 2, min(7, page.height_mm / 8))), ("对位点", mark.a)]
+        self.scopes.currentIndexChanged.connect(self.refresh)
+        self.directions.currentIndexChanged.connect(self.refresh)
+        self.loop_check.toggled.connect(self.refresh)
+        self.refresh()
+
+    @property
+    def scope(self):
+        return self.scopes.currentData()
+
+    @property
+    def rule(self):
+        return ParityOrientation(self.scope, self.loop_check.isChecked()) if self.scope in {"even", "odd"} else None
+
+    @property
+    def orientation(self):
+        return self.directions.currentData()
+
+    def refresh(self, *_):
+        rule = self.rule
+        within_rule = rule.angle(self.page.index, self.template) if rule else None
+        angle = (self.orientation if self.scope == "this_page" else
+                 within_rule if within_rule is not None else self.override or 0)
+        self.canvas.orientation = angle
+        heading = "旋转 180°" if angle == 180 else "正常摆放 0°"
+        if rule and within_rule is None:
+            heading += " · 起始页"
+        self.heading.setText(f"第 {self.page.index + 1} 页 · {heading}")
+        self.directions.setVisible(self.scope == "this_page")
+        self.loop_check.setVisible(bool(rule and self.loop_available))
+        if rule:
+            self.guide.setText("按文档页码判断奇偶，起始页也计入页码。应用会替换范围内的逐页方向设置。")
+        elif self.scope == "off":
+            self.guide.setText("原先跟随规则的页面改为 0°。有单页设置的页面保留其摆放方向。")
+        else:
+            self.guide.setText("保持书写面朝上，把本子转到预览的方向。应用后需重新对位并抬笔试走。")
+        self.canvas.update()
+
+
 class AlignmentDialog(QtWidgets.QDialog):
-    def __init__(self, panel, key, size, mark, title, *, recovery=False, temporary=False, archived=False):
+    def __init__(self, panel, key, size, mark, title, *, recovery=False, temporary=False, archived=False,
+                 orientation=None):
         super().__init__(panel)
         self.panel = panel
         self.key = key
@@ -109,19 +246,24 @@ class AlignmentDialog(QtWidgets.QDialog):
         self.mark = mark
         self.recovery = recovery
         self.temporary = temporary
+        self.orientation = orientation
         self.setWindowTitle(("恢复停靠点" if recovery else "临时对位" if temporary else "纸面原点") + " · " + title)
         self.resize(680, 600)
         col = QtWidgets.QVBoxLayout(self)
         page = None if archived else panel.snapshot.pages[panel.paper_page.index]
         backdrop = QtGui.QImage.fromData(page.background.png_bytes(), "PNG") if page and page.background else QtGui.QImage()
-        self.canvas = AlignmentCanvas(size, backdrop)
-        self.canvas.editable = not (temporary or recovery)
+        self.canvas = AlignmentCanvas(size, backdrop, page=panel.paper_page if orientation is not None else None)
+        self.canvas.orientation = orientation or 0
+        self.canvas.editable = orientation is not None or not (temporary or recovery)
         self.canvas.picked.connect(self.pick)
         col.addWidget(self.canvas, 1)
         if archived:
             col.addWidget(label(f'请放入此版式的原规格印刷纸（{size[0]:g} × {size[1]:g} mm）。'))
-        col.addWidget(label("请按原挡边摆纸，把笔尖移到标记。" if self.mark else
-                            "请点击纸面标记，再把笔尖移到该处。"))
+        if orientation is not None:
+            col.addWidget(label(f"按预览的 {orientation}° 方向摆纸。可重新选定对位点，再将笔尖移到对应位置。"))
+        else:
+            col.addWidget(label("请按原挡边摆纸，把笔尖移到标记。" if self.mark else
+                                "请点击纸面标记，再把笔尖移到该处。"))
         self.pad = panel.motion_controls(panel.jog)
         col.addWidget(self.pad)
         self.pen = panel.button("抬笔", panel.toggle_pen)
@@ -144,6 +286,11 @@ class AlignmentDialog(QtWidgets.QDialog):
         p = self.panel
         ready = bool(p.device and self.session == p.connection_id and not p.busy)
         self.canvas.points = [("纸面原点", self.mark.a)] if self.mark else []
+        if (self.orientation is not None and self.mark and p.registration and p.paper_page and
+                p.registration.anchor == self.mark.a and p.page_orientation == self.orientation and
+                self.sheet is not None and self.sheet[0] is p.snapshot and self.sheet[1] == p.paper_page.index):
+            from .position_markers import paper_landmarks
+            self.canvas.points.extend((marker.hint, marker.point) for marker in paper_landmarks(p, p.registration).values())
         self.canvas.update()
         p.refresh_motion_controls(self.pad, ready)
         p.refresh_pen_button(self.pen)
@@ -159,7 +306,8 @@ class AlignmentDialog(QtWidgets.QDialog):
                 self.panel.restore_from_sheet(self.key, self.mark, status)
             elif (self.panel.snapshot is self.sheet[0] and self.panel.current_page_ready()
                   and self.panel.paper_page.index == self.sheet[1]):
-                self.panel.measure_sheet(self.key, self.mark, status, recovery=self.recovery, temporary=self.temporary)
+                self.panel.measure_sheet(self.key, self.mark, status, recovery=self.recovery,
+                                         temporary=self.temporary, orientation=self.orientation)
             else:
                 return
             self.accept()

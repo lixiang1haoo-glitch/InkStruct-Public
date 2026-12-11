@@ -192,6 +192,13 @@ def verify_extension(kind, data, checked, shapes):
                     re.fullmatch(r"extensions/snapshots/[a-z0-9][a-z0-9_-]{0,63}\.json", path),
                     "原轨迹快照引用无效")
             shape = trajectory_shape(checked.json(path))
+        if shape is None and kind in ("pressure", "timing"):
+            # Index opening validates the channel schema. The glyph loader
+            # checks point counts against the actual trajectory before use.
+            rows = entry["values" if kind == "pressure" else "t_ms"]
+            require(isinstance(rows, list) and all(isinstance(row, list) for row in rows),
+                    "动态扩展数组无效")
+            shape = list(map(len, rows))
         require(entry["trajectory_digest"] == checked.members[path]["sha256"],
                 "扩展和轨迹摘要不匹配")
         if kind == "pressure":

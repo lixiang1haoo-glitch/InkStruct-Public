@@ -10,7 +10,7 @@ from time import monotonic, sleep
 from .grbl import (
     STATIONARY_TOLERANCE_MM, CommandRejected, MachineError,
     PenHeightUnconfirmed, PageInterrupted, PageStopped, Stopped,
-    decode_status, machine_point, retry_progress,
+    machine_point, retry_progress,
 )
 
 _CALLBACK = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t)
@@ -105,7 +105,7 @@ class SerialJob:
         if link.trace and not getattr(link.serial, "trace_raw", False):
             link.trace.record("RX", line)
         if line.startswith("<"):
-            status = decode_status(line, link.native_offset, last_axis=link.drive.last_axis)
+            status = link.decode_feedback(line)
             link.native_status = status
             if self.probe_observer is not None and status.position is not None:
                 self.probe_observer(status.position)
@@ -293,7 +293,7 @@ def write_page(link, page, area, control, *, feed, start=0, height=None, z_feed=
             raise
         state = link.require_idle()
         raise PageStopped("作业已停止。", state)
-    page.check(area, state.position[:2])
+    page.check(area, state.position[:2], dry_run=dry_run, start_index=start)
     if timing is not None:
         timing.bind(link, state, feed, height, z_feed)
     while start < len(page.strokes):

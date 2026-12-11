@@ -11,14 +11,17 @@ from .han_variation import HanVariation
 from .images import MAX_IMAGE_CATALOG_BYTES, MAX_IMAGE_RESOURCES, ImageStyle, RasterResource
 from .line_svg import SCHEMA as SVG_SCHEMA
 from .line_svg import LineSvgResource
+from .plugin_effect import PluginEffect
 from .table_style import TableStyle
 from .template import PageTemplate, TemplateBinding, template_from_record
 
-FLOW_STYLE_VERSIONS = tuple(f"inkstruct_flow_style_v{version}" for version in range(1, 10))
+FLOW_STYLE_VERSIONS = tuple(f"inkstruct_flow_style_v{version}" for version in range(1, 11))
 BODY_MARGIN_FIELDS = ("body_margin_top_mm", "body_margin_right_mm", "body_margin_bottom_mm", "body_margin_left_mm")
 
 
 def omit_versioned_fields(record):
+    if not record["plugin_effects"]:
+        record.pop("plugin_effects")
     version = FLOW_STYLE_VERSIONS.index(record["schema_version"]) + 1
     for introduced, keys in ((3, ("latin_spacing",)), (4, ("punctuation_spacing",)),
                              (5, ("paragraph_align", "han_variation")), (6, ("han_spacing",)),
@@ -64,6 +67,7 @@ class FlowStyle:
     body_margin_right_mm: float = 0
     body_margin_bottom_mm: float = 0
     body_margin_left_mm: float = 0
+    plugin_effects: tuple[PluginEffect, ...] = ()
 
     @property
     def body_margins(self):
@@ -81,6 +85,8 @@ class FlowStyle:
 
     def layout_record(self):
         record = asdict(self)
+        if not self.plugin_effects:
+            record.pop("plugin_effects")
         if not any(self.body_margins):
             for key in BODY_MARGIN_FIELDS:
                 record.pop(key)
@@ -133,6 +139,14 @@ class FlowStyle:
             raise ValueError("Invalid cell paragraph settings")
         if cells != (0, 1, 1) or self.grid_align != "left":
             version = max(version, 7)
+        effects = tuple(PluginEffect(**v) if isinstance(v, dict) else v for v in self.plugin_effects)
+        if len(effects) > 32 or any(not isinstance(v, PluginEffect) for v in effects):
+            raise ValueError("文档的插件排版结果超过限制或格式无效。")
+        object.__setattr__(self, "plugin_effects", effects)
+        if effects:
+            version = max(version, 9)
+        elif version == 9:
+            version = 8
         object.__setattr__(self, "schema_version", FLOW_STYLE_VERSIONS[version])
         corrections = tuple(GlyphCorrection(**v) if isinstance(v, dict) else v
                             for v in self.glyph_corrections)

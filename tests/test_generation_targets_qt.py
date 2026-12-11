@@ -17,8 +17,8 @@ f=w.centralWidget()
 from inkstruct.generation_parallel import WORKER_PRESETS
 assert f.parallelism.currentData()=='auto'
 assert [f.parallelism.itemData(i) for i in range(f.parallelism.count())] == ['auto', 1, *WORKER_PRESETS, 'max']
-assert f.method.currentData() == 'v636'
-assert not f.same_character.isHidden() and f.same_character.isChecked()
+assert f.method.currentData() == 'v638'
+assert not hasattr(f, 'same_character') and f.options_panel.isHidden()
 assert f.candidate_limit.isEnabled()
 assert not f.target_current_button.isEnabled()
 source='孔正孔 $U_{正}=1$ [止](https://example.org/网址)'

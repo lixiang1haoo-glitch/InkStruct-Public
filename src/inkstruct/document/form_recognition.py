@@ -14,11 +14,11 @@ from .paper_candidates import body_candidates, groups, horizontal, segments
 from .template import Region
 
 
-def form_lines(ink):
+def form_lines(ink, *, width_limit=.5):
     h, w = ink.shape
     strokes = horizontal(horizontal(ink, 5, close=True), max(20, w // 20), close=False)
     for x, y, a, b, _ in segments(strokes):
-        if not (0.055 * w < a < 0.5 * w and b < 0.009 * h and x > 0.03 * w and y > 0.04 * h):
+        if not (0.055 * w < a < width_limit * w and b < 0.009 * h and x > 0.03 * w and y > 0.04 * h):
             continue
         height = max(8, round(h * 0.020))
         # Text immediately to the left, clean paper above the underline.

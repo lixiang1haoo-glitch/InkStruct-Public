@@ -24,6 +24,29 @@ def access_rules(path):
     ).strip()
 
 
+def verify_locked_upgrade(installer, installed, output, env):
+    workspace = output / "mcp-guard-workspace"
+    workspace.mkdir()
+    tool = installed / "InkStructTool.exe"
+    prior = tool.stat().st_mtime_ns, digest(tool)
+    with subprocess.Popen([str(tool), "--inkstruct-mcp", "--workspace", str(workspace)],
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          cwd=workspace, env=env, creationflags=subprocess.CREATE_NO_WINDOW) as mcp:
+        try:
+            blocked = subprocess.run(f'"{installer}" /S /ISOLATED /D={installed}', env=env, cwd=output,
+                                     timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+            assert blocked.returncode == 12, blocked.returncode
+            assert mcp.poll() is None, "Silent setup must not stop existing processes"
+            assert (tool.stat().st_mtime_ns, digest(tool)) == prior
+        finally:
+            mcp.stdin.close()
+            try:
+                mcp.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                mcp.kill()
+                mcp.wait()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--installer-build", type=Path, required=True)
@@ -60,6 +83,7 @@ def main():
     control.touch()
     expected_rules = access_rules(control)
     assert access_rules(reference) == expected_rules
+    verify_locked_upgrade(installer, installed, output, env)
     # Recreate the 0.1.152 staging move before upgrading a renamed reference.
     with tempfile.TemporaryDirectory(dir=library) as private:
         staged = Path(private) / reference.name
@@ -89,6 +113,7 @@ def main():
         raise ValueError(f"Uninstall did not remove only the installed payload: {remaining[:10]}")
     assert reference.is_file() and reference.stat().st_mtime_ns == modified
     result = {"reference_font_mixed_and_formula_coverage": True, "reference_font_clean_upgrade_uninstall": True, "installer_sha256": record["sha256"], "installed_zip_members_exact": len(members),
+              "silent_upgrade_blocked_while_mcp_running": True,
               "native": native, "uninstall_preserved_synthetic_user_data": True,
               "shell_integration_skipped_for_isolation": True}
     (output / "installer-verification.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

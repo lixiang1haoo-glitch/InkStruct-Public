@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from hashlib import sha256
 import io
 import json
 import math
@@ -21,6 +22,7 @@ from .document.template_authoring import (
     template_json,
 )
 from .mcp_template_calibration import FULL_IMAGE, detect_paper_box, resolve_calibration
+from .mcp_template_fields import field_candidates, field_detail, label_key, match_fields
 
 
 def box_percent(box):
@@ -132,10 +134,35 @@ def image_result(image):
     return {"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(out.getvalue()).decode("ascii")}
 
 
-def inspect_image(path):
-    image = decode_reference_image(read_image_bytes(path))
+def cached_fields(workspace, image, table, raw):
+    digest = sha256(raw).hexdigest()
+    cache = workspace.template_field_cache
+    if digest not in cache:
+        if len(cache) >= 8:
+            del cache[next(iter(cache))]
+        cache[digest] = field_candidates(image, table, digest)
+    return cache[digest]
+
+
+def inspect_image(workspace, path, requested_labels=()):
+    raw = read_image_bytes(path)
+    image = decode_reference_image(raw)
+    table = detect_table(image)
+    fields = [dict(field, index=i) for i, field in enumerate(cached_fields(workspace, image, table, raw), 1)]
+    matches = match_fields(fields, requested_labels)
+    focus = list(dict.fromkeys(i for match in matches for i in match["field_indices"]))
+    attachments = [image_result(image)]
+    for i in (focus or list(range(1, len(fields)+1)))[:12]:
+        field = fields[i-1]
+        field["detail_content_index"] = len(attachments)+1
+        attachments.append(image_result(field_detail(image, field, i)))
     data = {
-        "status": "ok", "image": path.name, "pixel_size": list(image.size), "table": detect_table(image),
+        "status": "ok", "image": path.name, "pixel_size": list(image.size), "table": table,
+        "printed_fields": fields, "requested_label_matches": matches,
+        "field_evidence_note": ("印刷标签为本机 OCR 结果。局部图以橙框标标签，蓝框标填写区或其顶部；"
+                                "detail_content_index 是 MCP content 数组下标，整页图在下标 1。"
+                                "请先核对标签、填写区及作用范围，再传用该图的 candidate_id。"
+                                "无框的标签只有印刷证据或 parts 分区。没有可靠候选时可查整页图。"),
         "detected_paper_box_pct": detect_paper_box(image),
         "paper_edge_note": "未找到有对比的四边时，图像的白边不代表实体纸边。整页电子导出或已确认的无裁边扫描可用 full_sheet。",
         "printed_ink_bands": ink_bands(image),
@@ -143,11 +170,30 @@ def inspect_image(path):
         "coordinates": "百分比坐标从整张图片左上角起算，范围 0–100。",
         "physical_size": "原始图片的像素尺寸和自动识别的表框不等于实物纸张尺寸。",
     }
-    return data, (image_result(image),)
+    return data, attachments
 
 
-def layout_frames(page, detected):
+def layout_frames(page, detected, candidates=()):
+    known = {field["candidate_id"]: field for item in candidates
+             for field in (item, *item.get("parts", ())) if "candidate_id" in field}
     frames = [dict(frame) for frame in page.get("frames", ())]
+    used_candidates = set()
+    for frame in frames:
+        candidate_id = frame.get("candidate_id")
+        if candidate_id is None:
+            if "label" not in frame or "box_pct" not in frame:
+                raise ValueError("手工填写区须提供 label 和 box_pct。")
+            continue
+        candidate = known.get(candidate_id)
+        if not candidate:
+            raise ValueError("找不到这个图像的填写区候选，请重新检查图片。")
+        if candidate_id in used_candidates or "box_pct" in frame:
+            raise ValueError("每个候选只可使用一次，并由候选提供填写区坐标。")
+        if "label" in frame and label_key(frame["label"]) != label_key(candidate["label"]):
+            raise ValueError(f"填写区名称与印刷标签「{candidate['label']}」不符。请核对候选。")
+        used_candidates.add(candidate_id)
+        frame["label"] = candidate["label"]
+        frame["box_pct"] = candidate["box_pct"]
     auto = page.get("table_columns", ())
     if auto:
         if not detected:
@@ -239,7 +285,8 @@ def build_template(name, pages, summary, start_pages, loop_pages, sheet_size_mm)
                         fields=tuple(fields.values()), mode="preprinted", calibration="user-measured")
 
 
-def create_template(workspace, name, pages, start_pages, loop_pages, output_name, sheet_size_mm=None):
+def create_template(workspace, name, pages, start_pages, loop_pages, output_name, sheet_size_mm=None,
+                    preview_only=False):
     ids = [page["id"] for page in pages]
     if len(ids) != len(set(ids)) or set((*start_pages, *loop_pages)) != set(ids):
         raise ValueError("每张图片须有唯一版式 ID，起始序列和循环序列须引用全部版式。")
@@ -250,11 +297,14 @@ def create_template(workspace, name, pages, start_pages, loop_pages, output_name
     summary = []
     for page in pages:
         image_path = workspace.input(page["image"], {".jpg", ".jpeg", ".png"})
-        image = decode_reference_image(read_image_bytes(image_path))
+        raw = read_image_bytes(image_path)
+        image = decode_reference_image(raw)
         detected = detect_table(image)
         table = (box_percent(page["table_box_pct"]) if "table_box_pct" in page
                  else tuple(detected["outer_box_pct"]) if detected else None)
-        frames = layout_frames(page, detected)
+        candidates = (cached_fields(workspace, image, detected, raw)
+                      if any("candidate_id" in frame for frame in page.get("frames", ())) else ())
+        frames = layout_frames(page, detected, candidates)
         reference = page.get("reference")
         if reference and page.get("table_mm"):
             raise ValueError(f"{page['id']} 请用 reference 或 table_mm 提供一组对应这个版式的实测区域。")
@@ -284,7 +334,7 @@ def create_template(workspace, name, pages, start_pages, loop_pages, output_name
 
     size, missing, question = resolve_calibration(summary, sheet_size_mm)
     review_needed = any(row["review_printed_ink"] for row in summary)
-    template = (None if missing or review_needed
+    template = (None if preview_only or missing or review_needed
                 else build_template(name, pages_data, summary, start_pages, loop_pages, size))
     output.mkdir(exist_ok=False)
     for row, (page, image, frames, table) in zip(summary, pages_data):
@@ -297,8 +347,12 @@ def create_template(workspace, name, pages, start_pages, loop_pages, output_name
         if template:
             svg = output / f"{page['id']}-geometry.svg"
             svg.write_text(geometry_preview(template, page["id"]), encoding="utf-8")
+    if preview_only:
+        status = "needs_review" if review_needed else "preview_ready"
+    else:
+        status = "needs_input" if missing else "needs_review" if review_needed else "template_created"
     result = {
-        "status": "needs_input" if missing else "needs_review" if review_needed else "template_created",
+        "status": status,
         "frame_review_count": sum(len(row["review_printed_ink"]) for row in summary),
         "missing": missing,
         "start_pages": start_pages,
@@ -309,7 +363,7 @@ def create_template(workspace, name, pages, start_pages, loop_pages, output_name
         "sheet_size_source": ("measured_paper" if sheet_size_mm else "measured_reference") if size else None,
         "preview_legend": "蓝框为填写区，绿框为实测参照或检测表框，橙框为纸边，红框需要调整。",
     }
-    if question:
+    if question and not preview_only:
         result["next_question"] = question
     if template:
         target = output / "template.json"
@@ -317,7 +371,9 @@ def create_template(workspace, name, pages, start_pages, loop_pages, output_name
         result["template"] = str(target)
     else:
         result["preview_only"] = True
-        if any(item["field"] == "calibration_conflict" for item in missing):
+        if preview_only:
+            result["guidance"] = "这是供核对填写区和页序的预览。正式制作时再处理毫米标定。"
+        elif any(item["field"] == "calibration_conflict" for item in missing):
             result["guidance"] = ("现有 PNG 是几何草稿。请保留每页的原始实测值，交付草稿并只问 next_question。"
                                   "等用户核对后再重试，不能删去有冲突的实测值或任选一页作为统一比例。")
         elif missing:

@@ -234,9 +234,24 @@ page.zoom.activated.emit(0)
 assert canvas.angle==90 and canvas.fitted
 page.buttons["选择"].click()
 assert (screen-canvas.viewportTransform().map(C.QPointF(20,30))).manhattanLength()<1e-6
+assert panel.select_page_orientation(180)
+assert panel.job is None and set(markers.items) == {"origin"}
+panel.measure_sheet(key, PageAlignment((page.doc.width, page.doc.height)), panel.device, orientation=180)
+wait(lambda: panel.job is not None)
+assert panel.job.registration.cosine == -1 and panel.orientation_trial_needed()
+for placed, stroke in zip(panel.job.strokes, panel.paper_page.strokes, strict=True):
+    assert placed.points == tuple(panel.job.registration.place(point) for point in stroke.points)
+assert before == page.doc.snapshot()
+panel.jog(4, 6)
+wait(lambda: not panel.busy)
+marker_pose=panel.registration
+assert markers.items["origin"].point==marker_pose.anchor
+assert markers.items["dock"].point==marker_pose.unplace(panel.frame)
+assert markers.items["tip"].point==marker_pose.unplace(panel.device.position[:2])
+assert markers.items["tip"].point!=markers.items["dock"].point
 panel.link_button.click()
 wait(lambda:panel.device is None and not panel.busy)
-assert set(markers.items)=={"dock","origin"}
+assert set(markers.items)=={"origin"}
 observed=[True]
 def close_resources():
     d=app.activeModalWidget()

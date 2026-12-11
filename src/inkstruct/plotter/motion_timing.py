@@ -96,10 +96,12 @@ class WritingEstimate:
             return 0.
         scale = self.scale
         if completed and active_elapsed is not None:
-            # Blend the observed pace with a short prior to limit early noise.
+            # Hold the cold pace through the first 20 modeled seconds, then
+            # introduce the observed pace gradually over the next 40 seconds.
             expected = (self.seconds[0] - tail) * scale
-            pace = (active_elapsed + 20.) / (expected + 20.)
-            scale *= min(2., max(.5, pace))
+            weight = min(1., max(0., (expected - 20.) / 40.))
+            pace = min(2., max(.5, (active_elapsed + 20.) / (expected + 20.)))
+            scale *= 1. + weight * (pace - 1.)
         return tail * scale + _FINAL_CONFIRM_SECONDS  # Half of the 40 ms final status poll.
 
 

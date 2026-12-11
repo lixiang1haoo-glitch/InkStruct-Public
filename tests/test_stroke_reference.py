@@ -5,36 +5,12 @@ import unittest
 from pathlib import Path
 
 from inkstruct.stroke_reference import (
-    highlighted_stroke_index,
     load_reference_bundle,
     write_reference_bundle,
 )
 
 
 class StrokeReferenceTests(unittest.TestCase):
-    def test_highlight_moves_from_active_to_next_on_pen_release(self):
-        self.assertEqual(
-            highlighted_stroke_index(0, pen_down=False, expected_stroke_count=3),
-            0,
-        )
-        self.assertEqual(
-            highlighted_stroke_index(1, pen_down=True, expected_stroke_count=3),
-            0,
-        )
-        self.assertEqual(
-            highlighted_stroke_index(1, pen_down=False, expected_stroke_count=3),
-            1,
-        )
-        self.assertEqual(
-            highlighted_stroke_index(2, pen_down=True, expected_stroke_count=3),
-            1,
-        )
-
-    def test_highlight_stops_after_expected_strokes(self):
-        self.assertIsNone(highlighted_stroke_index(3, pen_down=False, expected_stroke_count=3))
-        self.assertIsNone(highlighted_stroke_index(4, pen_down=True, expected_stroke_count=3))
-        self.assertIsNone(highlighted_stroke_index(0, pen_down=False, expected_stroke_count=0))
-
     def test_compressed_reference_bundle_round_trip(self):
         references = {
             "十": [

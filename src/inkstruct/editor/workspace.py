@@ -133,6 +133,10 @@ def organize_workspace(w):
     w.settings_shortcut = w.settings_button.settings_shortcut
     w.menuBar().setCornerWidget(w.settings_button, QtCore.Qt.Corner.TopRightCorner)
     action(file_menu, '载入当前字库全部字', w.load_all)
+    if sys.platform == "win32":
+        from .live_document import LiveDocument
+
+        w.live_document = LiveDocument(w, tool("与 AI 协作…"))
     w.export_button = tool("导出…", w.export_document)
     w.export_button.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
     w.export_button.setObjectName("document_export")

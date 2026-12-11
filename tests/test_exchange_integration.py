@@ -54,21 +54,55 @@ def test_exchange_and_legacy_document_roundtrips(tmp_path, monkeypatch):
         assert name not in (codec.EXTENSIONS["pressure"], codec.EXTENSIONS["timing"])
         return read(z, name, *args, **kwargs)
 
-    monkeypatch.setattr(ZipFile, "read", geometry_reads_only)
-    package = cached_font(installed)
+    with monkeypatch.context() as metadata:
+        metadata.setattr(ZipFile, "read", geometry_reads_only)
+        package = cached_font(installed)
     assert package.identity != original.identity and package.identity["font_id"] == original.identity["font_id"]
     assert find_font_release(library, release_identity(package.identity)) == installed
     assert summarize(installed)["manifest"]["package_kind"] == "exchange"
     assert inspect_font(installed, "A", "A")["samples"] == 2
+    glyphs = tuple(package.glyphs("A"))
+    assert any("t_ms" in p for glyph in glyphs for stroke in glyph.font_core["trajectory"]["strokes"]
+               for p in stroke["points"])
     resolver = AssetResolver(embedded=package.glyphs("A"), font_identity=release_identity(package.identity))
     layout = layout_markdown(doc, resolver)
     assert layout.exportable
+    assert any(op.pressures for op in layout.pages[0].paint_ops)
     assert [v.resolved_style for v in resolver.selections.values()] == ["upright", "italic", "upright"]
     doc_path = tmp_path / "exchange.inkdoc"
     save_package(doc_path, session, resolver, PageProfile(), StyleProfile())
     reopened = load_package(doc_path)
     assert layout_markdown(parse_markdown(reopened.session), reopened.resolver) == layout
     assert reopened.resolver.selection_records() == resolver.selection_records()
+
+
+def test_exchange_refreshes_exact_legacy_embedded_glyphs(tmp_path, monkeypatch):
+    from inkstruct.fonts.exchange import ExchangeFont
+
+    legacy = tmp_path / "source.inkfont"
+    build_font(legacy, writer="fixture", name="合成字体", symbols=recorded(tmp_path))
+    installed = import_font(legacy, tmp_path / "library", include_dynamics=True)["path"]
+    old = ExchangeFont(installed)
+    monkeypatch.setattr(old, "dynamics", ({}, {}))
+    session = SourceSession(r"A $A$")
+    document = parse_markdown(session)
+    old_resolver = AssetResolver(embedded=old.glyphs())
+    old_layout = layout_markdown(document, old_resolver)
+    assert not any(op.pressures for op in old_layout.pages[0].paint_ops)
+    original = tmp_path / "frozen.inkdoc"
+    save_package(original, session, old_resolver, PageProfile(), StyleProfile())
+    frozen = load_package(original).resolver
+    embedded = frozen.candidate_pool("A")
+    updated = ExchangeFont(installed)
+    resolver = AssetResolver(embedded=(*embedded, *updated.glyphs("A", reuse=embedded)),
+                             selections=frozen.selections.values())
+    layout = layout_markdown(document, resolver)
+    assert layout.exportable
+    assert any(op.pressures for op in layout.pages[0].paint_ops)
+    assert len(resolver.candidate_pool("A")) == len(old_resolver.candidate_pool("A"))
+    assert [choice.sample_id for choice in resolver.selections.values()] == [
+        choice.sample_id for choice in frozen.selections.values()
+    ]
 
 
 def test_native_candidate_ids_styles_axes_and_singletons(tmp_path):

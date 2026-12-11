@@ -28,8 +28,9 @@ def test_trial_measures_a_native_job_without_changing_its_motion_commands(tmp_pa
         link = GrblLink(wire)
         link.connect()
         journal = ProgressFile(tmp_path / f"{capture}.json", len(job.strokes))
+        motion_starts = []
         record = (timing_trial.JobTiming(tmp_path / "timing", job, resume, journal, timing_trial.monotonic(),
-                                         device_id="n1")
+                                         device_id="n1", motion_started=motion_starts.append)
                   if capture else None)
         if record is not None and paused:
             record.phase("paused")
@@ -38,6 +39,7 @@ def test_trial_measures_a_native_job_without_changing_its_motion_commands(tmp_pa
         assert result.state == "Idle" and journal.read() == (5, False)
         traces.append([line for line in wire.commands if line.endswith(b"\n")])
         if record:
+            assert motion_starts == [record.first_motion_sent]
             assert not record.directory.exists()
             record.end("completed")
             record.save()
@@ -48,6 +50,9 @@ def test_trial_measures_a_native_job_without_changing_its_motion_commands(tmp_pa
     assert log["started_at_stroke"] == resume
     assert log["settings"]["limits"]["accelerations"] == [3000., 3000., 3000.]
     assert {row["percent"] for row in log["checkpoints"]} == {0, 25, 50, 75, 100}
+    assert log["checkpoints"][0]["pace_elapsed_s"] is None
+    assert log["first_motion_sent_s"] > 0
+    assert all(0 <= row["pace_elapsed_s"] < row["actual_elapsed_s"] for row in log["checkpoints"][1:])
     assert log["checkpoints"][-1]["model_remaining_s"] == 0
     assert sum(row["seconds"] for row in log["model_motion"].values()) == pytest.approx(log["model_total_s"])
     assert log["model_motion"]["pen_down"]["segments"] == 5 - resume

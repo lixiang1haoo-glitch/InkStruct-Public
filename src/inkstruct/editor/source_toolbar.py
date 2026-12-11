@@ -3,6 +3,7 @@
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..document.paragraph_commands import apply_alignment, paragraph_selection, source_blocks
+from ..document.plain_alignment import align_plain_lines
 from ..document.source import utf16_to_scalar
 
 
@@ -132,56 +133,80 @@ class SourceToolbar(QtWidgets.QWidget):
 
 
 
-    def selection(self):
+    def selection_bounds(self):
         w = self.window
-        if w.mode != "markdown":
-            raise ValueError("纯文本模式按原文排版。")
         if w.editor.composing or w.source_error or w.editor.isReadOnly():
             raise ValueError("请先完成当前源码编辑。")
-        if self.key != self.source_key():
-            raise ValueError("正在检查当前正文。")
         cursor = self.editor.textCursor()
         display = w.buffer.display
-        first = self.offsets[utf16_to_scalar(display, cursor.selectionStart())]
-        last = self.offsets[utf16_to_scalar(display, cursor.selectionEnd())]
-        return paragraph_selection(w.source_session.source, self.blocks, first, last)
+        offsets = w.buffer.boundaries() if w.mode == "plain-text" else self.offsets
+        return (offsets[utf16_to_scalar(display, cursor.selectionStart())],
+                offsets[utf16_to_scalar(display, cursor.selectionEnd())])
+
+    def selection(self):
+        w = self.window
+        if self.key != self.source_key():
+            raise ValueError("正在检查当前正文。")
+        return paragraph_selection(w.source_session.source, self.blocks, *self.selection_bounds())
 
     def refresh_selection(self):
+        w = self.window
         enabled = bool(self.field_definitions()) and not self.editor.isReadOnly() and not self.editor.composing
         self.fields.setEnabled(enabled)
         self.fields.setToolTip("按名称选择字段，或在页面预览中双击要填写的区域"
                                if enabled else "当前模板没有可填写的 Markdown 字段")
-        try:
-            selection = self.selection()
-            hint, mode = "", selection.mode
-        except (ValueError, IndexError) as error:
-            hint, mode = str(error), ""
+        plain = w.mode == "plain-text"
+        hint, mode = "", ""
+        if plain:
+            if self.editor.isReadOnly() or self.editor.composing or w.source_error:
+                hint = "请先完成当前源码编辑。"
+        else:
+            try:
+                mode = self.selection().mode
+            except (ValueError, IndexError) as error:
+                hint = str(error)
+        action = "通过调整行首空格对齐" if plain else "整个段落"
         for key, title in ALIGNMENTS:
             button = self.align_buttons[key]
             button.setEnabled(not hint)
             button.setChecked(mode == key)
-            button.setToolTip(f"{title}（整个段落）" + (f"\n{hint}" if hint else ""))
-        self.context.setText(hint or ("当前段落 · " + dict(ALIGNMENTS).get(mode, "文档默认")))
-        self.more.setEnabled(not hint)
+            button.setToolTip(f"{title}（{action}）" + (f"\n{hint}" if hint else ""))
+        self.context.setText(hint or (action if plain else "当前段落 · " + dict(ALIGNMENTS).get(mode, "文档默认")))
+        self.more.setEnabled(not plain and not hint)
         self.restore.setEnabled(not hint and bool(mode))
 
     def align(self, mode):
         w = self.window
+        plain = w.mode == "plain-text"
+        skipped = 0
         try:
-            span = apply_alignment(w.source_session, self.selection(), mode)
+            if plain:
+                first, last = self.selection_bounds()
+                if w.snapshot is None or w.snapshot.revision != w.revision or not w.canvas.isEnabled():
+                    raise ValueError("请等当前预览更新后再对齐。")
+                span, skipped = align_plain_lines(w.source_session, w.snapshot, first, last, mode)
+            else:
+                span = apply_alignment(w.source_session, self.selection(), mode)
         except (ValueError, IndexError) as error:
+            self.refresh_selection()
             w.status.setText(str(error))
             return
-        if span is None:
+        if span is not None:
+            w.template_content_panel.source_edited()
+            w._display_session()
+            w.mark_dirty()
+            w.schedule_layout()
+            w.navigate_span(span)
+            self.refresh()
+        else:
             self.refresh_selection()
-            return
-        w.template_content_panel.source_edited()
-        w._display_session()
-        w.mark_dirty()
-        w.schedule_layout()
-        w.navigate_span(span)
-        self.refresh()
-        w.status.setText("段落对齐已更新，可撤销。")
+        message = "行首空格已更新，可撤销。" if plain else "段落对齐已更新，可撤销。"
+        if skipped:
+            notice = f"保留了 {skipped} 行。请先手动分行，再对齐。"
+            self.context.setText(notice)
+            message = (message if span else "") + notice
+        if span is not None or skipped:
+            w.status.setText(message)
 
     def open_fields(self, field_id=None):
         if self.fields.isEnabled() and not self.editor.composing:

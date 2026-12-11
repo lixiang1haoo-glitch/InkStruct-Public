@@ -73,7 +73,7 @@ def route_page(
                 indices.extend(i for i, _ in group)
                 reversals.extend(False for _ in group)
     strokes = tuple(
-        replace(page.strokes[i], points=page.strokes[i].points[::-1]) if rev else page.strokes[i]
+        page.strokes[i].reversed() if rev else page.strokes[i]
         for i, rev in zip(indices, reversals, strict=True)
     )
     after = travel_distance(tuple(s.points for s in strokes), start)

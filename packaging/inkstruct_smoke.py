@@ -835,14 +835,16 @@ def verify_large_fonts(window, out, wait, paths):
     window.tabs.setCurrentIndex(1)
     for value, attempts in ((8, 32), (64, 256)):
         count.setValue(value)
-        assert count.value() == value and "字体包" in workflow.candidate_hint.text()
+        assert count.value() == value and f"每字最多 {value} 个字形" in workflow.options_toggle.text()
     workflow.busy = True
     workflow.refresh()
     assert not count.isEnabled() and count.value() == 64
     workflow.busy = False
     workflow.refresh()
     assert workflow.method.count() == 2 and count.isEnabled()
+    workflow.options_toggle.setChecked(True)
     window.generator.grab().save(str(out / 'candidate-64.png'))
+    workflow.options_toggle.setChecked(False)
     count.setValue(8)
     workflow.candidate_preferences.sync()
     emit('candidate-controls', counts=[8, 64], method='v638', busy_lock=True, generation_started=False)
@@ -1068,6 +1070,69 @@ def verify_new_task_writers(window, app, out):
         dialog.reject()
         dialog.dispose()
     return {"choose_existing": True, "create_new": True, "lazy_controls": True, "shared_inventory": True}
+
+
+def verify_assistant_page(dialog, app, out):
+    """Click through workspace selection, client setup export and real stdio discovery."""
+    from inkstruct.assistant_settings import WORKSPACE_KEY, local_server
+
+    dialog.select("assistant")
+    app.processEvents()
+    page = dialog.pages["assistant"]
+    assert dialog.scope == "app" and dialog.navigation.currentItem().text() == "AI 助手"
+    assert page.choose.isVisible() and page.connection.isHidden() and dialog.save_button.isHidden()
+    workspace = (out / "AI 文件夹").resolve()
+    workspace.mkdir()
+    target = out / "inkstruct.patch.yml"
+    original_folder = QtWidgets.QFileDialog.getExistingDirectory
+    original_save = QtWidgets.QFileDialog.getSaveFileName
+    clipboard = app.clipboard().text()
+    left = QtCore.Qt.MouseButton.LeftButton
+    try:
+        QtWidgets.QFileDialog.getExistingDirectory = lambda *args: ""
+        QtTest.QTest.mouseClick(page.choose, left)
+        assert page.connection.isHidden()
+        QtWidgets.QFileDialog.getExistingDirectory = lambda *args: str(workspace)
+        QtTest.QTest.mouseClick(page.choose, left)
+        assert dialog.preferences.value(WORKSPACE_KEY) == str(workspace)
+        assert not dialog.application.pending and page.connection.isVisible()
+        QtTest.QTest.mouseClick(page.copy, left)
+        config = json.loads(app.clipboard().text())["mcpServers"]["inkstruct"]
+        assert config == local_server(workspace)
+        page.format.setCurrentIndex(page.format.findData("vscode"))
+        QtTest.QTest.mouseClick(page.copy, left)
+        assert json.loads(app.clipboard().text())["servers"]["inkstruct"] == {"type": "stdio", **config}
+        page.format.setCurrentIndex(page.format.findData("codex"))
+        QtTest.QTest.mouseClick(page.copy, left)
+        heading, *settings = app.clipboard().text().splitlines()
+        assert heading == "[mcp_servers.inkstruct]"
+        assert {key: json.loads(value) for key, value in (line.split(" = ", 1) for line in settings)} == config
+        page.format.setCurrentIndex(page.format.findData("harness"))
+        assert page.add_harness.isVisible() and not page.copy.isVisible()
+        QtTest.QTest.mouseClick(page.manual, left)
+        assert page.details.isVisible() and page.command_field.text() == config["command"]
+        QtWidgets.QFileDialog.getSaveFileName = lambda *args: (str(target), "")
+        QtTest.QTest.mouseClick(page.save, left)
+        harness = json.loads(target.read_text(encoding="utf-8"))[0]["insert"][0]["config"]
+        assert harness == {"serverName": "inkstruct", "transport": "stdio", **config}
+        copy_args = next(button for button in page.details.findChildren(QtWidgets.QPushButton)
+                         if button.text() == "复制启动参数")
+        QtTest.QTest.mouseClick(copy_args, left)
+        assert app.clipboard().text() == page.args_field.text()
+        QtTest.QTest.mouseClick(page.test, left)
+        deadline = time.monotonic() + 21
+        while not page.test.isEnabled() and time.monotonic() < deadline:
+            QtTest.QTest.qWait(25)
+        assert page.test.isEnabled() and page.status.text().startswith("本机连接通过"), page.status.text()
+        assert dialog.grab().save(str(out / "assistant-settings.png"))
+        assert {item.name for item in workspace.iterdir()} == set()
+    finally:
+        QtWidgets.QFileDialog.getExistingDirectory = original_folder
+        QtWidgets.QFileDialog.getSaveFileName = original_save
+        app.clipboard().setText(clipboard)
+    return {"local_discovery": True, "workspace_saved": True,
+            "config_formats": ["general_json", "vscode_json", "codex_toml", "deepseek_harness"],
+            "manual_arguments_copied": True}
 
 
 def verify_about_page(dialog, app):
@@ -1646,6 +1711,47 @@ def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=N
         assert app.styleHints().colorScheme() == system_scheme
         assert settings.value(GlobalDefaultsStore.KEY) == defaults_before
         assert document_before == (editor.flow, editor.style, editor.page, editor.source_session.atom_ids)
+        assistant = verify_assistant_page(dialog, app, out)
+        library = window.plugin_library
+        window.findChild(QtWidgets.QToolButton, "navigate_plugins").click()
+        assert window.tabs.currentWidget() is library and library.rows.count() == 1
+        assert [library.tabs.tabText(i) for i in range(library.tabs.count())] == ["已安装", "在线插件"]
+        from inkstruct.drawing.line_grid import LineGrid
+        grid = LineGrid.parse(dict(width_mm=210, height_mm=297, margin_mm=10, line_length_mm=150,
+                                   lines_per_group=10, line_spacing_mm=1.5, group_gap_mm=3))
+        sheet = grid.drawing("笔墨测量")
+        assert grid.distance_mm == 24000 and len(sheet.snapshot().pages[0].paint_ops) == 160
+        assert library.name.text() == "断墨续写" and "适用版本" in library.metadata.text()
+        assert not library.rows.item(0).icon().isNull() and not library.detail_icon.pixmap().isNull()
+        if sys.platform == "win32":
+            def resume_button():
+                return editor.machine_panel.findChild(QtWidgets.QPushButton, "plugin-resume")
+
+            assert resume_button() and library.toggle.isChecked()
+            library.toggle.click()
+            assert resume_button() is None and not library.toggle.isChecked()
+            library.toggle.click()
+            assert resume_button() and library.toggle.isChecked() and "断墨续写" in resume_button().text()
+        plugin_worker_checked = False
+        if sys.platform == "win32":
+            from types import SimpleNamespace
+            from wasmtime import wat2wasm
+            from inkstruct.editor.plugin_runner import invoke
+            from inkstruct.editor.plugin_contract import HOOK_PERMISSIONS
+
+            hook = "document.import"
+            data = b'{"markdown":"worker verified"}'
+            escaped = "".join(f"\\{byte:02x}" for byte in data)
+            module = bytes(wat2wasm(f'''(module (memory (export "memory") 2)
+                (data (i32.const 2048) "{escaped}")
+                (func (export "inkstruct_alloc") (param i32) (result i32) i32.const 4096)
+                (func (export "inkstruct_invoke") (param i32 i32) (result i64)
+                  i64.const {(2048 << 32) | len(data)}))'''))
+            fixture = SimpleNamespace(module=module, plugin_id="org.inkstruct.smoke", version="1.0.0",
+                                      hooks={hook: HOOK_PERMISSIONS[hook]})
+            output, evidence = invoke(fixture, hook, {}, {"smoke": True}, seed="a"*16)
+            assert output == {"markdown": "worker verified"} and evidence["options"]["smoke"]
+            plugin_worker_checked = True
         record = {
             "app_version": APP_VERSION, "frozen": bool(getattr(sys, "frozen", False)),
             "platform": app.platformName(), "style": app.property("inkstructDesktopStyle"),
@@ -1660,9 +1766,16 @@ def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=N
             "layout_export_controls": True,
             "document_layout_controls": True, "expanded_body_and_draft_tabs": True,
             "machine_control_entry": True,
+            "resume_plugin_entry": sys.platform == "win32",
+            "plugin_library_entry": True,
+            "plugin_icons_and_activation_switch": True,
+            "online_plugin_library_entry": True,
+            "line_grid_plugin_api": True,
+            "plugin_worker_protocol": plugin_worker_checked,
             "paper_corner_recovery": True,
             "plotter_motion_settings": True,
             "recommended_recording": recommended_recording,
+            "assistant_settings": assistant,
             "new_task_writers": new_task_writers,
             "capture_input_modes": capture_input,
         }
@@ -1691,7 +1804,7 @@ def verify_v638(window, out, wait):
 
     widget = window.generator.centralWidget()
     assert widget.method.count() == 2 and widget.method.itemData(1) == 'v638-strict' and widget.method.currentData() == 'v638'
-    assert widget.same_character.isChecked()
+    assert not hasattr(widget, 'same_character')
     database = database_path()
     repo = StructureRepository(database)
     from inkstruct.capture_management import CaptureCatalog
@@ -2107,7 +2220,7 @@ def main():
     picker = QtWidgets.QFileDialog.getOpenFileName
     try:
         QtWidgets.QFileDialog.getOpenFileName = lambda *args: (str(target_file), "")
-        workflow.target_file_button.click()
+        workflow.target_file_action.trigger()
         wait(lambda: not workflow.busy and workflow.target_manifest is not None)
     finally:
         QtWidgets.QFileDialog.getOpenFileName = picker

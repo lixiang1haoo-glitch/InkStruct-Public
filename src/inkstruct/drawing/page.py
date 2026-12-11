@@ -15,6 +15,7 @@ from .document import Drawing, Layer, bounds, rotate_layers, transform, write_at
 from .extraction import Extraction
 from .jobs import Tasks
 from .layer_list import COLUMNS, TIPS, LayerList, thumbnail
+from .line_grid_dialog import LineGridDialog
 from .models import ModelStore
 
 
@@ -59,7 +60,10 @@ class DrawingPage(W.QWidget):
         for menu in (self.file_menu, self.edit_menu, self.view_menu):
             self.menu_button(top, menu)
         self.command(self.file_menu, "新建绘图", self.new, shortcut=G.QKeySequence.StandardKey.New)
-        self.command(self.file_menu, "打开绘图…", self.open, shortcut=G.QKeySequence.StandardKey.Open)
+        self.open_action = self.command(self.file_menu, "打开绘图…", self.open, shortcut=G.QKeySequence.StandardKey.Open)
+        self.drawing_plugins = ()
+        self.drawing_plugin_actions = []
+        self.file_menu.aboutToShow.connect(self.refresh_drawing_plugin_actions)
         self.file_menu.addSeparator()
         self.command(self.file_menu, "保存", self.save, shortcut=G.QKeySequence.StandardKey.Save)
         self.command(self.file_menu, "另存为…", lambda: self.save(True), shortcut=G.QKeySequence.StandardKey.SaveAs)
@@ -664,6 +668,67 @@ class DrawingPage(W.QWidget):
     def new(self):
         if self.may_close():
             self.reset(Drawing(uuid4().hex), None)
+
+    def reload_plugin_commands(self, plugins):
+        contributions = tuple(
+            (command, plugin.views[command["open_view"]], plugin)
+            for plugin in plugins for command in plugin.commands
+            if any(placement["surface"] == "drawing.file" for placement in command["placements"])
+        )
+        if contributions == self.drawing_plugins:
+            return
+        for action in self.drawing_plugin_actions:
+            self.file_menu.removeAction(action)
+            action.deleteLater()
+        self.drawing_plugins = contributions
+        self.drawing_plugin_actions.clear()
+        for command, view, plugin in contributions:
+            action = G.QAction(command["label"] + "…", self.file_menu)
+            action.triggered.connect(
+                lambda checked=False, item=view, owner=plugin: self.guard(lambda: self.open_grid_plugin(item, owner)))
+            self.file_menu.insertAction(self.open_action, action)
+            self.drawing_plugin_actions.append(action)
+        self.refresh_drawing_plugin_actions()
+
+    def refresh_drawing_plugin_actions(self):
+        blocked = self.project_open.worker is not None or (
+            self.owns_panel and bool(self.panel.close_blocker()))
+        for action in self.drawing_plugin_actions:
+            action.setEnabled(not blocked)
+
+    def open_grid_plugin(self, view, plugin=None):
+        if self.project_open.worker is not None or self.job_blocks_edit():
+            return
+        if plugin and plugin.options:
+            settings = self.host.plugin_library.catalog.options_for(plugin)
+            params = {**view["parameters"], **{key: value for key, value in settings.items()
+                                               if key in view["parameters"]}}
+            view = {**view, "parameters": params}
+        dialog = LineGridDialog(self, view)
+        try:
+            if dialog.exec() != W.QDialog.DialogCode.Accepted or dialog.grid is None:
+                return
+            grid = dialog.grid
+        finally:
+            dialog.deleteLater()
+        if self.job_blocks_edit() or not self.may_close():
+            return
+        folder = C.QStandardPaths.writableLocation(C.QStandardPaths.StandardLocation.DocumentsLocation)
+        suggested = Path(folder or self.host.workspace) / "横线测量.inkdraw"
+        save = W.QFileDialog(self, "保存测量绘图", str(suggested), "InkStruct 绘图 (*.inkdraw)")
+        save.setAcceptMode(W.QFileDialog.AcceptMode.AcceptSave)
+        save.setDefaultSuffix("inkdraw")
+        try:
+            if save.exec() != W.QDialog.DialogCode.Accepted or self.job_blocks_edit():
+                return
+            path = Path(save.selectedFiles()[0])
+        finally:
+            save.deleteLater()
+        document = grid.drawing(view["title"])
+        document.snapshot()
+        document.save(path)
+        self.reset(Drawing.load(path), path)
+        self.status.setText(f"已生成 {grid.groups} 组 · {grid.total_lines} 条 · 每页落笔 {grid.distance_mm / 1000:g} m")
 
     def open(self):
         name, _ = W.QFileDialog.getOpenFileName(self, "打开绘图", "", "InkStruct 绘图 (*.inkdraw)")

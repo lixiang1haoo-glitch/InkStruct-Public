@@ -84,6 +84,7 @@ def adapt_page(page, paper):
             PlotStroke(
                 stroke_id=f"page:{page.index}:{op.occurrence_id}:stroke:{ordinal}",
                 points=op.points,
+                pressures=op.pressures,
                 width_mm=op.width_mm,
                 occurrence_id=op.occurrence_id,
                 source_stroke_id=f"{asset}:stroke:{ordinal}" if asset else None,

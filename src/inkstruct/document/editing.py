@@ -96,6 +96,22 @@ class SourceSession:
         self._redo.append(edit)
         return True
 
+    def apply_ranges(self, changes) -> Edit:
+        """Apply ordered disjoint ranges as one undo step, keeping untouched anchors."""
+        changes = tuple(changes)
+        if not changes:
+            return self.apply(0, 0, "")
+        start = position = changes[0][0]
+        parts, identities = [], []
+        for left, right, inserted in changes:
+            if not 0 <= position <= left <= right <= len(self.source):
+                raise ValueError("Edit ranges overlap or fall outside source")
+            parts.extend((self.source[position:left], inserted))
+            identities.extend(self.atom_ids[position:left])
+            identities.extend(new_id() for _ in inserted)
+            position = right
+        return self.apply(start, position, "".join(parts), inserted_ids=identities)
+
     def apply_preserving(self, source: str):
         """One reversible dialog transaction, retaining identities of unchanged runs."""
         from difflib import SequenceMatcher

@@ -2,7 +2,7 @@ import os
 import sys
 import runpy
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_submodules, copy_metadata, collect_dynamic_libs
 
 root = Path(SPECPATH).parent
 app_version = runpy.run_path(str(root / 'src/inkstruct/fonts/__init__.py'))['APP_VERSION']
@@ -68,18 +68,25 @@ data += [(str(kernel/'handwriting_collector'/name), 'collector_kernel/handwritin
 data += [(str(p), 'inkstruct') for p in (root/'src/inkstruct').glob('*.py')
          if p.stem not in ('train', 'model', 'dataset')]
 data += [(str(p), 'inkstruct/v631') for p in (root/'src/inkstruct/v631').glob('*.py')]
-for package in ('numpy','Pillow','markdown-it-py','PySide6','matplotlib'):
+for package in ('numpy','Pillow','markdown-it-py','PySide6','matplotlib','pypdf','openpyxl'):
     data += copy_metadata(package, recursive=True)
 if sys.platform == 'win32':
     data += copy_metadata('winrt-Windows.Data.Pdf', recursive=True)
+    data += copy_metadata('PyYAML')
     data += [(str(root / "native/openink-control/LICENSE"), "licenses/openink"),
              (str(root / "native/openink-control/target/release/inkstruct_openink.dll"), "inkstruct/plotter")]
     data += [(str(root / 'packaging' / name), 'licenses')
              for name in ('QT_SOURCES.md', 'qt-windows-sources.json')]
     data += [(str(root / 'skills/inkstruct-template/SKILL.md'), 'skills/inkstruct-template')]
+    if not layout_preview:
+        data += copy_metadata('wasmtime')
+        from importlib.metadata import distribution
+        wasmtime_license = distribution('wasmtime').locate_file('wasmtime-51.0.0.dist-info/licenses/LICENSE')
+        data += [(str(wasmtime_license), 'licenses/wasmtime')]
 entry = root/'packaging'/('inkstruct_layout_launcher.py' if layout_preview else 'inkstruct_launcher.py')
 a=Analysis([str(entry)],pathex=[str(root/'src'),str(kernel),str(root/'packaging')],
     hiddenimports=hidden,datas=data,
+    binaries=collect_dynamic_libs('wasmtime') if sys.platform == 'win32' and not layout_preview else [],
     hooksconfig={"matplotlib": {"backends": []}},
     excludes=excluded)
 a.datas=[('inkstruct-smoke.py' if name=='inkstruct_smoke.py' else name,path,kind)

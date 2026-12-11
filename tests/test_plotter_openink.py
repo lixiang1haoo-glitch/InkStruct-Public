@@ -44,6 +44,29 @@ def test_registered_geometry_and_physical_pen_settings(tmp_path, up, down, dry):
         assert journal.review_through() == 1
 
 
+@pytest.mark.parametrize("dry", [True, False])
+def test_corexy_native_page_sends_cartesian_commands(tmp_path, dry):
+    from inkstruct.plotter.grbl import COREXY_MOTOR_REPORT, ControlEvidence
+    from inkstruct.plotter.physical import WorkArea
+    from test_plotter_machine import CoreXYGrbl
+
+    wire = CoreXYGrbl()
+    wire.position[:] = [15., 5., 4.]
+    drive = PenDrive(positive=True, up=4., down=5.)
+    proof = ControlEvidence(wire.firmware, 1., 1., drive, xy_report=COREXY_MOTOR_REPORT)
+    link = GrblLink(wire, drive=drive)
+    link.connect(proof, confirm_stable=True)
+    page = PlotPage(0, 30, 30, (PlotStroke("line", ((16., 6.), (18., 8.))),))
+    job = position_page(page, PaperRegistration((0., 0.)))
+    journal = ProgressFile(tmp_path / "corexy-progress.json", 1)
+    result = write_page(link, job, WorkArea(0, 0, 30, 30), MotionControl(drive=drive), feed=900,
+                        height=5., z_feed=744, dry_run=dry, journal=None if dry else journal)
+    assert result.position == (18., 8., 4.)
+    assert b"G1 X16.000 Y6.000 F900\n" in wire.commands
+    assert (b"G1 G90 Z5.000 F744\n" in wire.commands) == (not dry)
+    assert journal.read() == ((0 if dry else 1), False)
+
+
 def test_journal_preserves_admitted_strokes_separately_from_confirmed(tmp_path):
     journal = ProgressFile(tmp_path / "progress.json", 7)
     journal.save_range(2, 6)

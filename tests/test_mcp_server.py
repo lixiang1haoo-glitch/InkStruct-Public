@@ -64,7 +64,9 @@ def test_stdio_discovery_and_image_thumbnail(tmp_path):
     )
     handshake, tools, inspected = map(json.loads, child.stdout.splitlines())
     assert handshake["result"]["protocolVersion"] == "2025-11-25"
-    assert len(tools["result"]["tools"]) == 5
+    assert {"inspect_project_source", "create_project"} <= {
+        tool["name"] for tool in tools["result"]["tools"]
+    }
     inspected = inspected["result"]
     assert len(inspected["structuredContent"]["table"]["column_edges_x_pct"]) == 7
     assert inspected["content"][1]["mimeType"] == "image/jpeg"

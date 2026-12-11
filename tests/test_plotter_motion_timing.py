@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from inkstruct.plotter.motion_timing import (
-    ActiveWritingTime, MotionLimits, estimate_writing, openink_motion_command_suffix, openink_transport_timing, path_seconds,
+    ActiveWritingTime, MotionLimits, WritingEstimate, estimate_writing, openink_motion_command_suffix, openink_transport_timing, path_seconds,
 )
 
 
@@ -57,9 +57,17 @@ def test_writing_estimate_combines_each_bottleneck_then_updates_only_the_tail():
     expected = transport.estimate(1000, 1) + 3.
     assert job.seconds == pytest.approx([expected, 3., 0.])
     assert job.remaining(0, 100.) == pytest.approx(expected + .020)
-    assert job.remaining(1, 6.) > job.remaining(1)
-    assert job.remaining(1, 1.) < job.remaining(1)
+    assert job.remaining(1, 6.) == job.remaining(1)
+    assert job.remaining(1, 1.) == job.remaining(1)
     assert job.remaining(2, 60.) == 0.
+
+
+def test_writing_estimate_ramps_between_20_and_60_calibrated_seconds():
+    job = WritingEstimate((200., 190., 180., 170., 0.), scale=2.)
+    assert job.remaining(0, 61.) == job.remaining(0)
+    assert job.remaining(1, 80.) == job.remaining(1)
+    assert job.remaining(2, 100.) == pytest.approx(180 * 2 * 1.5 + .020)
+    assert job.remaining(3, 20.) == pytest.approx(170 * 2 * .5 + .020)
 
 
 def test_active_time_excludes_only_confirmed_pause_and_only_once():

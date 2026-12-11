@@ -106,6 +106,42 @@ class SimulatedGrbl:
         self.closed = True
 
 
+class CoreXYGrbl(SimulatedGrbl):
+    """Simulated Cartesian command input and four-axis motor-basis output."""
+    def __init__(self):
+        super().__init__()
+        self.firmware = "[VER:1.3a.20211103:]"
+        self.report = self.motor_report
+        self.offset = (0., 0., 8.)
+        self.hide_offset_for = 3
+        self.report_machine_position = True
+        self.bad_y = False
+
+    def motor_report(self, state, coords):
+        self.hide_offset_for -= 1
+        x, y, z = map(float, coords.split(","))
+        key = "MPos" if self.report_machine_position else "WPos"
+        if self.report_machine_position:
+            x += self.offset[0]
+            y += self.offset[1]
+            z += self.offset[2]
+        line = f"<{state}|{key}:{(x+y)/2:.3f},{(x-y)/2:.3f},{z:.3f},0.000|FS:0,0"
+        if self.hide_offset_for <= 0:
+            a, b, c = self.offset
+            line += f"|WCO:{a:.3f},{b:.3f},{c:.3f},0.000"
+        return line + ">"
+
+    def write_line(self, data):
+        if data.startswith(b"$J=G91 G21 Y"):
+            self.commands.append(data)
+            axis = 0 if self.bad_y else 1
+            self.position[axis] += float(data.split()[2][1:])
+            self.run_reports = 2
+            self.responses.append("ok")
+            return
+        super().write_line(data)
+
+
 class MachinePositionGrbl(SimulatedGrbl):
     def __init__(self):
         super().__init__()

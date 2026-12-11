@@ -16,6 +16,7 @@ from ..document.limits import (
 )
 from ..document.line_svg import LineSvgResource
 from ..document.markdown import MarkdownDocument, SemanticNode
+from ..document.plugin_effect import strokes_fit
 from ..document.schema import Diagnostic, Occurrence, PageProfile, SourceSpan, StyleProfile, digest
 from ..document.styles import FlowStyle
 from ..document.tables import table_model
@@ -28,7 +29,7 @@ from .continuation import (
     suffix_boundary,
     suffix_checkpoints,
 )
-from .flow_regions import ordinary_body_bounds
+from .flow_regions import body_regions, ordinary_body_bounds
 from .glyph_corrections import corrected_layout
 from .images import measure_image
 from .inline import (
@@ -249,6 +250,35 @@ def body_blocks(document: MarkdownDocument, flow=None, *, frame_breaks=False):
 @bounded_layout
 @corrected_layout
 def layout_markdown(
+    document: MarkdownDocument, resolver: AssetResolver, *, page=None, style=None,
+    flow=None, cancelled=None, _fixed_field=False, _regions=None,
+) -> LayoutSnapshot:
+    snapshot = _layout_markdown_body(document, resolver, page=page, style=style, flow=flow,
+                                     cancelled=cancelled, _fixed_field=_fixed_field, _regions=_regions)
+    if not flow or _fixed_field or _regions is not None or not any(effect.strokes for effect in flow.plugin_effects):
+        return snapshot
+    pages = list(snapshot.pages)
+    diagnostics = list(snapshot.diagnostics)
+    for effect in flow.plugin_effects:
+        if not effect.strokes:
+            continue
+        check_cancel(cancelled)
+        if effect.page >= len(pages) or not strokes_fit(
+                effect.strokes, body_regions(flow, snapshot.page_profile, effect.page, effect.width_mm), effect.width_mm):
+            diagnostics.append(Diagnostic("plugin-decoration-outside", f"{effect.owner} 的装饰笔迹超出当前页可写区域",
+                                          SourceSpan(0, 0), "error"))
+            continue
+        target = pages[effect.page]
+        ops = tuple(PaintOp(f"plugin:{effect.owner}:{i}", points, effect.width_mm,
+                            execution_domain="template-body" if flow.template else "page")
+                    for i, points in enumerate(effect.strokes, len(target.paint_ops)))
+        pages[effect.page] = replace(target, paint_ops=target.paint_ops + ops)
+    result = replace(snapshot, pages=tuple(pages), diagnostics=tuple(diagnostics))
+    validate_snapshot(result, cancelled=cancelled)
+    return result
+
+
+def _layout_markdown_body(
     document: MarkdownDocument,
     resolver: AssetResolver,
     *,
@@ -284,6 +314,10 @@ def layout_markdown(
                         node.span, "warning",
                     ))
     blocks = body_blocks(document, flow, frame_breaks=_regions is not None)
+    breaks = {node for effect in flow.plugin_effects for node in effect.page_break_before}
+    keeps = {node for effect in flow.plugin_effects for node in effect.keep_with_next}
+    if not _fixed_field and keeps:
+        blocks = [replace(block, keep_next=True) if block.node.node_id in keeps else block for block in blocks]
     template = flow.template
     if template:
         page = template.page
@@ -701,12 +735,13 @@ def layout_markdown(
                 diagnostics.append(
                     Diagnostic("ink-overflow", "笔迹超出正文区域", o.span)
                 )
-            for stroke in glyph.strokes:
+            for stroke, pressures in zip(glyph.strokes, glyph.stroke_pressures, strict=True):
                 ops[-1].append(
                     PaintOp(
                         o.occurrence_id,
                         tuple((gx + px * box.em, top + py * box.em) for px, py in stroke),
                         stroke_width,
+                        pressures=pressures,
                     )
                 )
         elif box.status in {"missing", "unsupported"}:
@@ -790,6 +825,11 @@ def layout_markdown(
                 new_page(physical=block.node.kind == "pagebreak")
             previous_heading_page = None
             continue
+        if (not _fixed_field and block.node.node_id in breaks
+                and (fragments[-1] or ops[-1] or images[-1] or y > region_top
+                     or (_regions and _regions.frame_index > 0))):
+            new_page(physical=True)
+            previous_heading_page = None
         if _regions:
             _regions.span=block.node.span
             if block.node.node_id not in measured_images and block.node.node_id not in measured_tables and not block.rule:
@@ -1225,6 +1265,7 @@ def layout_markdown(
                 if (not cells and block.paragraph_align == "justify"
                         and local+1 < len(lines) and line and line[-1].status != "line-break"):
                     line, extra = justify_line(line, content_width-indent-first_indent)
+                fragment_start = len(fragments[-1])
                 for box, gap_after in zip(line, extra):
                     left = x
                     pen_baseline = baseline
@@ -1236,6 +1277,11 @@ def layout_markdown(
                     x = place_box(box, x, pen_baseline, line_index) + gap_after
                     if box.run.underline or box.run.strike:
                         decoration.append((left, x, box))
+                if flow.content_mode == "plain-text" and fragment_start < len(fragments[-1]):
+                    space = grid.cell_width if cells else style.em_mm * block.scale * 0.5
+                    width = content_width - indent - first_indent
+                    fragment = fragments[-1][fragment_start]
+                    fragments[-1][fragment_start] = replace(fragment, plain_line_measure=(width, space))
                 for name in ("underline", "strike"):
                     intervals = []
                     for left, right, box in decoration:

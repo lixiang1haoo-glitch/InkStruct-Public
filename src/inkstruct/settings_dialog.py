@@ -1,6 +1,7 @@
 """Unified settings with separate document, defaults and application scopes."""
 
 from dataclasses import replace
+import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -28,6 +29,7 @@ CATEGORIES = (
     ("preview", "应用设置", "预览绘制", "CPU GPU 栅格化 缓存 显卡 加速"),
     ("position_markers", "应用设置", "位置标记", "停靠点 纸面原点 当前笔尖 样式 颜色"),
     ("resources", "应用设置", "资源", "模型 下载 样本 生成结果 字体 模板 存储空间"),
+    ("assistant", "应用设置", "AI 助手", "Agent MCP DeepSeek Harness 工作文件夹 连接配置"),
     ("about", "应用设置", "关于", "InkStruct 墨构 应用版本 GitHub 文档站 官方 QQ 群 1035966437"),
     ("capture", "采集设置", "书写显示", "书写格 参考格 比例 田字格 配置"),
     (
@@ -330,6 +332,9 @@ class ApplicationPreferences(QtWidgets.QStackedWidget):
             elif key == "capture":
                 page = CapturePage(self.collector)
                 page.grid.valueChanged.connect(self.changed)
+            elif key == "assistant":
+                from .assistant_settings import AssistantPage
+                page = AssistantPage(self.preferences)
             else:
                 page = AboutPage()
             self.pages[key] = page
@@ -416,6 +421,7 @@ class SettingsDialog(QtWidgets.QDialog):
                     for key, group, title, _ in CATEGORIES if group != "排版默认设置"
                     and (key != "position_markers" or hasattr(editor, "machine_panel"))
                     and (key != "resources" or hasattr(getattr(editor,"settings_host",None),"drawing"))
+                    and (key != "assistant" or sys.platform == "win32")
                     and (key != "capture" or collector is not None)},
         }
         self.selected = {name: next(iter(self.categories[name])) for name, _ in self.SCOPES}
@@ -589,10 +595,10 @@ class SettingsDialog(QtWidgets.QDialog):
             if self.navigation.currentItem() and self.navigation.currentItem().isHidden():
                 self.navigation.setCurrentRow(list(self.items).index("body"))
                 return
-        about = self.scope == "app" and self.current in {"about","resources"}
-        self.reset.setVisible(self.scope == "app" and not about)
+        immediate = self.scope == "app" and self.current in {"about", "resources", "assistant"}
+        self.reset.setVisible(self.scope == "app" and not immediate)
         self.copy_button.setVisible(self.scope == "document" and self.document.can_copy())
-        self.save_button.setVisible(not about)
+        self.save_button.setVisible(not immediate)
         self.save_button.setEnabled(bool(section.pending))
         self.save_button.setText(self.ACTIONS[self.scope])
         for index, (key, title) in enumerate(self.SCOPES):

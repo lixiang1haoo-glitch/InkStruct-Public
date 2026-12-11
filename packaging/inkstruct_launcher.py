@@ -11,6 +11,10 @@ def main():
     # Without this, a font verification child would open another application.
     import multiprocessing
     multiprocessing.freeze_support()
+    if len(sys.argv) > 1 and sys.argv[1] == "--inkstruct-plugin-worker":
+        from inkstruct.editor.plugin_worker import main as plugin_main
+
+        return plugin_main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "--inkstruct-mcp":
         from inkstruct.mcp_server import main as mcp_main
 

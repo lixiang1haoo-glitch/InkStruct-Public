@@ -4,9 +4,14 @@ Windows 版提供安装程序、免安装 ZIP 和对应源码。应用源码、�
 
 ## 构建产物和验证
 
-- 0.1.230 Windows 测试版安装包 `InkStruct-0.1.230-Windows-x64-Installer.exe` 和免安装包 `InkStruct-0.1.230-Windows-x64.zip` 用于验收设置中样本组的重命名、按类删除和选择状态刷新。
+- 0.2.11 Windows 测试版支持奇偶页交替转向。安装包为 `InkStruct-0.2.11-Windows-x64-Installer.exe`，继续使用线上版「本子转向书写」。
+- 0.2.10 Windows 测试版开放本页 180° 摆放接口。安装包为 `InkStruct-0.2.10-Windows-x64-Installer.exe`，免安装包为 `InkStruct-0.2.10-Windows-x64.zip`。「本子转向书写」从在线插件库单独获取。
+- 0.2.9 Windows 测试版可导入「笔墨测量」插件，在绘图页生成可用于测量笔芯书写距离的分组横线。安装包为 `InkStruct-0.2.9-Windows-x64-Installer.exe`，免安装包为 `InkStruct-0.2.9-Windows-x64.zip`。
+- 0.2.0 Windows 测试版安装包 `InkStruct-0.2.0-Windows-x64-Installer.exe` 和免安装包 `InkStruct-0.2.0-Windows-x64.zip` 用于验收 MCP 编辑当前打开的文档、页面预览和撤销。
 - 0.1.214 为 Windows 正式版。免安装包 `InkStruct-0.1.214-Windows-x64.zip` 解压后运行 `InkStruct.exe`。安装程序 `InkStruct-0.1.214-Windows-x64-Installer.exe` 默认安装到当前用户的程序目录，补齐字体库中的参考字体。完成时可选桌面快捷方式和开始菜单，默认只勾选桌面。
 - 更新后，写字机的所有 XY 移动共用「运动速度」。已有设备沿用保存的书写速度，新建设备默认 5000 mm/min。[写字机使用说明](USER_GUIDE.md#书写与限位提示)
+
+0.2.9 安装器在写入前检查当前安装目录中的 InkStruct 和 MCP 进程。确认关闭后重新检查，用户可在应用内保存未保存文档。快捷方式在安装前选择，默认只有桌面。完成页面默认勾选「启动 InkStruct」。静默安装保留桌面快捷方式的默认值，遇到占用返回退出码 12。
 
 免安装用户可在字体库导入 ZIP 内的「参考字体.inkfont」。已有字体和文档绑定仍可继续使用。
 

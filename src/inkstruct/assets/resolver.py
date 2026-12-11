@@ -43,13 +43,19 @@ class AssetResolver:
         font_identity=None,
         indexed=None,
     ):
-        selections = tuple(selections)
+        embedded = tuple(embedded)
+        upgraded = {glyph._previous_exchange_asset_id: glyph.asset_id for glyph in embedded
+                    if hasattr(glyph, "_previous_exchange_asset_id")}
+        selections = tuple(replace(choice, asset_id=upgraded[choice.asset_id])
+                           if choice.asset_id in upgraded else choice for choice in selections)
         pools = {
             c: (from_generated(g),) for c, g in (generated.assets.items() if generated else ())
         }
         if symbols:
             pools.update(symbols.pools)
         for glyph in embedded:
+            if glyph.asset_id in upgraded:
+                continue
             current = pools.setdefault(glyph.character, ())
             if not any(
                 g.asset_id == glyph.asset_id and g.metrics_key == glyph.metrics_key for g in current

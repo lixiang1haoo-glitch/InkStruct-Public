@@ -408,6 +408,7 @@ class MixedWindow(ReviewWindow):
         self.source_session = SourceSession(source)
         self.document_started = bool(source)
         self.imported_image_edits = {}
+        self.document_flow_edits = {}
         self.build_cache = MarkdownBuildCache()
         self.reopen_font_session = self.reopen_font_library = None
         self.resolver = AssetResolver()
@@ -698,23 +699,100 @@ class MixedWindow(ReviewWindow):
             return
         stack = self.source_session._undo if direction == "undo" else self.source_session._redo
         edit = stack[-1] if stack else None
+        format_edit = self.document_flow_edits.get(id(edit))
         if getattr(self.source_session, direction)():
             transaction = self.imported_image_edits.get(id(edit))
             if transaction:
                 _, old_images, new_images = transaction
                 self.flow = replace(self.flow, images=old_images if direction == "undo" else new_images)
-            self._display_session()
-            end = edit.start + len(edit.removed if direction == "undo" else edit.inserted)
-            cursor = self.editor.textCursor()
-            cursor.setPosition(
-                scalar_to_utf16(self.buffer.display, self.buffer.raw_to_display(end))
-            )
-            self.editor.setTextCursor(cursor)
+            if format_edit and format_edit[0] is edit:
+                _, old_flow, new_flow = format_edit
+                self.apply_flow_delta(new_flow if direction == "undo" else old_flow,
+                                      old_flow if direction == "undo" else new_flow)
+            if edit.removed or edit.inserted:
+                self._display_session()
+                end = edit.start + len(edit.removed if direction == "undo" else edit.inserted)
+                cursor = self.editor.textCursor()
+                cursor.setPosition(
+                    scalar_to_utf16(self.buffer.display, self.buffer.raw_to_display(end))
+                )
+                self.editor.setTextCursor(cursor)
             self.source_error = None
             if not transaction:
                 self._preview_source_edit(edit, undo=direction == "undo")
             self.mark_dirty()
             self.schedule_layout()
+
+    def apply_flow_delta(self, before, after):
+        values = {name: getattr(after, name) for name in ("template", "template_bindings", "plugin_effects")
+                  if getattr(before, name) != getattr(after, name)}
+        for name in ("table_overrides", "image_overrides"):
+            old, new = dict(getattr(before, name)), dict(getattr(after, name))
+            if old == new:
+                continue
+            current = dict(getattr(self.flow, name))
+            for key in old.keys() | new.keys():
+                if old.get(key) != new.get(key):
+                    if key in new:
+                        current[key] = new[key]
+                    else:
+                        current.pop(key, None)
+            values[name] = tuple(current.items())
+        self.flow = replace(self.flow, **values)
+
+    def apply_document_edit(self, changes, *, table_overrides=None, target_flow=None):
+        """Commit a live edit and its object settings at one editor undo point."""
+        from ..mcp_project_review import document_nodes, remap_overrides
+
+        session = self.source_session
+        before = self.flow
+        after = before if target_flow is None else target_flow
+        table_overrides = after.table_overrides if table_overrides is None else tuple(table_overrides)
+        images = after.image_overrides
+        cursor = self.editor.textCursor()
+        offsets = self.buffer.boundaries()
+        anchor, position = [offsets[utf16_to_scalar(self.buffer.display, value)]
+                            for value in (cursor.anchor(), cursor.position())]
+        if changes:
+            staged = SourceSession.restore(session.source, session.identity_record())
+            edit = staged.apply_ranges(changes)
+            old_nodes, new_nodes = (
+                document_nodes(parse_markdown(state, dialect=before.source_dialect, field_blocks=before.named_fields))
+                for state in (session, staged)
+            )
+            table_overrides = remap_overrides(table_overrides, old_nodes, new_nodes, changes)
+            images = remap_overrides(images, old_nodes, new_nodes, changes)
+        after = replace(after, table_overrides=table_overrides, image_overrides=images)
+        if changes:
+            edit = session.apply(edit.start, edit.start + len(edit.removed), edit.inserted,
+                                 inserted_ids=edit.inserted_ids)
+            self._display_session()
+        else:
+            edit = session.apply_ranges(())
+        self.flow = after
+        if before != self.flow:
+            self.document_flow_edits[id(edit)] = (edit, before, self.flow)
+        retained = {id(item) for item in session._undo}
+        self.document_flow_edits = {key: value for key, value in self.document_flow_edits.items() if key in retained}
+        if changes:
+            def move(offset):
+                shifted = offset
+                for start, end, text in changes:
+                    if start <= offset < end:
+                        return shifted + start - offset + min(offset - start, len(text))
+                    if end <= offset:
+                        shifted += len(text) - (end - start)
+                return shifted
+
+            cursor = self.editor.textCursor()
+            cursor.setPosition(scalar_to_utf16(self.buffer.display, self.buffer.raw_to_display(move(anchor))))
+            cursor.setPosition(scalar_to_utf16(self.buffer.display, self.buffer.raw_to_display(move(position))),
+                               QtGui.QTextCursor.MoveMode.KeepAnchor)
+            self.editor.setTextCursor(cursor)
+        if hasattr(self, 'template_content_panel'):
+            self.template_content_panel.source_edited()
+        self.mark_dirty()
+        self.schedule_layout()
 
     def _preview_source_edit(self, edit, *, undo=False):
         removed, inserted = (edit.inserted, edit.removed) if undo else (edit.removed, edit.inserted)
@@ -1203,7 +1281,9 @@ class MixedWindow(ReviewWindow):
                 overrides.pop(target, None)
             else:
                 overrides[target] = style
-            self.flow = replace(self.flow, table_overrides=tuple(overrides.items()))
+            if tuple(overrides.items()) != self.flow.table_overrides:
+                self.apply_document_edit((), table_overrides=overrides.items())
+            return
         else:
             self.flow = replace(self.flow, table=style)
         self.mark_dirty()
@@ -1442,6 +1522,8 @@ class MixedWindow(ReviewWindow):
         from ..global_defaults import GlobalDefaultsStore
 
         defaults, warning = GlobalDefaultsStore().for_new_document()
+        if hasattr(self, "live_document"):
+            self.live_document.stop()
         self.source_session = SourceSession()
         self.document_started = True
         self.document_id = self.source_session.document_id
@@ -1454,6 +1536,7 @@ class MixedWindow(ReviewWindow):
         self.project_migration_notice = ""
         self.session_path = self.session_hash = None
         self.imported_image_edits.clear()
+        self.document_flow_edits.clear()
         self.recovery_path = self.recovery_hash = None
         self.recovery_pending = False
         self.recovery_epoch += 1
@@ -1714,6 +1797,8 @@ class MixedWindow(ReviewWindow):
         return self.project_open.start(path, read_project, apply, self.message_error)
 
     def apply_loaded_project(self, path, data):
+        if hasattr(self, "live_document"):
+            self.live_document.stop()
         self.canvas._process.prewarm()
         legacy = path.suffix.lower() == ".inktable"
         self.project_migration_notice = ""
@@ -1740,6 +1825,7 @@ class MixedWindow(ReviewWindow):
         self.source_error = None
         self.loaded_style = style
         self.imported_image_edits.clear()
+        self.document_flow_edits.clear()
         self._display_session()
         self._sync_document_controls(style)
         migrated = bool(self.project_migration_notice)
@@ -1886,6 +1972,8 @@ class MixedWindow(ReviewWindow):
             return
         super().closeEvent(event)
         if event.isAccepted():
+            if hasattr(self, "live_document"):
+                self.live_document.stop()
             self.project_open.cancel()
             if machine is not None:
                 machine.shutdown()

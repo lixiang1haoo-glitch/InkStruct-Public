@@ -407,10 +407,11 @@ class GenerationHistoryDialog(QtWidgets.QDialog):
 
     def filter_batches(self, *_):
         writer = self.writers.currentData()
-        selected = getattr(self,"requested_batch",None) or (self.batch["path"] if self.batch else None)
+        requested = getattr(self, "requested_batch", None)
+        selected = requested or (self.batch["path"] if self.batch else None)
         self.visible = [item for item in self.batches if not writer or item["writer"] == writer]
         row = next((i for i, batch in enumerate(self.visible) if batch["path"] == selected),
-                   0 if self.visible else -1)
+                   0 if self.visible and requested is None else -1)
         with QtCore.QSignalBlocker(self.batch_list):
             self.batch_list.clear()
             for batch in self.visible:

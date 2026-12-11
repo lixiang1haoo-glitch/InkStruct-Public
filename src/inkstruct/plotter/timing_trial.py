@@ -54,13 +54,16 @@ def store(directory, name, build, saved=None):
 
 
 class JobTiming:
-    def __init__(self, directory, page, start, journal, submitted, *, clock=monotonic, device_id=None):
+    def __init__(self, directory, page, start, journal, submitted, *, clock=monotonic,
+                 device_id=None, motion_started=None):
         self.directory = directory
         self.id = uuid4().hex
         self.started_utc = datetime.now(timezone.utc).isoformat()
         self.clock = clock
         self.submitted = submitted
         self.active_time = ActiveWritingTime(submitted)
+        self.motion_started = motion_started
+        self.pace_start = None
         self.history = EtaHistory(Path(directory).with_name("plotter-eta-history"), device_id) if device_id else None
         self.entered = clock()
         self.page = page
@@ -122,6 +125,9 @@ class JobTiming:
             return
         if label in {"xy", "z"} and self.first_motion_sent is None:
             self.first_motion_sent = began
+            self.pace_start = self.active_time.elapsed(began)
+            if self.motion_started is not None:
+                self.motion_started(began)
         if self.pending is not None:
             self.ack_replaced += 1
         self.pending = (label, began)
@@ -230,9 +236,12 @@ class JobTiming:
         for percent, done, elapsed, active_elapsed in self.checkpoints:
             index = done - self.start
             modeled = remaining[index] if remaining is not None else None
-            display = writing.remaining(index, active_elapsed) if writing is not None else modeled
+            pace_elapsed = (max(0., active_elapsed - self.pace_start)
+                            if percent and self.pace_start is not None else None)
+            display = writing.remaining(index, pace_elapsed) if writing is not None else modeled
             checkpoints.append(dict(percent=percent, completed_strokes=done, actual_elapsed_s=elapsed,
-                                    active_elapsed_s=active_elapsed, model_remaining_s=modeled,
+                                    active_elapsed_s=active_elapsed, pace_elapsed_s=pace_elapsed,
+                                    model_remaining_s=modeled,
                                     displayed_estimate_remaining_s=display,
                                     estimated_remaining_motion_commands=commands[index],
                                     model_elapsed_s=remaining[0] - modeled if remaining is not None else None))

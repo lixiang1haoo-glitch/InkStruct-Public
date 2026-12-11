@@ -61,6 +61,7 @@ def source_snapshot():
         ROOT / "packaging/QT_SOURCES.md",
         ROOT / "packaging/nsis-win.lock.json",
         ROOT / "packaging/InkStruct.nsi",
+        ROOT / "packaging/windows_install_processes.ps1",
         ROOT / "packaging/build_windows_installer.py",
         ROOT / "packaging/build_reference_font.py",
         ROOT / "packaging/reference-symbols.lock.json",
@@ -105,6 +106,8 @@ def main():
     before = source_snapshot()
     if sys.platform == "win32":
         versions["delvewheel"] = importlib.metadata.version("delvewheel")
+        if not args.layout_preview:
+            versions["wasmtime"] = importlib.metadata.version("wasmtime")
         native = ROOT / "native/openink-control"
         subprocess.run(["cargo", "build", "--release", "--locked"], cwd=native, check=True)
         versions["rustc"] = subprocess.check_output(["rustc", "--version"], cwd=native, text=True).strip()

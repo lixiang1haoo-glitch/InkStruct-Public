@@ -5,7 +5,7 @@ from test_document_layout import provider
 
 from inkstruct.assets.resolver import AssetResolver
 from inkstruct.document.editing import SourceSession
-from inkstruct.document.flow_template import FlowTemplate, PageLayout, TextFrame
+from inkstruct.document.flow_template import FlowTemplate, NamedField, PageLayout, TextFrame
 from inkstruct.document.markdown import parse_markdown
 from inkstruct.document.package import load_package, save_package
 from inkstruct.document.schema import PageProfile, StyleProfile
@@ -138,3 +138,47 @@ def test_frame_width_and_saved_source_round_trip(tmp_path):
     assert render(loaded.session, loaded.resolver, loaded.flow) == before
     legacy = replace(flow, template=None)
     assert body_blocks(parse_markdown('甲'), legacy)[0].paragraph_align == 'left'
+
+
+def test_named_fields_apply_alignment_inside_their_frames_and_validate_values():
+    from inkstruct.document.paragraph_commands import apply_alignment, paragraph_selection, source_blocks
+
+    frames = (
+        TextFrame('body', 'Body', Region('body', 5, 40, 80, 35)),
+        TextFrame('title', 'Title', Region('title', 20, 5, 60, 12), 'field', field_id='title'),
+        TextFrame('amount', 'Amount', Region('amount', 10, 22, 20, 12), 'field', field_id='amount'),
+        TextFrame('date', 'Date', Region('date', 40, 22, 50, 12), 'field', field_id='date'),
+    )
+    template = FlowTemplate(kind='custom', width_mm=100, height_mm=85,
+        layouts=(PageLayout('sheet', 'Sheet', frames),), loop_pages=('sheet',),
+        fields=(NamedField('title', 'Title'), NamedField('amount', 'Amount', True, 'number'),
+                NamedField('date', 'Date', True, 'date')))
+    source = (':::field title\r\n甲乙\r\n:::\r\n'
+              ':::field amount\r\n12\r\n:::\r\n'
+              f':::field date\r\n{scoped("right", "2026-12-10").replace(chr(10), chr(13)+chr(10))}\r\n:::\r\n丙')
+    session = SourceSession(source)
+    for char, mode in (('甲', 'center'), ('12', 'right')):
+        pos = session.source.index(char, session.source.index(':::field amount') if char == '12' else 0)
+        selected = paragraph_selection(session.source, source_blocks(session.source, fields=True), pos, pos)
+        apply_alignment(session, selected, mode)
+    with pytest.raises(ValueError):
+        paragraph_selection(session.source, source_blocks(session.source, fields=True),
+                            session.source.index('甲'), session.source.index('12'))
+    result = layout_markdown(parse_markdown(session, field_blocks=True),
+                             AssetResolver(generated=provider('甲乙丙'), builtin_numbers=True),
+                             flow=FlowStyle(template=template))
+    assert not any(d.code.startswith(('paragraph-align-', 'template-field-type')) for d in result.diagnostics)
+    han = [f for f in result.fragments if f.text in '甲乙']
+    assert (han[0].logical_bounds[0] + han[-1].logical_bounds[2]) / 2 == pytest.approx(50)
+    two, = (f for f in result.fragments if f.text == '2' and f.span.start == session.source.index('12', session.source.index(':::field amount')) + 1)
+    assert two.logical_bounds[2] == pytest.approx(30)
+    assert session.undo() and session.undo() and session.source == source
+
+
+def test_unpaired_alignment_cannot_cross_a_field_boundary():
+    source = ':::field title\n' + r'\begin{paragraphalign}{right}' + '\n甲\n:::\n乙\n' + r'\end{paragraphalign}'
+    document = parse_markdown(source, field_blocks=True)
+    assert {d.code for d in document.diagnostics} >= {
+        'paragraph-align-missing-end', 'paragraph-align-unexpected-end'}
+    assert [dict(n.attributes).get('paragraph_align') for top in document.nodes for n in top.walk()
+            if n.kind == 'paragraph'] == [None, None]

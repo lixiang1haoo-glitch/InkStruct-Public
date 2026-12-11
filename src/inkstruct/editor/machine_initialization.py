@@ -255,6 +255,7 @@ class InitializationDialog(QtWidgets.QDialog):
         panel.worker.requests.put(("setup-drive", (panel.profile.pen_drive,), None))
         if not result and self.original_probe:
             panel.worker.needs_probe = True
+            panel.worker.requests.put(("cancel-coordinate-probe", (), None))
         panel.refresh_buttons()
 
     def invalidate_directions(self):
@@ -451,11 +452,13 @@ class InitializationDialog(QtWidgets.QDialog):
         axes = self.draft_axes()
         if self.stage == "directions":
             dx, dy = (int(x > 0)-int(x < 0), int(y > 0)-int(y < 0))
+            observe = (dx, dy) == ((1, 0), (0, 1), (0, 0))[self.axis]
             if self.panel.needs_control_probe:
-                self.run("probe-units", self.panel.confirmed_area, True)
+                mapped = axes.map(dx, dy)
+                direction = tuple(float(int(delta > 0) - int(delta < 0)) for delta in mapped)
+                self.run("probe-units", self.panel.confirmed_area, True, direction, observe=observe)
             else:
-                self.run("setup-xy", axes.map(dx, dy), self.panel.confirmed_area,
-                         observe=(dx, dy) == ((1, 0), (0, 1), (0, 0))[self.axis])
+                self.run("setup-xy", axes.map(dx, dy), self.panel.confirmed_area, observe=observe)
         else:
             if self.stage == "heights":
                 self.run("setup-xy", axes.map(x, y), self.panel.confirmed_area)
@@ -491,15 +494,14 @@ class InitializationDialog(QtWidgets.QDialog):
                 self.show_error("恢复记录未能清除。请核对电机设置后重试。")
             return
         if kind == self.pending:
-            self.observed = True
+            self.observed = (kind != "probe-units" or self.axis == 0
+                             or self.panel.worker.measured_control is not None)
             self.pending = None
-        if kind == "probe-units":
+        if kind == "probe-units" and self.panel.worker.measured_control is not None:
             try:
                 self.panel.accept_control_probe()
             except (ValueError, OSError) as error:
                 self.show_error(str(error))
-            if not self.fault and self.draft_axes().map(1, 0) == (1., 0.):
-                self.observed = True
         if kind == "axis-trial":
             for spin in self.scales:
                 spin.setValue(50)
@@ -706,7 +708,8 @@ class InitializationDialog(QtWidgets.QDialog):
                 names = ("向右", "向下", "抬一点")
                 current = names[self.axis]
                 self.heading.setText(f"1 / 4   核对方向 · {current}")
-                hint = ("先让笔尖离纸，四周留出试动空间。" if self.axis == 0 else "")
+                hint = ("先让笔尖离纸，四周至少留出 1 mm 试动空间。"
+                        if probing or self.axis == 0 else "")
                 if self.axis == 2:
                     hint = "如果只听见声音或看不清动作，可在右栏调整「Z 轴速度」和「升降步长」。"
                 self.instructions.setText(self.fault or hint + f"点右栏的「{current}」，看笔尖实际往哪边动。"

@@ -39,11 +39,13 @@ class ProgressFile:
     elapsed_before: float = 0.
     clock_start: float | None = None
     partial_time: bool = False
+    skipped_prefix: int = 0
 
     def elapsed(self):
         return self.elapsed_before + (monotonic() - self.clock_start if self.clock_start is not None else 0.)
 
     def restore_time(self, record):
+        self = replace(self, skipped_prefix=record.get("skipped_prefix", 0))
         seconds = record.get("elapsed_seconds")
         if type(seconds) in (int, float) and 0 <= seconds < 1e12:
             return replace(self, elapsed_before=seconds, partial_time=bool(record.get("partial_time")))
@@ -51,7 +53,12 @@ class ProgressFile:
 
     @classmethod
     def for_page(cls, folder, document, page, background, device):
-        encoded = json.dumps([document, asdict(page), background, device],
+        record = asdict(page)
+        # The stroke sequence and geometry determine the recoverable prefix.
+        # Keep existing recovery filenames when adding optional font dynamics.
+        for stroke in record["strokes"]:
+            stroke.pop("pressures")
+        encoded = json.dumps([document, record, background, device],
                              ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         return cls(Path(folder) / "plotter-progress" / (sha256(encoded).hexdigest() + ".json"),
                    len(page.strokes))
@@ -68,7 +75,9 @@ class ProgressFile:
                                       not isinstance(placement.get("anchor"), list)):
             raise ValueError("续写记录中的纸面对位信息无效。")
         done, pending = data.get("completed"), data.get("check_stroke")
+        skipped = data.get("skipped_prefix", 0)
         if (data.get("total") != self.total or type(done) is not int or not 0 <= done <= self.total
+                or type(skipped) is not int or not 0 <= skipped <= done
                 or type(pending) is not bool or (pending and done == self.total)):
             raise ValueError("本页续写记录无效，请核对纸面。")
         return done, pending
@@ -90,6 +99,8 @@ class ProgressFile:
         timing = {}
         if self.clock_start is not None or self.elapsed_before or self.partial_time:
             timing = {"elapsed_seconds": self.elapsed(), "partial_time": self.partial_time}
+        if self.skipped_prefix:
+            timing["skipped_prefix"] = self.skipped_prefix
         atomic_json(self.path, {**timing, "total": self.total, "completed": done, "check_stroke": possible > done,
                                 "review_through": possible,
                                 "optimized": self.optimized, "route_version": ROUTING_VERSION, "placement": self.placement})

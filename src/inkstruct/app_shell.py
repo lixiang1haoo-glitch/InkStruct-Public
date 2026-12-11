@@ -27,6 +27,7 @@ _PATHS = {
     'samples': '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M7 8h10M8 16l3-4 2 2 3-4"/>',
     'templates': '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8v3H8zM8 13h3v5H8zM14 13h2m-2 4h2"/>',
     'settings': '<path d="m9 3-.5 3-2 1.2L4 6l-2 3 2.3 2v2L2 15l2 3 2.5-1.2 2 1.2.5 3h4l.5-3 2-1.2L18 18l2-3-2.3-2v-2L20 9l-2-3-2.5 1.2-2-1.2-.5-3z"/><circle cx="11" cy="12" r="3"/>',
+    'plugins': '<path d="M9 3v5m6-5v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4m-3 0h6"/>',
     'import': '<path d="M4 8V4h16v16H4v-4M2 12h11m-4-4 4 4-4 4"/>',
     'export': '<path d="M9 4H4v16h16v-5M12 3h9v9M21 3l-11 11"/>',
     'check': '<path d="M5 12l4 4L19 6"/>',
@@ -119,6 +120,7 @@ def install_shell(window, about):
         (3, '排版', 'layout', 'Alt+3'), (6, '绘图', 'drawing', 'Alt+7'), (5, '样本库', 'samples', 'Alt+6'),
         (2, '字体库', 'library', 'Alt+4'),
         (4, '模板库', 'templates', 'Alt+5'),
+        (7, '插件库', 'plugins', 'Alt+8'),
     ):
         if key == 'samples':
             navigation.addStretch(1)
@@ -243,7 +245,7 @@ def style_module_pages(window):
     for control, name in ((workflow.generate_button, 'play'), (workflow.publish_button, 'library')):
         PaletteIcon(control, name)
     workflow.target_summary.setProperty('inkRole', 'hint')
-    workflow.candidate_hint.setProperty('inkRole', 'hint')
+    workflow.sample_summary.setProperty('inkRole', 'hint')
     workflow.log.setObjectName('generation_log')
     editor = window.editor
     editor.setObjectName('layout_workspace')

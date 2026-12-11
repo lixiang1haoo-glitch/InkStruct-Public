@@ -220,7 +220,11 @@ def exercise(folder, coordinate_space):
         assert previous_seconds > 0
         seen = []
         p.worker.progress.connect(lambda current, total: seen.append((current, p.remaining_seconds)))
+        cold_time = p.remaining_seconds
+        cold_timing = p.page_timing
         p.write_button.click()
+        assert p.page_timing is cold_timing and p.remaining_seconds == cold_time
+        assert p.run_clock is None
         wait(p)
         assert [current for current, _ in seen] == list(range(done+1, 9))
         values = [seconds for _, seconds in seen]

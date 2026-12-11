@@ -955,12 +955,8 @@ class CaptureLifecycleMixin:
             self.refresh()
 
     def save_replacement(self):
-        if not self.canvas.trajectory.point_count:
+        if self.canvas.pen_down or not self.canvas.trajectory.point_count:
             return
-        if self._capture_kind == "han":
-            check = self._stroke_check()
-            if not check or (not check.matches and (not self.connected_mode.isChecked() or check.expected is None)):
-                raise ValueError(check.message if check else "无法核对笔画数量")
         if not self.boundary_guard.allow_save():
             return
         from .symbol_revisions import replace_completed

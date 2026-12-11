@@ -1,5 +1,6 @@
 """Exclusive plotter serial access, isolated from the GUI thread."""
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from math import dist, isfinite
 from queue import Empty, Queue
@@ -11,6 +12,7 @@ from PySide6 import QtCore, QtSerialPort
 from .communication import CommunicationLog
 from .motion_timing import openink_transport_timing
 from .timing_trial import JobTiming, save_return
+from .grbl import CARTESIAN_REPORT, COREXY_MOTOR_REPORT, cartesian_feedback, check_corexy_offset
 from .grbl import Z_TOLERANCE_MM, ControlEvidence, PenDrive, PenHeightUnconfirmed, DEFAULT_WRITE_FEED, STATIONARY_TOLERANCE_MM, ExternalHold, GrblLink, MachineError, MotionControl, PageInterrupted, PageStopped, Stopped
 
 
@@ -114,6 +116,7 @@ class N1Worker(QtCore.QThread):
     phase = QtCore.Signal(str)
     handshake_notice = QtCore.Signal(str)
     progress = QtCore.Signal(int, int)
+    writing_motion_started = QtCore.Signal(float)
     eta_history_changed = QtCore.Signal()
 
     def __init__(self, parent=None, *, serial_factory=N1Serial):
@@ -123,6 +126,7 @@ class N1Worker(QtCore.QThread):
         self.drive = PenDrive()
         self.needs_probe = False
         self.measured_control = None
+        self.pending_report_probe = None
         self.pen_observed = None
         self.requests = Queue()
         self.diagnostic_requests = Queue()
@@ -193,6 +197,33 @@ class N1Worker(QtCore.QThread):
         link.responses.clear()
         return state
 
+    def probe_coordinates(self, link, control, area, physically_raised=False, direction=None):
+        self.measured_control = None
+        if direction is None:
+            if self.pending_report_probe is not None:
+                raise ValueError("请继续初始化向导中的另一轴试动。")
+            result = link.probe_units(control, area, physically_raised)
+        else:
+            pending = self.pending_report_probe
+            interpretations = (COREXY_MOTOR_REPORT,) if pending else (CARTESIAN_REPORT, COREXY_MOTOR_REPORT)
+            raw, mode, scale = link.probe_report(control, area, physically_raised, direction,
+                                                 interpretations, pending[1:] if pending else None)
+            if mode == COREXY_MOTOR_REPORT:
+                if raw.coordinate_space != "work" or link.drive.last_axis:
+                    raise MachineError("无法确认该设备的工作坐标或笔高回报，请重新核对设备。")
+                check_corexy_offset(raw.offset, required=True)
+                axis = 0 if direction[0] else 1
+                if pending is None or pending[0] == axis:
+                    self.pending_report_probe = axis, scale, raw.reference
+                    return replace(raw, position=cartesian_feedback(raw.position, mode),
+                                   machine_position=cartesian_feedback(raw.machine_position, mode)).in_millimetres(scale)
+            result = link.apply_report_probe(raw, mode, scale)
+        self.pending_report_probe = None
+        self.measured_control = ControlEvidence(link.firmware_report, link.declared_scale, link.mm_per_report_unit,
+                                                self.drive, result.coordinate_space, link.xy_report)
+        self.mm_per_report_unit = link.mm_per_report_unit
+        return result
+
     def accept_control(self, evidence):
         self.requests.put(("accept-control", (evidence,), None))
         self.needs_probe = False
@@ -253,6 +284,12 @@ class N1Worker(QtCore.QThread):
                 if kind == "accept-control":
                     if link and args[0] == self.measured_control:
                         self.drive = link.drive = args[0].drive
+                    continue
+                if kind == "cancel-coordinate-probe":
+                    self.measured_control = self.pending_report_probe = None
+                    if link and link.xy_report == COREXY_MOTOR_REPORT:
+                        link.reset_coordinate_report()
+                        self.startup_anchor = None
                     continue
                 if kind == "restore-idle-reference":
                     if link is not None and not self.retained_port:
@@ -324,7 +361,7 @@ class N1Worker(QtCore.QThread):
                         if sys.platform == "win32" and not link.machine_coordinates:
                             from . import openink
                             link.motion_engine = openink
-                        self.measured_control = None
+                        self.measured_control = self.pending_report_probe = None
                         self.needs_probe = not link.control_verified
                         self.mm_per_report_unit = link.mm_per_report_unit
                         self.max_xy_feed = link.max_xy_feed
@@ -370,11 +407,7 @@ class N1Worker(QtCore.QThread):
                             raise ValueError("设备尚未停稳。请等待开机自检和移动全部结束，再确认。")
                         self.startup_anchor = result = second
                     elif kind == "probe-units":
-                        self.measured_control = None
-                        result = link.probe_units(control, *args)
-                        self.measured_control = ControlEvidence(link.firmware_report, link.declared_scale,
-                                                                link.mm_per_report_unit, self.drive, result.coordinate_space)
-                        self.mm_per_report_unit = link.mm_per_report_unit
+                        result = self.probe_coordinates(link, control, *args)
                     elif kind == "idle-delay":
                         result = link.configure_idle_delay(*args, control)
                     elif (managed and self.needs_probe and kind not in {"pen", "position-read"}):
@@ -454,11 +487,12 @@ class N1Worker(QtCore.QThread):
                         dock = options.pop("failure_dock", None)
                         submitted = options.pop("timing_submitted", None)
                         device_id = options.pop("timing_device_id", None)
-                        if kind == "write" and link.motion_engine is not None and self.jog_fault_path is not None:
+                        pressure = options.get("pressure")
+                        if kind == "write" and pressure is None and link.motion_engine is not None and self.jog_fault_path is not None:
                             timing_trial = JobTiming(self.jog_fault_path.parent / "plotter-timing",
                                                     page, options.get("start", 0), options.get("journal"),
                                                     monotonic() if submitted is None else submitted,
-                                                    device_id=device_id)
+                                                    device_id=device_id, motion_started=self.writing_motion_started.emit)
                             options["timing"] = timing_trial
                             timing_link, original_phase = link, link.phase
 
@@ -470,7 +504,7 @@ class N1Worker(QtCore.QThread):
                         self.trace.record("作业", f"页={page.index + 1} · 笔数={len(page.strokes)} · 速度={feed} · "
                                           f"书写Z速度={options.get('z_feed', link.drive.writing_z_feed)} · 工作范围={area} · 从已完成 {options.get('start', 0)} 笔开始")
                         try:
-                            if link.motion_engine is not None:
+                            if link.motion_engine is not None and pressure is None:
                                 from .openink import write_page
                                 result = write_page(link, page, area, control, dry_run=kind == "dry", feed=feed, **options)
                             else:
@@ -519,9 +553,9 @@ class N1Worker(QtCore.QThread):
                             result = link.manual_at_rest(result, control)
                         link.motion_active = False
                         if self.startup_anchor is not None and not kind.startswith("position"):
-                            self.startup_anchor = result
+                            self.startup_anchor = link.last_status if self.pending_report_probe else result
                         if link.referenced_idle_xy is not None and result.state == "Idle":
-                            link.referenced_idle_xy = result.position[:2]
+                            link.referenced_idle_xy = link.last_status.position[:2] if self.pending_report_probe else result.position[:2]
                     self.reported_idle_delay = link.reported_idle_delay if link is not None else None
                     self.timing_limits = link.timing_limits if link is not None else None
                     self.timing_transport = (openink_transport_timing(link.firmware_report)

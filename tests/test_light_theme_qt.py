@@ -40,7 +40,7 @@ for index, tab in enumerate((window.single_widget, window.symbol_widget)):
     assert position(tab.canvas_size_slider).y() < position(tab.stroke_width_slider).y()
     assert position(tab.progress_bar).y() < position(tab.canvas_size_slider).y()
     if index == 0:
-        assert position(tab.progress_bar).y() < position(tab.connected_mode).y() < position(tab.canvas).y()
+        assert position(tab.progress_bar).y() < position(tab.stroke_count_label).y() < position(tab.canvas).y()
 canvases = (window.single_widget.canvas, window.symbol_widget.canvas)
 saved = []
 for canvas in canvases:

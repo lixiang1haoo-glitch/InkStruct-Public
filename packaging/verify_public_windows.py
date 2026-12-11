@@ -23,9 +23,16 @@ from windows_bundle import excluded_binary
 
 
 def verify_mcp(executable, output):
+    from openpyxl import Workbook
+
     workspace = output / "mcp"
     workspace.mkdir()
     Image.new("RGB", (200, 300), "white").save(workspace / "test-page.png")
+    Image.new("RGB", (200, 300), "white").save(workspace / "scan.pdf")
+    rows = Workbook()
+    rows.active.append(["Reading"])
+    rows.active.append(["001"])
+    rows.save(workspace / "rows.xlsx")
     calls = (
         ("initialize", {"protocolVersion": "2025-11-25"}),
         ("tools/list", {}),
@@ -37,9 +44,19 @@ def verify_mcp(executable, output):
             "name": "已标定预印纸", "pages": [{
                 "id": "cover", "label": "起始页", "image": "test-page.png", "full_sheet": True,
                 "reference": {"label": "参照", "size_mm": [100, 150], "box_pct": [25, 25, 75, 75]},
+                "frames": [{"id": "reading", "label": "Reading", "box_pct": [20, 20, 80, 45]}],
             }],
             "start_pages": ["cover"], "loop_pages": [], "output_name": "calibrated",
         }}),
+        ("tools/call", {"name": "inspect_project_source", "arguments": {"file": "scan.pdf"}}),
+        ("tools/call", {"name": "create_project", "arguments": {"source": "123", "output": "new.inkdoc"}}),
+        ("tools/call", {"name": "inspect_project", "arguments": {"project": "new.inkdoc"}}),
+        ("tools/call", {"name": "preview_project", "arguments": {"project": "new.inkdoc", "pages": [1]}}),
+        ("tools/call", {"name": "batch_fill_projects", "arguments": {
+            "template": "calibrated/template.json", "data_file": "rows.xlsx",
+            "action": "preview", "mapping": [{"field_id": "reading", "column": "Reading"}],
+        }}),
+        ("tools/call", {"name": "inspect_open_document", "arguments": {}}),
     )
     wire = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
                    for i, (method, params) in enumerate(calls)).encode("utf-8")
@@ -54,15 +71,25 @@ def verify_mcp(executable, output):
     draft = replies[2]["structuredContent"]
     preview = Path(draft["layouts"][0]["preview"])
     calibrated = replies[3]["structuredContent"]
+    scan, project, reopened, pages, batch, live = (reply["structuredContent"] for reply in replies[4:])
     skill = executable.parent / "_internal/skills/inkstruct-template/SKILL.md"
     if (version != APP_VERSION or "create_template" not in found
             or draft["status"] != "needs_input" or not preview.is_file()
             or (workspace / "draft/template.json").exists()
             or calibrated["status"] != "template_created" or calibrated["sheet_size_mm"] != [200, 300]
-            or not Path(calibrated["template"]).is_file() or not skill.is_file()):
-        raise ValueError("Packaged MCP server failed discovery, template calibration or Skill check")
+            or not Path(calibrated["template"]).is_file() or not skill.is_file()
+            or scan["status"] != "needs_input" or scan["pdf_pages_without_text"] != [1]
+            or project["status"] != "project_created" or reopened["status"] != "ok"
+            or reopened["project_sha256"] != project["project_sha256"] or reopened["pages"] != 1
+            or not {"edit_project", "preview_project", "batch_fill_projects", "edit_open_document"} <= found
+            or live["status"] != "not_shared"
+            or pages["status"] != "previewed" or replies[7]["content"][1]["type"] != "image"
+            or batch["status"] != "previewed" or replies[8]["content"][1]["type"] != "image"):
+        raise ValueError("Packaged MCP server failed template or project authoring checks")
     return {"app_version": version, "tools": sorted(found), "draft_needs_input": True,
-            "inferred_sheet_mm": calibrated["sheet_size_mm"], "template_skill": True}
+            "inferred_sheet_mm": calibrated["sheet_size_mm"], "template_skill": True,
+            "scan_requests_text": True, "project_reopened": True, "page_preview": True,
+            "excel_batch_preview": True, "unshared_open_document_inaccessible": True}
 
 
 def synthetic_font(output):

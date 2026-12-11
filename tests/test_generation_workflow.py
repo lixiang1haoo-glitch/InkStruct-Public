@@ -225,9 +225,9 @@ w=main(['check'], create_only=True, workspace=Path(sys.argv[1]), database=Path(s
 f=w.centralWidget()
 assert [f.method.itemData(i) for i in range(f.method.count())] == ['v638','v638-strict']
 assert f.method.currentData()=='v638'
-assert '6.3.8 生成方式' in ''.join(x.text() for x in f.findChildren(QtWidgets.QLabel))
+assert f.options_panel.isHidden() and '生成选项' in f.options_toggle.text()
 assert f.candidate_limit.isEnabled()
-assert f.same_character.isChecked()
+assert not hasattr(f, 'same_character')
 assert not f.source_score.isChecked() and not f.diversity_score.isChecked()
 f.source_score.setChecked(True)
 assert not f.diversity_score.isChecked()
@@ -244,7 +244,7 @@ while f.busy and time.monotonic()<end:
     app.processEvents();time.sleep(.01)
 assert not f.busy
 assert 'Traceback' not in f.log.toPlainText()
-assert '目录' in f.log.toPlainText()
+assert '目录' in f.status.text() and not hasattr(f, 'worker')
 assert not f.generate_button.isEnabled()
 done={'message':'完成','output':'test-run','completed_count':0}
 f.completed({**done,'scores':{'source_score':100,'replayed_count':1}})

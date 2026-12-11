@@ -1,4 +1,5 @@
 """Application adapter for InkStruct / OpenInk exchange v1. Coordinates use the baseline as origin."""
+from functools import cached_property
 from pathlib import Path
 from uuid import UUID, uuid5
 from zipfile import ZipFile
@@ -41,6 +42,7 @@ class ExchangeFont:
                 self.pools.setdefault(char, []).append(record)
             source = self._metadata(checked, "provenance", ids)
             math_axes = self._metadata(checked, "math", ids)
+            self.candidate_ids = frozenset(ids)
             legacy = (checked.json("extensions/inkstruct-release-v1.json")
                       if "extensions/inkstruct-release-v1.json" in self.members else {})
         ids_map = identity(manifest)
@@ -98,9 +100,56 @@ class ExchangeFont:
                               for i, stroke in enumerate(xy, 1)])
         summary = dict(self.provenance[cid], unknown_strokes=list(range(1, len(xy) + 1)),
                        author_strokes=[], reference_strokes=[], gaps=[], warnings=[])
-        full_record = dict(record, **trajectory_hashes(trajectory), source_summary_hash=semantic_hash(summary))
+        full_record = dict(record, source_summary_hash=semantic_hash(summary))
         full_record["metrics_id"] = semantic_hash(metrics)
-        return resolved_candidate(full_record, trajectory, metrics, summary, self.identity, _reuse=reuse)
+        previous_id = None
+        if reuse is not None and reuse.font_metadata and reuse.font_metadata["identity"] == self.identity:
+            previous = reuse.font_core
+            if previous["trajectory"] == trajectory:
+                old_record = dict(full_record, **trajectory_hashes(trajectory))
+                if previous["record"] == old_record and previous["metrics"] == metrics and previous["summary"] == summary:
+                    previous_id = reuse.asset_id
+        self.attach_dynamics(archive, cid, xy, trajectory)
+        full_record.update(trajectory_hashes(trajectory))
+        glyph = resolved_candidate(full_record, trajectory, metrics, summary, self.identity, _reuse=reuse)
+        if previous_id and previous_id != glyph.asset_id:
+            object.__setattr__(glyph, "_previous_exchange_asset_id", previous_id)
+        return glyph
+
+    @cached_property
+    def dynamics(self):
+        if not any(codec.EXTENSIONS[kind] in self.members for kind in ("pressure", "timing")):
+            return {}, {}
+        with ZipFile(self.path) as archive:
+            checked = codec.CheckedArchive(archive)
+            return tuple(self._metadata(checked, kind, self.candidate_ids) for kind in ("pressure", "timing"))
+
+    def attach_dynamics(self, archive, cid, xy, trajectory):
+        # Some extensions refer to a separate archival trajectory. Apply it
+        # only when its ordered coordinates match the executable trajectory.
+        shapes = list(map(len, xy))
+        strokes = trajectory["strokes"]
+        pressure, timing = self.dynamics
+        p = pressure.get(cid)
+        t = timing.get(cid)
+        fields = ((p, "values", "pressure", "origin", "pressure"),
+                  (t, "t_ms", "t_ms", "time_origin", "time"),
+                  (t, "pen_state", "pen_state", "pen_state_origin", "pen_state"))
+        for entry, values_key, point_key, origins_key, origin_key in fields:
+            if not entry or values_key not in entry:
+                continue
+            ref = entry.get("source_trajectory_ref")
+            if ref is not None:
+                raw = archive.read(ref)
+                codec.require(sha(raw) == entry["trajectory_digest"], "动态快照摘要不符")
+                if codec.decode(raw)["strokes"] != xy:
+                    continue
+            codec.require(codec.point_shape(entry[values_key], shapes), "动态数组不匹配书写轨迹")
+            for stroke, row, origin in zip(strokes, entry[values_key], entry[origins_key], strict=True):
+                stroke["dynamic_origin"][origin_key] = origin
+                for point, value in zip(stroke["points"], row, strict=True):
+                    if value is not None:
+                        point[point_key] = value
 
     def glyphs(self, characters=None, *, reuse=(), cancelled=None):
         stat = self.path.stat()

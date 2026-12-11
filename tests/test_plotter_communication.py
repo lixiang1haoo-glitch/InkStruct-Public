@@ -258,7 +258,10 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
         chooser.accept()
         wait(lambda: path.is_file() and "已保存到" in dialog.error.text())
         log = path.read_text(encoding="utf-8-sig")
-        for term in ("0.1.", "G1 G90 Z4 F2340", "G1 G90 Z0 F2340", "正向", "点击被拦截", "请先连接", "已断开"):
+        from inkstruct.fonts import APP_VERSION
+
+        assert log.startswith(f"InkStruct {APP_VERSION} ")
+        for term in ("G1 G90 Z4 F2340", "G1 G90 Z0 F2340", "正向", "点击被拦截", "请先连接", "已断开"):
             assert term in log
         assert serial.commands == before
         dialog.save_log(str(tmp_path / "absent" / "failed.txt"))

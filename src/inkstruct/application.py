@@ -133,10 +133,24 @@ class InkStructWindow(QtWidgets.QMainWindow):
         self.editor.settings_host = self
         from .editor.template_library import TemplateLibrary
         self.template_library = TemplateLibrary(self.editor)
+        from .editor.plugin_library import PluginLibrary
+        self.plugin_library = PluginLibrary(self.workspace, getattr(self.editor, "machine_panel", None))
         self.sample_library = SampleLibraryPage(self.collector.single_widget._capture_catalog)
         self.sample_library.replacement_requested.connect(self.rerecord_library_sample)
         from .drawing.page import DrawingPage
         self.drawing = DrawingPage(self)
+        panel = self.drawing.panel
+
+        def refresh_drawing_plugins():
+            self.drawing.reload_plugin_commands(panel.mounted_plugins if panel else self.plugin_library.catalog.active())
+
+        if panel:
+            panel.machine_state.connect(refresh_drawing_plugins)
+        else:
+            self.plugin_library.plugins_changed.connect(refresh_drawing_plugins)
+        refresh_drawing_plugins()
+        from .editor.plugin_workbench import PluginWorkbench
+        self.plugin_workbench = PluginWorkbench(self)
         self.sample_library_writer = None
         self.collector.open_sample_library = self.open_sample_library
         for title, widget in [
@@ -147,11 +161,12 @@ class InkStructWindow(QtWidgets.QMainWindow):
             ("模板库", self.template_library),
             ("样本库", self.sample_library),
             ("绘图", self.drawing),
+            ("插件库", self.plugin_library),
         ]:
             if isinstance(widget, QtWidgets.QMainWindow):
                 widget.setWindowFlags(QtCore.Qt.WindowType.Widget)
                 widget.menuBar().setNativeMenuBar(False)
-            if widget in (self.editor, self.template_library, self.sample_library, self.drawing):
+            if widget in (self.editor, self.template_library, self.sample_library, self.drawing, self.plugin_library):
                 self.tabs.addTab(widget, title)
             else:
                 # Large native control/font hints must not enlarge every tab or the window.

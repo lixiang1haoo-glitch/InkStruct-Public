@@ -19,6 +19,8 @@ DEFAULT_WRITE_FEED = 5000
 MAX_WRITE_FEED = 2**31 - 1
 MAX_Z_FEED = 2**31 - 1
 XY_TOLERANCE_MM = .075
+CARTESIAN_REPORT = "cartesian"
+COREXY_MOTOR_REPORT = "corexy-motor-half"
 STATIONARY_TOLERANCE_MM = .01
 PIN_INTERIOR_MM = 2.0
 MAX_PACKET_LINES = 6
@@ -120,13 +122,16 @@ class ControlEvidence:
     measured_scale: float
     drive: PenDrive
     coordinate_space: str = "work"
+    xy_report: str = CARTESIAN_REPORT
 
     def __post_init__(self):
         if isinstance(self.drive, dict):
             object.__setattr__(self, "drive", PenDrive(**self.drive))
         if (not isinstance(self.firmware, str) or not isinstance(self.drive, PenDrive)
                 or self.declared_scale not in (None, 1., 25.4) or self.measured_scale not in (1., 25.4)
-                or self.coordinate_space not in ("work", "machine")):
+                or self.coordinate_space not in ("work", "machine")
+                or self.xy_report not in (CARTESIAN_REPORT, COREXY_MOTOR_REPORT)
+                or self.xy_report == COREXY_MOTOR_REPORT and (self.coordinate_space != "work" or self.drive.last_axis)):
             raise ValueError("无效的写字机识别记录。")
 
 
@@ -210,20 +215,44 @@ def position_vector(value: str, last_axis=False):
     return values[0], values[1], values[-1] if last_axis else values[2]
 
 
-def decode_status(line: str, previous_offset=None, *, last_axis=False, machine_coordinates=False):
+def cartesian_feedback(vector, xy_report):
+    if vector is None or xy_report == CARTESIAN_REPORT:
+        return vector
+    # This profile is for firmware reporting half-sum and half-difference.
+    a, b, z = vector
+    result = (a + b, a - b, z)
+    if not all(math.isfinite(v) for v in result):
+        raise MachineError("换算后的设备坐标不是有限数值。")
+    return result
+
+
+def check_corexy_offset(offset, *, required=False):
+    if offset is None:
+        if required:
+            raise MachineError("尚未收到可核对的工作偏置，无法确认设备位置。")
+    elif offset[:2] != (0., 0.):
+        raise MachineError("无法确认此设备的非零 X/Y 工作偏置，已停止。")
+
+
+def decode_status(line: str, previous_offset=None, *, last_axis=False, machine_coordinates=False,
+                  xy_report=CARTESIAN_REPORT):
     if not line.startswith("<") or not line.endswith(">"):
         raise MachineError("设备状态响应不完整。")
     state, *fields = line[1:-1].split("|")
     data = dict(item.split(":", 1) for item in fields if ":" in item)
     machine = (position_vector(data["MPos"], last_axis)
                if "MPos" in data and (machine_coordinates or "WPos" not in data) else None)
+    machine = cartesian_feedback(machine, xy_report)
     if machine_coordinates:
         return Status(state, machine, None, data.get("Pn", ""),
                       machine_position=machine, coordinate_space="machine")
     offset = position_vector(data["WCO"], last_axis) if "WCO" in data else previous_offset
+    if xy_report == COREXY_MOTOR_REPORT:
+        # Zero XY offset is independent of the firmware's offset basis.
+        check_corexy_offset(offset)
     position = None
     if "WPos" in data:
-        position = position_vector(data["WPos"], last_axis)
+        position = cartesian_feedback(position_vector(data["WPos"], last_axis), xy_report)
     elif machine is not None and offset is not None:
         position = tuple(a - b for a, b in zip(machine, offset, strict=True))
         if not all(math.isfinite(value) for value in position):
@@ -289,6 +318,7 @@ class XYWindow:
     progress: float = 0.0
     seen_run: bool = False
     lowering_from: float | None = None
+    ramp_from: float | None = None
 
     def arm(self, targets):
         for point in targets:
@@ -302,6 +332,20 @@ class XYWindow:
         point = (x, y)
         if self.area is not None and not self.area.contains(point, inset=-XY_TOLERANCE_MM):
             raise MachineError("运动坐标偏离已确认的工作范围或笔高。")
+        if self.ramp_from is not None:
+            a, b = self.points
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            dz = self.z - self.ramp_from
+            observed = (x - a[0], y - a[1], z - self.ramp_from)
+            delta = dx, dy, dz
+            length2 = sum(v * v for v in delta)
+            fraction = min(1., max(0., sum(v * d for v, d in zip(observed, delta)) / length2)) if length2 else 0.
+            residual = tuple(v - fraction * d for v, d in zip(observed, delta))
+            if math.hypot(*residual[:2]) > XY_TOLERANCE_MM or abs(residual[2]) > Z_TOLERANCE_MM:
+                raise MachineError("设备笔位偏离压力映射轨迹。")
+            self.progress = max(self.progress, fraction * self.distance)
+            self.seen_run |= status.state == "Run"
+            return
         if abs(z - self.z) > Z_TOLERANCE_MM:
             if self.lowering_from is not None:
                 low, high = sorted((self.lowering_from, self.z))
@@ -361,6 +405,7 @@ class GrblLink:
         self.mm_per_report_unit = None
         self.native_offset = None
         self.native_status = None
+        self.xy_report = CARTESIAN_REPORT
         self.probing_jog = False
         self.motion_active = False
         self.max_xy_feed = None
@@ -395,6 +440,18 @@ class GrblLink:
             raise MachineError(f"连接超时：{self._connection_stage}。")
         return remaining
 
+    def decode_feedback(self, line):
+        return decode_status(line, self.native_offset, last_axis=self.drive.last_axis,
+                             machine_coordinates=self.machine_coordinates, xy_report=self.xy_report)
+
+    def reset_coordinate_report(self):
+        if self.xy_report == COREXY_MOTOR_REPORT:
+            self.xy_report = CARTESIAN_REPORT
+            self.native_status = self.last_status = None
+            self.mm_per_report_unit = self.declared_scale or 1.
+            self.referenced_idle_xy = None
+            self.control_verified = False
+
     def pump(self, timeout=.05, *, local_hold=False, draining_handshake=False):
         line = self.serial.readline(min(timeout, self._remaining_connection_time()))
         if not line:
@@ -406,8 +463,7 @@ class GrblLink:
             self.recent_reports.append(line[:512])
         if line.startswith("<"):
             previous = self.native_offset
-            status = decode_status(line, previous, last_axis=self.drive.last_axis,
-                                   machine_coordinates=self.machine_coordinates)
+            status = self.decode_feedback(line)
             if self.machine_coordinates and status.position is None:
                 raise MachineError("设备未返回本次连接所用的机器坐标（MPos）。")
             if self.observing_startup:
@@ -634,6 +690,7 @@ class GrblLink:
         self.native_status = self.native_offset = self.last_status = None
         self.status_at = 0.
         self.mm_per_report_unit = None
+        self.xy_report = CARTESIAN_REPORT
         self.referenced_idle_xy = None
         self.stable_on_connect = False
         self.firmware_report = ""
@@ -831,6 +888,7 @@ class GrblLink:
                 evidence and evidence.coordinate_space == coordinate_space and evidence.firmware == self.firmware_report
                 and evidence.declared_scale == self.declared_scale and evidence.drive == self.drive
             )
+            self.xy_report = evidence.xy_report if self.control_verified else CARTESIAN_REPORT
             if self.control_verified:
                 self.mm_per_report_unit = evidence.measured_scale
 
@@ -850,7 +908,8 @@ class GrblLink:
         if status.position is not None and status.offset is None:
             self._report_connection_stage("已取得工作坐标，正在等待工作偏置（WCO）", notice, attempt)
         deadline = monotonic() + WCO_WAIT_SECONDS
-        while status.position is not None and status.offset is None and monotonic() < deadline:
+        while (status.offset is None and monotonic() < deadline and
+               (status.position is not None or self.xy_report == COREXY_MOTOR_REPORT)):
             sleep(min(.05, max(0., deadline - monotonic())))
             remaining = deadline - monotonic()
             if remaining > 0:
@@ -858,6 +917,8 @@ class GrblLink:
                     status = read_idle(timeout=remaining, allow_machine_report=True)
                 except StatusTimeout:
                     break
+        if self.xy_report == COREXY_MOTOR_REPORT:
+            check_corexy_offset(status.offset, required=True)
         if status.position is None:
             # MPos defines its own frame. Missing WCO does not imply a zero offset.
             if self.declared_scale is None or not re.fullmatch(r"\[VER:[^\]]+\]", self.firmware_report):
@@ -883,55 +944,80 @@ class GrblLink:
         return status
 
     def probe_units(self, control, area=None, physically_raised=False):
-        self.require_idle(control, check_reference=False)
-        initial = self.native_status.position
-        self.require_idle(control, check_reference=False)
-        start = self.native_status.position
-        if math.dist(initial, start) * 25.4 > STATIONARY_TOLERANCE_MM:
-            raise ValueError("试动前的坐标仍在变化，请等设备停稳后重试。")
-        scales = [s for s in (1., 25.4) if physically_raised or abs(start[2] * s - self.drive.up) <= Z_TOLERANCE_MM]
-        if not scales:
-            raise ValueError("请先抬笔，再试动。")
-        for scale in scales:
-            if area:
-                xy = tuple(v * scale for v in start[:2])
-                area.require(xy, "检测起点")
-                area.require((xy[0] + 1., xy[1]), "检测终点")
+        raw, mode, scale = self.probe_report(control, area, physically_raised, (1., 0.),
+                                             (CARTESIAN_REPORT,))
+        return self.apply_report_probe(raw, mode, scale)
 
-        def delta(xyz, scale):
-            return tuple((b - a) * scale for a, b in zip(start, xyz))
+    def probe_report(self, control, area, physically_raised, direction, interpretations,
+                     previous_probe=None):
+        if direction not in ((1., 0.), (-1., 0.), (0., 1.), (0., -1.)):
+            raise ValueError("设备识别只允许沿单轴试动 1 mm。")
+        self.require_idle(control, check_reference=False)
+        initial = self.native_status
+        self.require_idle(control, check_reference=False)
+        baseline = self.native_status
+        start = baseline.position
+        if (initial.reference != baseline.reference or
+                math.dist(initial.position, start) * 25.4 > STATIONARY_TOLERANCE_MM):
+            raise ValueError("试动前的坐标仍在变化，请等设备停稳后重试。")
+        if previous_probe is not None and baseline.reference != previous_probe[1]:
+            raise MachineError("两次试动的工作坐标基准不同，请重新连接后再试。")
+        scales = (1., 25.4) if previous_probe is None else (previous_probe[0],)
+        candidates = [(mode, s) for mode in interpretations for s in scales
+                      if physically_raised or abs(start[2] * s - self.drive.up) <= Z_TOLERANCE_MM]
+        if not candidates:
+            raise ValueError("请先抬笔，再试动。")
+
+        def point(xyz, candidate):
+            mode, scale = candidate
+            return tuple(v * scale for v in cartesian_feedback(xyz, mode))
+
+        origins = {candidate: point(start, candidate) for candidate in candidates}
+        axis = 0 if direction[0] else 1
+        sign = direction[axis]
+        for x, y, _ in origins.values():
+            if area:
+                area.require((x, y), "检测起点")
+                area.require((x + direction[0], y + direction[1]), "检测终点")
+
+        def delta(xyz, candidate):
+            return tuple(b - a for a, b in zip(origins[candidate], point(xyz, candidate)))
 
         def observe(xyz):
-            for scale in scales.copy():
-                dx, dy, dz = delta(xyz, scale)
-                if (not -XY_TOLERANCE_MM <= dx <= 1. + XY_TOLERANCE_MM or
-                        abs(dy) > XY_TOLERANCE_MM or abs(dz) > Z_TOLERANCE_MM or
-                        area and not area.contains((xyz[0]*scale, xyz[1]*scale), inset=-XY_TOLERANCE_MM)):
-                    scales.remove(scale)
-            if not scales:
+            for candidate in candidates.copy():
+                d = delta(xyz, candidate)
+                if (not -XY_TOLERANCE_MM <= sign * d[axis] <= 1. + XY_TOLERANCE_MM or
+                        abs(d[1-axis]) > XY_TOLERANCE_MM or abs(d[2]) > Z_TOLERANCE_MM or
+                        area and not area.contains(point(xyz, candidate)[:2], inset=-XY_TOLERANCE_MM)):
+                    candidates.remove(candidate)
+            if not candidates:
                 raise MachineError("相对试动的方向、距离或笔高与指令不符，已停止。")
 
         self.probing_jog = self.motion_active = True
         try:
-            if self.motion_engine is None:
-                self.command("$J=G91 G21 X1 F60", control)
-            else:
+            if self.motion_engine is not None and direction == (1., 0.):
                 self.motion_engine.unit_probe(self, control, observe)
+            else:
+                self.command(f"$J=G91 G21 {'XY'[axis]}{sign:g} F60", control)
             deadline = monotonic() + 4
             previous = None
             while monotonic() < deadline:
                 self.status(control)
                 raw = self.native_status
-                if raw.position is None:
-                    raise MachineError("检测期间未收到有效坐标。")
+                if raw.position is None or raw.reference != baseline.reference:
+                    raise MachineError("检测期间设备坐标基准已变化或读数缺失。")
                 observe(raw.position)
                 if raw.state == "Idle" and previous is not None:
-                    scale = next((s for s in scales
-                                  if math.dist(delta(raw.position, s), (1., 0., 0.)) <= XY_TOLERANCE_MM
-                                  and math.dist(previous, raw.position) * s <= STATIONARY_TOLERANCE_MM), None)
-                    if scale is not None:
+                    proven = [(mode, scale) for mode, scale in candidates
+                              if math.dist(delta(raw.position, (mode, scale)), (*direction, 0.)) <= XY_TOLERANCE_MM
+                              and math.dist(point(previous, (mode, scale)), point(raw.position, (mode, scale)))
+                              <= STATIONARY_TOLERANCE_MM]
+                    if len(proven) == 1:
+                        mode, scale = proven[0]
                         self.motion_active = False
                         break
+                    if len(proven) > 1:
+                        raise MachineError("无法唯一确认设备坐标回报，请检查设备后重试。")
                 previous = raw.position if raw.state == "Idle" else None
                 sleep(.04)
             else:
@@ -941,14 +1027,28 @@ class GrblLink:
             raise ValueError(f"设备拒绝相对点动。请导出通信日志核对固件能力。{error}") from error
         finally:
             self.probing_jog = False
-        self.mm_per_report_unit = scale
-        self.last_status = raw.in_millimetres(scale)
         if self.trace:
-            self.trace.record("相对点动实测", f"原始起点={start} 终点={raw.position} · 每单位 {scale:g} mm")
+            self.trace.record("相对点动实测",
+                              f"原始起点={start} 终点={raw.position} · 每单位 {scale:g} mm · 回报={mode}")
+        return raw, mode, scale
+
+    def apply_report_probe(self, raw, mode, scale):
+        if mode == COREXY_MOTOR_REPORT:
+            if raw.coordinate_space != "work" or self.drive.last_axis:
+                raise MachineError("无法确认该设备的工作坐标或笔高回报，请重新核对设备。")
+            check_corexy_offset(raw.offset, required=True)
+            raw = replace(raw, position=cartesian_feedback(raw.position, mode),
+                          machine_position=cartesian_feedback(raw.machine_position, mode))
+        self.xy_report = mode
+        self.mm_per_report_unit = scale
+        self.native_status = raw
+        self.last_status = raw.in_millimetres(scale)
         return self.last_status
 
     def require_idle(self, control=None, *, for_motion=False, timeout=2.5, check_reference=True):
         status = self.status(control, timeout=timeout)
+        if self.xy_report == COREXY_MOTOR_REPORT:
+            check_corexy_offset(status.offset, required=True)
         if self.mm_per_report_unit is None or status.state != "Idle" or status.position is None:
             raise MachineError(f"需要设备处于 Idle 并返回有效的毫米坐标，当前状态为 {status.state}。")
         if (check_reference and self.referenced_idle_xy is not None
@@ -1031,10 +1131,11 @@ class GrblLink:
         return self.xy_command(point, feed)
 
     @staticmethod
-    def xy_command(point, feed, *, relative=False):
+    def xy_command(point, feed, *, relative=False, z=None):
         x, y = point
         mode = " G21 G91 G94" if relative else ""
-        return f"G1{mode} X{x:.{COORDINATE_DECIMALS}f} Y{y:.{COORDINATE_DECIMALS}f} F{feed}"
+        z_word = "" if z is None else f" Z{z:.{COORDINATE_DECIMALS}f}"
+        return f"G1{mode} X{x:.{COORDINATE_DECIMALS}f} Y{y:.{COORDINATE_DECIMALS}f}{z_word} F{feed}"
 
     def send_xy_packet(self, targets, lines, control, next_status):
         self.checkpoint(control)
@@ -1094,7 +1195,8 @@ class GrblLink:
             self.checkpoint(control)
             status = self.xy_status(control)
             if (window.lowering_from is None and status.state == "Idle"
-                    and math.dist(status.position[:2], window.points[-1]) <= XY_TOLERANCE_MM):
+                    and math.dist(status.position[:2], window.points[-1]) <= XY_TOLERANCE_MM
+                    and abs(status.position[2] - window.z) <= Z_TOLERANCE_MM):
                 # A closed path may end at its initial coordinate before the
                 # first Run report. GRBL's zero dwell is a planner barrier.
                 ambiguous_endpoint = (not window.seen_run and window.distance > XY_TOLERANCE_MM and
@@ -1292,10 +1394,10 @@ class GrblLink:
         self.referenced_idle_xy = state.position[:2]
         return state, True
 
-    def enter_motion(self, control, *, anchor=None, z_feed=None):
+    def enter_motion(self, control, *, anchor=None, z_feed=None, direct_commands=False):
         self.motion_active = True
         self.phase("running")
-        if self.motion_engine is None:
+        if self.motion_engine is None or direct_commands:
             self.command("G21 G90 G94", control)
         self.pen(self.drive.up, control, z_feed)
         return self.wait_idle(control, z=self.drive.up, anchor=anchor)
@@ -1306,9 +1408,62 @@ class GrblLink:
         if feed > limit:
             raise ValueError(f"XY 运动速度超过本次连接可用上限 {limit} mm/min。")
 
+    def pressure_segment(self, state, point, z, area, feed, z_feed, control):
+        start = state.position
+        start_xy = start[:2]
+        distance = math.dist(start_xy, point)
+        rise = abs(z - start[2])
+        length = math.hypot(distance, rise)
+        if length < .0005:
+            return state
+        # A combined feed applies to the XYZ vector. Bound both its components
+        # by the same independently configured feed limits used elsewhere.
+        seconds = max(distance / feed, rise / z_feed) * 60
+        vector_feed = max(1., math.floor(60 * length / seconds))
+        relative = self.machine_coordinates
+        target = tuple(a - b for a, b in zip(point, start_xy)) if relative else point
+        line = self.xy_command(target, vector_feed, relative=relative, z=z - start[2] if relative else z)
+        window = self.xy_window = XYWindow(area, z, [start_xy], ramp_from=start[2])
+        window.arm((point,))
+        try:
+            self.command(line, control)
+            if distance <= XY_TOLERANCE_MM and rise <= Z_TOLERANCE_MM:
+                self.command("G4 P0", control)
+            state = self.finish_xy(window, vector_feed, control, descent_seconds=seconds)
+        finally:
+            self.xy_window = None
+        self.check_page_boundary(state, control)
+        return self.manual_at_rest(state, control)
+
+    def write_pressure_stroke(self, state, stroke, heights, area, feed, z_feed, control, default):
+        first = heights[0] if heights else default
+        state = self.manual_at_rest(state, control)
+        self.check_page_boundary(state, control)
+        self.pen(first, control, z_feed)
+        initial = self.wait_idle(control, z=first, poll=ENDPOINT_POLL, anchor=state)
+        if math.dist(initial.position[:2], state.position[:2]) > XY_TOLERANCE_MM:
+            raise MachineError("落笔时 XY 已变化，请重新核对位置。")
+        state = initial
+        if not heights or all(z == first for z in heights):
+            return self.move_path(state, stroke.points[1:], area, feed, first, control)
+
+        points = stroke.points
+        for index, (point, target_z) in enumerate(zip(points[1:], heights[1:], strict=True), 1):
+            start_xy, start_z = points[index - 1], heights[index - 1]
+            steps = max(1, math.ceil(math.dist(start_xy, point) / (MAX_PENDING_MM / 2)))
+            for step in range(1, steps + 1):
+                self.check_page_boundary(state, control)
+                fraction = step / steps
+                target = machine_point(tuple(a + (b - a) * fraction for a, b in zip(start_xy, point)))
+                if area is not None:
+                    area.require(target, "压力映射笔段")
+                z = round(start_z + (target_z - start_z) * fraction, COORDINATE_DECIMALS)
+                state = self.pressure_segment(state, target, z, area, feed, z_feed, control)
+        return state
+
     def run_page(self, page: MachinePage, area: WorkArea | None, control: MotionControl, *,
                  dry_run=False, feed=DEFAULT_WRITE_FEED, state=None,
-                 height=None, start=0, journal=None, z_feed=None):
+                 height=None, start=0, journal=None, z_feed=None, pressure=None):
         self.check_xy_feed(feed)
         if z_feed is None:
             z_feed = self.drive.writing_z_feed
@@ -1316,19 +1471,26 @@ class GrblLink:
         height = self.drive.default if height is None else height
         if not self.drive.accepts_down(height) or not 0 <= start <= len(page.strokes):
             raise ValueError('笔高或续写笔序无效。')
+        pressure = None if dry_run else pressure
+        if pressure is not None:
+            pressure.validate(self.drive)
         if state is None:
             state = self.require_idle(control, for_motion=True)
         self.check_page_boundary(state, control)
-        page.check(area, state.position[:2], dry_run=dry_run)
-        state = self.enter_motion(control, anchor=state, z_feed=z_feed)
+        page.check(area, state.position[:2], dry_run=dry_run, start_index=start)
+        state = self.enter_motion(control, anchor=state, z_feed=z_feed, direct_commands=pressure is not None)
         total = len(page.strokes)
         for number, stroke in enumerate(page.strokes[start:], start + 1):
             state = self.move_path(state, stroke.points[:1], area, feed, self.drive.up, control)
             if not dry_run and journal is not None:
                 save_stroke_progress(journal, number, True, state, control)
-            state = self.move_path(state, stroke.points[1:], area, feed,
-                                   self.drive.up if dry_run else height, control,
-                                   lower_pen=not dry_run, z_feed=z_feed)
+            if pressure is None:
+                state = self.move_path(state, stroke.points[1:], area, feed,
+                                       self.drive.up if dry_run else height, control,
+                                       lower_pen=not dry_run, z_feed=z_feed)
+            else:
+                state = self.write_pressure_stroke(state, stroke, pressure.for_stroke(stroke),
+                                                   area, feed, z_feed, control, height)
             if not dry_run:
                 self.check_page_boundary(state, control)
                 self.pen(self.drive.up, control, z_feed)
