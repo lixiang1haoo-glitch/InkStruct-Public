@@ -221,7 +221,7 @@ def inspect():
     navigation_checks.append((
         ('capture' in d.pages)==(w.tabs.currentIndex()==0),
         set(d.categories['app']) == ({'appearance','preview','resources','about','capture'}
-                                     | ({'position_markers'} if sys.platform == 'win32' else set())),
+                                     | ({'position_markers','assistant'} if sys.platform == 'win32' else set())),
         d.scope == ('document' if w.tabs.currentWidget() is w.editor else 'app'),
     ))
     d.reject()

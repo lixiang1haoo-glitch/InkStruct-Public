@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .studio_style import DisclosureButton
 from .capture_management import portable_writer
 from .capture_workflow_ui import WriterPicker
 from .fonts.ui import Job
@@ -109,6 +110,13 @@ class CharacterDirectory(IndependentChecks, QtWidgets.QTreeWidget):
 
 
 class SampleCheckDelegate(QtWidgets.QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        if isinstance(self.parent(), QtWidgets.QListWidget):
+            # Reserve room for the Studio check indicator on variant tiles.
+            size.setWidth(size.width() + 12)
+        return size
+
     def check_rect(self, view, index):
         option = QtWidgets.QStyleOptionViewItem()
         view.initViewItemOption(option)
@@ -118,23 +126,33 @@ class SampleCheckDelegate(QtWidgets.QStyledItemDelegate):
 
     def paint(self, painter, option, index):
         super().paint(painter, option, index)
-        state = index.data(Qt.CheckStateRole)
-        if state not in (Qt.Unchecked, Qt.Unchecked.value):
+        if index.data(Qt.CheckStateRole) is None or option.widget is None:
             return
+        # On Windows the native item indicator can keep its empty appearance
+        # after a toggle. Paint all states in the style's own hit rectangle.
         style_option = QtWidgets.QStyleOptionViewItem(option)
         self.initStyleOption(style_option, index)
         widget = option.widget
-        if widget is None:
-            return
         rect = widget.style().subElementRect(QtWidgets.QStyle.SE_ItemViewItemCheckIndicator, style_option, widget)
-        role = (QtGui.QPalette.HighlightedText if option.state & QtWidgets.QStyle.State_Selected
-                else QtGui.QPalette.Text)
-        color = option.palette.color(role)
-        color.setAlpha(125)
+        selected = bool(option.state & QtWidgets.QStyle.State_Selected)
+        palette = option.palette
+        surface = palette.color(QtGui.QPalette.Highlight if selected else QtGui.QPalette.Base)
+        ink = palette.color(QtGui.QPalette.HighlightedText if selected else QtGui.QPalette.Link)
+        checked = style_option.checkState != Qt.Unchecked
         painter.save()
-        painter.setPen(color)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawRoundedRect(rect.adjusted(1, 1, -2, -2), 2, 2)
+        # A fractional device ratio can leave a one-pixel native border.
+        painter.fillRect(rect.adjusted(-1, -1, 1, 1), surface)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.translate(rect.topLeft())
+        painter.scale(rect.width() / 16, rect.height() / 16)
+        painter.setPen(QtGui.QPen(ink if checked or selected else palette.mid().color(), 1.3))
+        painter.setBrush(ink if checked else surface)
+        painter.drawRoundedRect(QtCore.QRectF(1, 1, 14, 14), 3, 3)
+        painter.setPen(QtGui.QPen(surface, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if style_option.checkState == Qt.Checked:
+            painter.drawPolyline([QtCore.QPointF(4, 8), QtCore.QPointF(7, 11), QtCore.QPointF(12, 5)])
+        elif style_option.checkState == Qt.PartiallyChecked:
+            painter.drawLine(4, 8, 12, 8)
         painter.restore()
 
 
@@ -217,25 +235,18 @@ class SampleLibraryPage(QtWidgets.QWidget):
         from .resource_commands import ResourceCommandBar, bind_resource_menu
 
         commands = ResourceCommandBar('样本库操作')
-        self.variants = VariantGrid()
-        self.rerecord_button = QtWidgets.QPushButton('重录这份…')
-        self.rerecord_button.setProperty('inkRole', 'primary')
-        self.rerecord_button.clicked.connect(self.request_replacement)
-        commands.add_widget(self.rerecord_button)
-        self.delete_sample_button = commands.add_icon('删除这份样本…', 'remove', self.delete_sample,
-                                                       view=self.variants, shortcut='Delete')
-        self.export_button = QtWidgets.QPushButton('导出所选…')
+        self.export_button = QtWidgets.QPushButton('导出勾选样本…')
+        self.export_button.setProperty('inkRole', 'primary')
         self.export_button.clicked.connect(self.pick_export)
         commands.add_widget(self.export_button)
+        self.selection_count = plain_label(role='hint')
+        self.selection_count.setWordWrap(True)
+        commands.add_widget(self.selection_count)
+        commands.add_stretch()
         self.clear_button = commands.menu_action('清空勾选', self.clear_selected)
         self.refresh_button = commands.menu_action('刷新样本列表', self.refresh)
         self.more_button = commands.add_more()
-        commands.add_stretch()
         layout.addWidget(commands)
-        rerecord = QtGui.QAction(self.rerecord_button.text(), self)
-        rerecord.triggered.connect(self.rerecord_button.click)
-        self.rerecord_action = rerecord
-        bind_resource_menu(self.variants, rerecord, self.delete_sample_button)
 
         self.filters = QtWidgets.QGridLayout()
         self.writer = LibraryWriterPicker(catalog, writer, self)
@@ -336,10 +347,29 @@ class SampleLibraryPage(QtWidgets.QWidget):
         preview_heading.addWidget(self.active_character)
         preview_heading.addWidget(self.variant_count)
         preview_heading.addStretch()
-        preview_heading.addWidget(self.zoom_button)
-        preview_heading.addWidget(self.guides)
-        preview_heading.addWidget(self.compare_button)
+        self.variants = VariantGrid()
+        self.rerecord_button = QtWidgets.QPushButton('重录当前样本…')
+        self.rerecord_button.clicked.connect(self.request_replacement)
+        preview_heading.addWidget(self.rerecord_button)
+        self.delete_button = QtWidgets.QPushButton('删除当前样本…')
+        self.delete_button.setProperty('inkRole', 'danger')
+        self.delete_button.clicked.connect(self.delete_sample)
+        preview_heading.addWidget(self.delete_button)
+        self.rerecord_action = QtGui.QAction(self.rerecord_button.text(), self)
+        self.rerecord_action.triggered.connect(self.rerecord_button.click)
+        self.delete_action = QtGui.QAction(self.delete_button.text(), self)
+        self.delete_action.triggered.connect(self.delete_button.click)
+        self.delete_action.setShortcut(QtGui.QKeySequence('Delete'))
+        self.delete_action.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+        self.variants.addAction(self.delete_action)
+        bind_resource_menu(self.variants, self.rerecord_action, self.delete_action)
         column.addLayout(preview_heading)
+        controls = QtWidgets.QHBoxLayout()
+        controls.addWidget(self.zoom_button)
+        controls.addWidget(self.guides)
+        controls.addWidget(self.compare_button)
+        controls.addStretch()
+        column.addLayout(controls)
 
         self.review = QtWidgets.QGridLayout()
         column.addLayout(self.review)
@@ -381,11 +411,8 @@ class SampleLibraryPage(QtWidgets.QWidget):
         source_panel, self.source_fields = sample_form((
             ('writer', '库内书写者'), ('task', '采集任务'), ('time', '录制时间'), ('origin', '来源')))
         source_layout.addWidget(source_panel)
-        self.technical_button = QtWidgets.QToolButton()
-        self.technical_button.setText('技术详情')
-        self.technical_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.technical_button.setCheckable(True)
-        self.technical_button.setArrowType(Qt.RightArrow)
+        self.technical_button = DisclosureButton("技术详情")
+        self.technical_button.setProperty("inkRole", "link")
         source_layout.addWidget(self.technical_button, 0, Qt.AlignLeft)
         self.technical_panel, self.technical_fields = sample_form((
             ('codepoint', '字符编码'), ('sample', '样本 ID'), ('writer', '原始书写者 ID'),
@@ -422,10 +449,8 @@ class SampleLibraryPage(QtWidgets.QWidget):
         self.status = plain_label(role='status')
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        self.selection_count = plain_label()
-        self.selection_count.setWordWrap(True)
-        layout.addWidget(self.selection_count)
-        for button in (self.import_button, self.compare_button, self.export_button, self.rerecord_button):
+        for button in (self.import_button, self.compare_button, self.export_button, self.rerecord_button,
+                       self.delete_button):
             button.setAutoDefault(False)
 
         self.select_button.clicked.connect(self.select_filtered)
@@ -441,7 +466,7 @@ class SampleLibraryPage(QtWidgets.QWidget):
         self.compare_button.toggled.connect(self.show_sample)
         self.counterpart.currentIndexChanged.connect(self.paint_comparison)
         self.guides.toggled.connect(self.paint_comparison)
-        self.technical_button.toggled.connect(self.show_technical)
+        self.technical_button.toggled.connect(self.technical_panel.setVisible)
         self.inspector.viewport().installEventFilter(self)
         self.refresh()
 
@@ -503,9 +528,9 @@ class SampleLibraryPage(QtWidgets.QWidget):
         can_edit = ready and not self.scan_in_progress and self.active_row is not None
         self.rerecord_button.setEnabled(can_edit)
         self.rerecord_action.setEnabled(can_edit)
-        self.delete_sample_button.setEnabled(can_edit)
+        self.delete_button.setEnabled(can_edit)
+        self.delete_action.setEnabled(can_edit)
         self.more_button.setEnabled(ready)
-        self.export_button.setText(f'导出所选 {count} 份…' if count else '导出所选…')
         self.export_button.setEnabled(ready and bool(count))
 
     def request_replacement(self):
@@ -745,6 +770,7 @@ class SampleLibraryPage(QtWidgets.QWidget):
             if group:
                 self.variants.setCurrentItem(active or self.variants.item(0))
         has_variants = len(group) > 1
+        self.variants_label.setText(f'同字样本 · {len(group)} 份')
         self.variants_label.setVisible(has_variants)
         self.variants.setVisible(has_variants)
         self.inspector.widget().layout().setStretchFactor(self.detail_panel, int(has_variants))
@@ -817,7 +843,7 @@ class SampleLibraryPage(QtWidgets.QWidget):
                 self.counterpart.setCurrentIndex(max(0, index))
         if row is not None:
             self.active_character.setText(row.character)
-            self.variant_count.setText(f'{len(self.groups[row.character])} 份 · {CATEGORIES[row.category]}')
+            self.variant_count.setText(f'{CATEGORIES[row.category]} · 当前{self.variant_name(row)}')
             self.show_source(row)
         reset_view = (previous is None or row is None
                       or (previous.writer, previous.character) != (row.writer, row.character))
@@ -839,10 +865,6 @@ class SampleLibraryPage(QtWidgets.QWidget):
         for fields, values in ((self.source_fields, summary), (self.technical_fields, technical)):
             for key, label in fields.items():
                 label.setText(values[key])
-
-    def show_technical(self, expanded):
-        self.technical_panel.setVisible(expanded)
-        self.technical_button.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
 
     def update_zoom_label(self):
         self.zoom_button.setText(f'{self.preview_view.zoom:.0%}')

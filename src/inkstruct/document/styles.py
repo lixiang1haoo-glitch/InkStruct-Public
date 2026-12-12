@@ -85,6 +85,8 @@ class FlowStyle:
 
     def layout_record(self):
         record = asdict(self)
+        if self.han_variation.baseline_curve is None:
+            record["han_variation"].pop("baseline_curve")
         if not self.plugin_effects:
             record.pop("plugin_effects")
         if not any(self.body_margins):

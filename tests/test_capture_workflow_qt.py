@@ -76,7 +76,10 @@ def ink():
 QtWidgets.QMessageBox.information=lambda *args:None
 reference_before=a.stroke_reference.grab().toImage()
 ink()
+assert a.stroke_reference.grab().toImage()!=reference_before
+a.canvas.undo_last_stroke()
 assert a.stroke_reference.grab().toImage()==reference_before
+ink()
 from types import SimpleNamespace
 a.structures = {"一": SimpleNamespace(strokes=(None,) * 7)}
 a.refresh()

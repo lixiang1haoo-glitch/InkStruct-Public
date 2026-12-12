@@ -14,6 +14,25 @@ REFERENCE_SCHEMA_VERSION = "inkstruct_stroke_references_v1"
 REFERENCE_QUANTIZATION = 1024
 
 
+def highlighted_stroke_index(
+    written_stroke_count: int, *, pen_down: bool, expected_stroke_count: int
+) -> int | None:
+    """Return the current stroke while writing, otherwise the next stroke.
+
+    ``TrajectoryCanvas`` adds the active stroke on TabletPress, so a pen-down
+    count includes the stroke currently being written.  A pen-up count contains
+    only completed strokes.
+    """
+    expected = max(0, int(expected_stroke_count))
+    count = max(0, int(written_stroke_count))
+    if expected == 0:
+        return None
+    if pen_down:
+        active = max(0, count - 1)
+        return active if active < expected else None
+    return count if count < expected else None
+
+
 def encode_reference_bundle(
     references: Mapping[str, Sequence[Sequence[Sequence[float]]]],
     *,
@@ -86,6 +105,8 @@ def create_stroke_reference_widget_class(QtCore, QtGui, QtWidgets):
             self._reference_provider = reference_provider
             self._character: str | None = None
             self._strokes: list[Stroke] = []
+            self._written_stroke_count = 0
+            self._pen_down = False
             self.setObjectName("strokeReferenceWidget")
             self.setMinimumSize(230, 260)
             self.setMaximumWidth(330)
@@ -93,9 +114,14 @@ def create_stroke_reference_widget_class(QtCore, QtGui, QtWidgets):
                 QtWidgets.QSizePolicy.Policy.Preferred,
                 QtWidgets.QSizePolicy.Policy.Expanding,
             )
-            self.setToolTip("当前汉字的标准笔顺参考")
+            self.setToolTip("绿色表示当前正在书写或下一笔待写的标准笔画")
 
-        def set_character(self, character: str | None) -> None:
+        def set_state(
+            self,
+            character: str | None,
+            written_stroke_count: int,
+            pen_down: bool,
+        ) -> None:
             normalized = character if character and len(character) == 1 else None
             if normalized != self._character:
                 self._character = normalized
@@ -104,7 +130,9 @@ def create_stroke_reference_widget_class(QtCore, QtGui, QtWidgets):
                     [(float(point[0]), float(point[1])) for point in stroke]
                     for stroke in (value or [])
                 ]
-                self.update()
+            self._written_stroke_count = max(0, int(written_stroke_count))
+            self._pen_down = bool(pen_down)
+            self.update()
 
         def sizeHint(self):
             return QtCore.QSize(280, 440)
@@ -137,6 +165,7 @@ def create_stroke_reference_widget_class(QtCore, QtGui, QtWidgets):
             palette = self.palette()
             paper = palette.base().color()
             dark = paper.lightness() < 128
+            active_color = "#86EFAC" if dark else "#16A34A"
             muted_color = "#AEB9C7" if dark else "#64748B"
             guide_color = "#69727F" if dark else "#CBD5E1"
             painter.fillRect(self.rect(), palette.window())
@@ -183,28 +212,47 @@ def create_stroke_reference_widget_class(QtCore, QtGui, QtWidgets):
             painter.drawLine(box.topRight(), box.bottomLeft())
 
             expected = len(self._strokes)
-            painter.setPen(QtGui.QPen(
-                QtGui.QColor(muted_color),
-                4.5,
-                QtCore.Qt.PenStyle.SolidLine,
-                QtCore.Qt.PenCapStyle.RoundCap,
-                QtCore.Qt.PenJoinStyle.RoundJoin,
-            ))
-            for stroke in self._strokes:
-                painter.drawPath(self._smooth_path(stroke, box))
+            highlight = highlighted_stroke_index(
+                self._written_stroke_count,
+                pen_down=self._pen_down,
+                expected_stroke_count=expected,
+            )
+            completed = (
+                max(0, self._written_stroke_count - 1)
+                if self._pen_down
+                else self._written_stroke_count
+            )
 
-            number_font = painter.font()
-            number_font.setPointSize(7)
-            painter.setFont(number_font)
-            for index, stroke in enumerate(self._strokes, 1):
-                if not stroke:
+            def draw_stroke(index: int, color: str, width: float) -> None:
+                path = self._smooth_path(self._strokes[index], box)
+                pen = QtGui.QPen(
+                    QtGui.QColor(color),
+                    width,
+                    QtCore.Qt.PenStyle.SolidLine,
+                    QtCore.Qt.PenCapStyle.RoundCap,
+                    QtCore.Qt.PenJoinStyle.RoundJoin,
+                )
+                painter.setPen(pen)
+                painter.drawPath(path)
+
+            for stroke_index in range(expected):
+                if stroke_index == highlight:
                     continue
-                px, py = stroke[0]
-                anchor = QtCore.QPointF(box.left() + px * box.width(), box.top() + py * box.height())
-                label = QtCore.QRectF(anchor.x() - 8, anchor.y() - 13, 16, 11)
-                painter.fillRect(label, QtGui.QColor(paper))
-                painter.setPen(QtGui.QColor(muted_color))
-                painter.drawText(label, int(QtCore.Qt.AlignmentFlag.AlignCenter), str(index))
+                if stroke_index < completed:
+                    draw_stroke(stroke_index, muted_color, 4.5)
+                else:
+                    draw_stroke(stroke_index, guide_color, 3.6)
+            if highlight is not None:
+                draw_stroke(highlight, active_color, 7.0)
+                if self._strokes[highlight]:
+                    start = self._strokes[highlight][0]
+                    start_point = QtCore.QPointF(
+                        box.left() + start[0] * box.width(),
+                        box.top() + start[1] * box.height(),
+                    )
+                    painter.setBrush(QtGui.QColor(active_color))
+                    painter.setPen(QtGui.QPen(paper, 1.5))
+                    painter.drawEllipse(start_point, 4.2, 4.2)
 
             status_rect = QtCore.QRectF(
                 margin,
@@ -216,14 +264,19 @@ def create_stroke_reference_widget_class(QtCore, QtGui, QtWidgets):
             status_font.setPointSize(10)
             status_font.setWeight(QtGui.QFont.Weight.DemiBold)
             painter.setFont(status_font)
-            status_color = muted_color
+            status_color = "#86EFAC" if dark else "#15803D"
             if not self._character:
                 status = "载入任务后显示"
+                status_color = muted_color
             elif not self._strokes:
                 status = "暂无标准笔顺参考"
                 status_color = "#FCD38B" if dark else "#B45309"
+            elif highlight is None:
+                status = f"笔画已完成：{min(self._written_stroke_count, expected)} / {expected}"
+            elif self._pen_down:
+                status = f"正在书写：第 {highlight + 1} / {expected} 笔"
             else:
-                status = f"标准笔顺 · {expected} 笔"
+                status = f"下一笔：第 {highlight + 1} / {expected} 笔"
             painter.setPen(QtGui.QColor(status_color))
             painter.drawText(
                 status_rect,

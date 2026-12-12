@@ -127,10 +127,30 @@ def compute(engine, char, limit, replay):
                 encoded([[(p["x"], p["y"]) for p in s["points"]] for s in candidate["strokes"]])
             )
             unique.setdefault(key, candidate)
-        data = gzip.compress(encoded(list(unique.values())), compresslevel=2, mtime=0)
-        return data, [c["category"] for c in unique.values()], None
+        originals = list(unique.values())
+        if not originals:
+            raise ValueError("没有通过校验的原候选")
+        added = []
+        if 2 <= len(originals) < limit and all(c.get("version") == "6.3.8" for c in originals):
+            from ..v638.interpolation_sources import supplement
+
+            # A rejected trial must not discard the original writings or previously
+            # accepted interpolations for this character.
+            try:
+                for candidate in supplement(originals, limit):
+                    try:
+                        adapt(candidate)
+                    except (KeyError, ValueError):
+                        continue
+                    added.append(candidate)
+            except (KeyError, ValueError, ArithmeticError):
+                pass
+        final = originals + added
+        data = gzip.compress(encoded(final), compresslevel=2, mtime=0)
+        required = [[p["category"] for p in c["interpolation"]["parents"]] for c in added]
+        return data, [c["category"] for c in final], required, None
     except (KeyError, ValueError) as error:
-        return None, [], str(error)
+        return None, [], [], str(error)
 
 
 def worker_compute(char, limit, replay):
@@ -221,7 +241,7 @@ def run(
     )
     write(output / "protocol.json", info)
     counts = Counter()
-    for char, (data, categories, error) in results(
+    for char, (data, categories, required, error) in results(
         repo, writer, profile, requested, limit, replay, workers, cancelled
     ):
         if error:
@@ -230,6 +250,8 @@ def run(
             (output / f"{ord(char):04X}.json.gz").write_bytes(data)
             info["files"][char] = sha(data)
             info["categories"][char] = categories
+            if required:
+                info.setdefault("interpolation_parent_categories", {})[char] = required
             info["characters"].append(char)
             counts[categories[0]] += 1
         if progress:
@@ -259,6 +281,15 @@ def run(
         categories=counts,
         variant_character_count=sum(len(v) > 1 for v in info["categories"].values()),
     )
+    if profile.get("method") in {"v638", "v638-strict"}:
+        pools = info["categories"].values()
+        result["interpolation"] = {
+            "original_candidates": sum(sum(kind != "I" for kind in pool) for pool in pools),
+            "attempted_characters": sum(2 <= sum(k != "I" for k in pool) < limit for pool in pools),
+            "supplemented_characters": len(info.get("interpolation_parent_categories", {})),
+            "filled_characters": sum("I" in pool and len(pool) == limit for pool in pools),
+            "expected_candidates": limit,
+        }
     write(output / "summary.json", result)
     return result
 
@@ -279,6 +310,14 @@ def records(root, writer, protocol, characters):
             c["character"] != char for c in candidates
         ):
             raise ValueError("候选与批次清单不一致")
+        if "I" in protocol["categories"][char]:
+            from ..v638.interpolation_sources import validate_parents
+
+            validate_parents(candidates)
+            required = [[p["category"] for p in c["interpolation"]["parents"]]
+                        for c in candidates if c["category"] == "I"]
+            if required != protocol.get("interpolation_parent_categories", {}).get(char):
+                raise ValueError("插值生成来源分类与批次清单不符")
         for candidate in candidates:
             yield (
                 candidate,
@@ -306,7 +345,11 @@ def adapt(candidate):
         if s["kind"] == "author_complete_component" or s["order"] in singles
     ]
     kind = candidate["category"]
-    if kind == "R":
+    if kind == "I":
+        valid = version == "6.3.8" and all(s["kind"] == "interpolated" for s in sources)
+        refs = [s["order"] for s in sources if s["uses_reference"]]
+        author = [s["order"] for s in sources if not s["uses_reference"]]
+    elif kind == "R":
         valid = len(author) == len(strokes) and all(
             s["character"] == char and s["path"] == "root" for s in sources
         )
@@ -323,7 +366,7 @@ def adapt(candidate):
     else:
         valid = kind == "S" and len(refs) == len(strokes)
     if not valid or any(
-        s["character"] == char for s in sources if kind != "R" and s["kind"] != "reference"
+        s["character"] == char for s in sources if kind not in {"I", "R"} and s["kind"] != "reference"
     ):
         raise ValueError("候选的来源分类与证据矛盾")
     glyph = dict(
@@ -335,9 +378,9 @@ def adapt(candidate):
     summary = dict(
         source_kind="generated",
         author_source_status="reference_only"
-        if kind == "S"
+        if len(refs) == len(strokes)
         else "partial"
-        if kind == "M"
+        if refs
         else "complete",
         task_status="completed",
         protocol_status="valid",
@@ -346,11 +389,13 @@ def adapt(candidate):
         generation_method=version,
         generation_mode="same_character" if kind == "R" else "cross_character",
         generation_category=kind,
-        component_keys=sorted({s["component"] for s in sources if s["component"]}),
+        component_keys=sorted({s["component"] for s in sources if s.get("component")}),
         author_strokes=author,
         reference_strokes=refs,
         unknown_strokes=[],
     )
+    if kind == "I":
+        summary.update(generation_mode="interpolation", interpolation=candidate["interpolation"])
     validate_trajectory(glyph)
     validate_summary(summary, len(strokes))
     return glyph, asdict(GlyphMetrics()), summary

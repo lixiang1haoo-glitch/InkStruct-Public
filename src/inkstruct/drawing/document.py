@@ -7,7 +7,7 @@ import hashlib
 import io
 import json
 import math
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -18,6 +18,7 @@ from ..document.line_svg import compile_svg, root_data
 from ..document.schema import PageProfile
 from ..plotter.adapters import plan_from_snapshot
 from ..scene.schema import LayoutSnapshot, Page, PaintOp
+from .paper import DrawingPaper
 
 
 def write_atomic(path, data):
@@ -124,15 +125,24 @@ class Drawing:
     width: float = 190
     height: float = 190
     pen: float = 0.35
+    paper: DrawingPaper | None = None
+
+    def __post_init__(self):
+        if self.paper and (self.width, self.height) != (self.paper.width, self.paper.height):
+            raise ValueError("绘图尺寸与所选纸面版式不符。")
+
+    def output_layers(self):
+        """Apply the same output policy to the canvas, export and plotter."""
+        return tuple(layer for layer in self.layers
+                     if layer.visible and layer.vector and layer.writable)
 
     def scene_snapshot(self):
         ops = []
-        for layer in reversed(self.layers):
-            if layer.writable and layer.vector:
-                placement = layer.placement()
-                for path in compile_svg(layer.data, layer.w, layer.h):
-                    points = tuple(placement.map(float(x), float(y)) for x, y in path)
-                    ops.append(PaintOp(layer.id, points, self.pen, execution_domain="drawing"))
+        for layer in reversed(self.output_layers()):
+            placement = layer.placement()
+            for path in compile_svg(layer.data, layer.w, layer.h):
+                points = tuple(placement.map(float(x), float(y)) for x, y in path)
+                ops.append(PaintOp(layer.id, points, self.pen, execution_domain="drawing"))
         key = hashlib.sha256(repr((self.width, self.height, ops)).encode()).hexdigest()
         return LayoutSnapshot(
             key,
@@ -165,6 +175,7 @@ class Drawing:
                     height=self.height,
                     pen=self.pen,
                     layers=rows,
+                    **({"paper": asdict(self.paper)} if self.paper else {}),
                 ),
                 ensure_ascii=False,
             ).encode(),
@@ -198,6 +209,7 @@ class Drawing:
                 math.isfinite(d[k]) and 0 < d[k] <= 2000 for k in ("width", "height", "pen")
             ):
                 raise ValueError("绘图尺寸或图层标识无效")
-            return cls(d["id"], tuple(layers), d["width"], d["height"], d["pen"])
+            paper = DrawingPaper(**d["paper"]) if "paper" in d else None
+            return cls(d["id"], tuple(layers), d["width"], d["height"], d["pen"], paper)
         except (TypeError, KeyError, OverflowError) as e:
             raise ValueError("绘图文件内容无效") from e

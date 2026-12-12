@@ -115,14 +115,6 @@ def exercise(folder, coordinate_space):
             wait(p)
             assert tuple(mock.position) == park
 
-        def accept_checked_region():
-            box = app.activeModalWidget()
-            assert isinstance(box, QtWidgets.QMessageBox)
-            check = box.checkBox()
-            assert check is not None and not check.isChecked()
-            assert "相对当前笔尖" in box.text()
-            check.setChecked(True)
-            box.button(QtWidgets.QMessageBox.StandardButton.Yes).click()
         assert not hasattr(p, "auto_return")
         returns = []
         sent_areas = []
@@ -134,8 +126,8 @@ def exercise(folder, coordinate_space):
                 sent_areas.append(args[1])
             return submit(kind, *args)
         p.worker.submit = capture_area
-        del p.confirm
-        QtCore.QTimer.singleShot(0, accept_checked_region)
+        prompts = []
+        p.confirm = lambda *args: prompts.append(args) or False
         # A controller can buffer this entire tiny page before its first status poll.
         # Click while stroke three is being submitted, independently of confirmed progress.
         lowerings = []
@@ -167,7 +159,7 @@ def exercise(folder, coordinate_space):
         assert p.done == done and p.progress.value() == done
         assert not p.preview_enabled and p.preview.isHidden()
         assert f"已确认完成 {done} 笔" in p.resume_hint.text()
-        assert len(sent_areas) == 1 and sent_areas[0] is not None
+        assert sent_areas == [None] and not prompts
         assert p.confirmed_area is None and not p.store.devices()[0].limit_area_enabled
     finally:
         p.shutdown()

@@ -303,7 +303,11 @@ def make_generated(glyph, row, payload, protocol):
 
 def font_candidate_priority(summary):
     whole_replay = summary.get("generation_mode") == "same_character" and "v63_standard_slots" in summary
-    priority = 0 if summary["source_kind"] == "recorded" or whole_replay or summary.get("generation_category") == "R" else 1
+    replay_pair = (summary.get("generation_mode") == "interpolation" and
+                   all(p["category"] == "R" for p in summary["interpolation"]["parents"]))
+    preferred = (summary["source_kind"] == "recorded" or summary.get("generation_category") == "R"
+                 or whole_replay or replay_pair)
+    priority = 0 if preferred else 1
     if (summary.get("symbol_construction", {}).get("rule") == "hbar-from-h-and-minus"
             and summary["symbol_construction"]["sources"][1]["character"] == "-"):
         priority += 1
@@ -653,13 +657,26 @@ def build_font(
                 members["development/" + cid + ".json"] = _MemberSlice.append(spool, encoded(public_development(source)))
             if progress and len(candidates) % 100 == 0:
                 progress(f"已适配 {len(candidates)} 份字形")
+            return cid
 
         if run:
+            last_char, parent_ids = None, {}
             for glyph, row, payload, protocol in generated_records(run, writer):
                 t, m, s = make_generated(glyph, row, payload, protocol)
-                if s.get("generation_category") and s["generation_category"] not in rules.generation_categories:
+                if glyph["character"] != last_char:
+                    last_char = glyph["character"]
+                    parent_ids.clear()
+                parents = s.get("interpolation", {}).get("parents", ())
+                if s.get("generation_category") and not rules.allows_generated(
+                    s["generation_category"], [p["category"] for p in parents]
+                ):
                     continue
-                append(
+                if parents:
+                    s["interpolation"] = {
+                        **s["interpolation"],
+                        "parents": [dict(p, candidate_id=parent_ids[p["id"]]) for p in parents],
+                    }
+                cid = append(
                     t,
                     m,
                     s,
@@ -671,6 +688,8 @@ def build_font(
                     ),
                     "unspecified" if latin(t["character"]) else "not_applicable",
                 )
+                if cid and not parents and s.get("generation_version") == "6.3.8":
+                    parent_ids[payload["legacy_source_hash"]] = cid
                 protocol_record = protocol
         if symbols:
             _append_symbols(writer, symbols, symbol_groups, append, diagnostics, rules, rule_evidence, authorize_symbols, review_progress)
@@ -703,7 +722,9 @@ def build_font(
         if not candidates:
             raise ValueError("没有可用字形")
         candidates.sort(
-            key=lambda r: (ord(r["character"]), r["letter_style"], r["priority"], r["candidate_id"])
+            key=lambda r: (ord(r["character"]), r["letter_style"],
+                           provenance[r["candidate_id"]].get("generation_mode") == "interpolation",
+                           r["priority"], r["candidate_id"])
         )
         members.update(
             {

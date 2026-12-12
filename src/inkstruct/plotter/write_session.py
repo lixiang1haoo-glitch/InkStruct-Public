@@ -64,9 +64,15 @@ class ProgressFile:
                    len(page.strokes))
 
     def read(self):
-        if not self.path.exists():
-            return 0, False
-        data = json.loads(self.path.read_bytes())
+        data = self.read_record()
+        return (data["completed"], data["check_stroke"]) if data else (0, False)
+
+    def read_record(self):
+        """Validate the checkpoint and the whole interval that may already be on paper."""
+        try:
+            data = json.loads(self.path.read_bytes())
+        except FileNotFoundError:
+            return None
         if not isinstance(data, dict):
             raise ValueError("续写记录格式无效。")
         placement = data.get("placement")
@@ -80,17 +86,16 @@ class ProgressFile:
                 or type(skipped) is not int or not 0 <= skipped <= done
                 or type(pending) is not bool or (pending and done == self.total)):
             raise ValueError("本页续写记录无效，请核对纸面。")
-        return done, pending
+        end = data.get("review_through", done + int(pending))
+        if type(end) is not int or not done <= end <= self.total or pending != (end > done):
+            raise ValueError("续写笔序范围无效。")
+        return data
 
     def review_through(self):
-        if not self.path.exists():
+        data = self.read_record()
+        if not data:
             return 0
-        data = json.loads(self.path.read_bytes())
-        completed = data["completed"]
-        end = data.get("review_through", completed + int(data["check_stroke"]))
-        if type(end) is not int or not completed <= end <= self.total:
-            raise ValueError("续写笔序范围无效。")
-        return end
+        return data.get("review_through", data["completed"] + int(data["check_stroke"]))
 
     def save(self, done, pending):
         self.save_range(done, done + int(pending))

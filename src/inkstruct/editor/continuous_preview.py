@@ -121,6 +121,7 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.snapshot = None
         self.page_index = 0
+        self.source_links = None
         self.position_markers = None
         self.scale = 3.0
         self.render_acceleration = GlobalDefaultsStore.preview_acceleration_enabled()
@@ -290,10 +291,13 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
         self._queue()
 
     def rect_for(self, fragment, page=None):
-        p = self.snapshot.page_profile
         if page is None:
             page = self.page_rect(fragment.page_index)
-        x0, y0, x1, y1 = fragment.selection_bounds
+        return self.bounds_rect(fragment.selection_bounds, page)
+
+    def bounds_rect(self, bounds, page):
+        p = self.snapshot.page_profile
+        x0, y0, x1, y1 = bounds
         return QtCore.QRectF(page.left() + x0 * page.width() / p.width_mm,
                              page.top() + y0 * page.height() / p.height_mm,
                              (x1 - x0) * page.width() / p.width_mm,
@@ -743,7 +747,10 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
         dirty = QtCore.QRectF(event.rect())
-        painter.fillRect(event.rect(), QtGui.QColor('#e7ebf0'))
+        from ..studio_tokens import colors
+
+        theme = colors(self.palette())
+        painter.fillRect(event.rect(), QtGui.QColor(theme["canvas"]))
         if not self.snapshot:
             return
         dpr = self.devicePixelRatioF()
@@ -753,10 +760,10 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
             if not page.adjusted(-3, -3, 4, 4).intersects(dirty):
                 continue
             self.painted_pages += 1
-            painter.fillRect(page.translated(3, 3), QtGui.QColor('#c7cdd5'))
+            painter.fillRect(page.translated(3, 3), QtGui.QColor(0, 16, 38, 48))
             painter.fillRect(page, QtCore.Qt.GlobalColor.white)
             if origin := self.snapshot.pages[index].source_layout:
-                painter.setPen(QtGui.QColor('#475569'))
+                painter.setPen(QtGui.QColor(theme['text']))
                 painter.drawText(QtCore.QRectF(page.left(),page.top()-20,page.width(),18),
                                  QtCore.Qt.AlignmentFlag.AlignLeft,f'第 {index+1} 页 · 来源版式：{origin}')
             painted = False
@@ -800,6 +807,8 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
             period = self.period_patch
             if painted and period and period.index == index:
                 painter.drawImage(page.topLeft() + period.box.topLeft(), period.image)
+            if self.source_links and self.isEnabled():
+                self.source_links.paint(painter, index)
             reviews = self.reviews if self.show_marks else {}
             geometry = tuple((fragment, self.rect_for(fragment, page))
                              for fragment in self.snapshot.pages[index].fragments
@@ -811,7 +820,7 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                 for highlight in self._highlight_rect(geometry).values():
                     highlight.translate(overlay.offset if overlay and overlay.generation == self._generation
                                         else self._label_offset)
-                    painter.setPen(QtGui.QPen(self.palette().highlight().color(), 2))
+                    painter.setPen(QtGui.QPen(QtGui.QColor("#1558bd"), 2))
                     painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                     painter.drawRect(highlight.adjusted(-3, -3, 3, 3))
             for fragment, rect in geometry:
@@ -893,6 +902,8 @@ class ContinuousPageCanvas(QtWidgets.QWidget):
                 }:
                     self.task_activated.emit(fragment)
                 return
+        if self.source_links and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self.source_links.select_whitespace(index, position)
 
     def field_at(self, point):
         if self.snapshot and self.isEnabled() and self.field_regions and not self._label_placement:

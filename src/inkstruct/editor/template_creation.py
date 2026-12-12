@@ -83,7 +83,7 @@ class PaperWizard(W.QDialog):
     def __init__(self, parent=None, template=None):
         super().__init__(parent)
         self.setWindowTitle("自定义模板")
-        self.resize(960, 660)
+        self.sheet_size = QtCore.QSize(960, 660)
         self.sources = local_sources()
         self.imported_sources = {}
         self.angles = {}
@@ -102,18 +102,30 @@ class PaperWizard(W.QDialog):
         self.timer.timeout.connect(self.finished_task)
         self.stack = W.QStackedWidget()
         root = W.QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(12)
         root.addWidget(self.stack)
         source = W.QWidget()
-        source_box = W.QVBoxLayout(source)
-        source_box.addWidget(W.QLabel("选择底图"))
-        source_box.addStretch()
+        source_box = W.QGridLayout(source)
+        source_box.setContentsMargins(4, 4, 4, 4)
+        source_box.setAlignment(QtCore.Qt.AlignCenter)
+        source_box.setHorizontalSpacing(16)
+        source_box.setVerticalSpacing(16)
+        title = W.QLabel("选择底图")
+        title.setProperty("inkRole", "panelTitle")
+        source_box.addWidget(title, 0, 0, 1, 2)
         self.import_button = W.QPushButton("导入 PDF 或图片…")
+        self.import_button.setProperty("inkRole", "primary")
         self.blank_button = W.QPushButton("从空白纸开始")
         self.import_button.clicked.connect(self.pick)
         self.blank_button.clicked.connect(lambda: self.add_pages([blank_page()], restart=True))
-        source_box.addWidget(self.import_button)
-        source_box.addWidget(self.blank_button)
-        source_box.addStretch()
+        for row, (button, hint) in enumerate((
+            (self.import_button, "识别现有纸张上的正文区域和填写栏。"),
+            (self.blank_button, "设置纸张尺寸，手动画出正文框和字段框。"),
+        ), 1):
+            button.setAccessibleDescription(hint)
+            source_box.addWidget(button, row, 0, QtCore.Qt.AlignLeft)
+            source_box.addWidget(W.QLabel(hint), row, 1)
         self.stack.addWidget(source)
         sheet = W.QWidget()
         box = W.QVBoxLayout(sheet)
@@ -202,9 +214,10 @@ class PaperWizard(W.QDialog):
         cancel.clicked.connect(self.reject)
         footer.addWidget(cancel)
         self.next = W.QPushButton("应用纸张与页序" if template else "识别并编辑")
+        self.next.setProperty("inkRole", "primary")
         self.next.clicked.connect(self.prepare)
         footer.addWidget(self.next)
-        self.stack.currentChanged.connect(self.refresh)
+        self.stack.currentChanged.connect(self.change_step)
         self.standard.currentIndexChanged.connect(self.change_standard)
         for control in (self.width_mm, self.height_mm):
             control.valueChanged.connect(self.refresh)
@@ -219,7 +232,32 @@ class PaperWizard(W.QDialog):
                     self.groups[group].addItem(self.assets[key].clone())
             self.bank.setCurrentRow(0)
             self.stack.setCurrentIndex(1)
+        else:
+            self.change_step(0)
+
+    def change_step(self, index):
+        # The hidden page editor would otherwise set the size of the source chooser.
+        center = self.geometry().center()
+        sheet = self.stack.widget(1)
+        policy = W.QSizePolicy.Preferred if index else W.QSizePolicy.Ignored
+        sheet.setSizePolicy(policy, policy)
+        self.stack.layout().invalidate()
+        self.stack.updateGeometry()
+        if not index and self.isVisible():
+            self.sheet_size = self.size()
         self.refresh()
+        self.layout().activate()
+        size = self.sheet_size if index else self.sizeHint()
+        if not self.isVisible() or self.isMaximized():
+            self.resize(size)
+            return
+        screen = self.screen().availableGeometry()
+        rect = QtCore.QRect(QtCore.QPoint(), size.expandedTo(self.minimumSize()).boundedTo(screen.size()))
+        rect.moveCenter(center)
+        rect.moveLeft(max(screen.left(), min(rect.left(), screen.right() - rect.width() + 1)))
+        rect.moveTop(max(screen.top() + self.frameGeometry().height() - self.height(),
+                         min(rect.top(), screen.bottom() - rect.height() + 1)))
+        self.setGeometry(rect)
 
     def task(self, fn, done, text):
         if self.future:

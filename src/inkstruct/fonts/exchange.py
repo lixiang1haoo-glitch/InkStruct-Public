@@ -62,6 +62,8 @@ class ExchangeFont:
                            author_source_status="unknown", review_status="unreviewed")
             if info:
                 summary["exchange_provenance"] = info
+                if "interpolation" in info:
+                    summary.update(generation_mode="interpolation", interpolation=info["interpolation"])
             if cid in math_axes:
                 summary["exchange_math_y"] = math_axes[cid]["math_axis_em"]
             self.provenance[cid] = summary

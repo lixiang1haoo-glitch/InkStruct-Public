@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
+from .atomic_publish import publish_staged
 from .core import FontPackage, exchange_manifest, latin, package_manifest
 from . import capacity, exchange_codec
 from .identity import release_identity
@@ -64,7 +65,7 @@ def file_digest(path):
 
 def publish_copy(staged, target):
     try:
-        os.link(staged, target)
+        publish_staged(staged, target)
     except FileExistsError:
         if file_digest(staged) != file_digest(target):
             raise ValueError("字体库中存在同一包 ID 的不同文件；原文件保留，请先核查。") from None
@@ -74,7 +75,7 @@ def publish_exchange(staged, target, content_hash):
     """Link a verified package into the library, or verify an existing equivalent."""
     size = staged.stat().st_size
     try:
-        os.link(staged, target)
+        publish_staged(staged, target)
     except FileExistsError:
         existing = FontPackage(target, verify_all=False)
         if existing.manifest["content_hash"] != content_hash:
@@ -247,7 +248,7 @@ def publish_font(root, *, writer, run, symbols, name, package_kind, groups, stam
             target = root / (font.manifest["package_id"] + ".inkfont")
             require_publication_stamp(writer, run, symbols, stamp)
             phase("入库")
-            os.link(staged, target)
+            publish_staged(staged, target)
     except Exception as error:
         failed_phase = current
         phase(None)

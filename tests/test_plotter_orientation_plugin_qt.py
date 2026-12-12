@@ -14,6 +14,7 @@ from inkstruct.document.flow_template import FlowTemplate, PageLayout
 from inkstruct.document.schema import PageProfile
 from inkstruct.editor.machine_alignment import AlignmentDialog, PageOrientationDialog
 from inkstruct.editor.machine_panel import MachinePanel
+from inkstruct.editor.plot_task_preview import PlotTaskPreview
 from inkstruct.editor.plugin_library import PluginLibrary
 from inkstruct.editor.plugin_ui import PlotPluginDialog
 from inkstruct.editor.position_markers import paper_landmarks
@@ -119,6 +120,9 @@ def test_orientation_requires_new_alignment_and_trial_preserving_paint_order(tmp
         action.trigger()
         assert len(sim.commands) == commands
         assert panel.page_orientation == 180 and panel.job is None and not panel.write_button.isEnabled()
+        assert panel.task_summary.direction.isVisible()
+        heading, = panel.studio_panel.orientation_menu.actions()
+        assert heading.text() == "转向…" and heading.isEnabled()
         assert panel.orientation_reset.isVisible() and panel.align_button.text() == "重新对位…"
         rotate_alignment(paper_origin)
         job = panel.job
@@ -133,6 +137,8 @@ def test_orientation_requires_new_alignment_and_trial_preserving_paint_order(tmp
         assert panel.store.sheet(panel.profile, key) == place
         assert panel.placement_details()["orientation"] == 180
         assert panel.orientation_trial_needed() and not panel.write_button.isEnabled()
+        assert panel.next_action.text() == panel.dry_button.text()
+        assert "请先" in panel.primary_hint.text() and "已完成" not in panel.primary_hint.text()
         panel.confirmed_area = WorkArea(-1, -1, 30, 30)
         assert not panel.run_job("dry")
         assert "超出" in panel.report.text()
@@ -142,6 +148,7 @@ def test_orientation_requires_new_alignment_and_trial_preserving_paint_order(tmp
         wait(lambda: not panel.busy)
         assert not panel.orientation_trial_needed() and panel.write_button.isEnabled(), (
             panel.report.text(), panel.primary_hint.text(), panel.device, panel.job)
+        assert "试走已完成" in panel.primary_hint.text() and panel.write_button.icon().isNull()
         assert not any(row.startswith(b"G1 G90 Z-") for row in sim.commands[start:])
         panel.original_order.setChecked(True)
         assert panel.orientation_trial_needed() and not panel.write_button.isEnabled()
@@ -159,6 +166,8 @@ def test_orientation_requires_new_alignment_and_trial_preserving_paint_order(tmp
             dialog = app.activeModalWidget()
             assert isinstance(dialog, PlotPluginDialog)
             dialog.findChild(QtWidgets.QSlider, "seek").setValue(2)
+            preview = dialog.findChild(PlotTaskPreview, "preview")
+            assert preview.selected == 1 and preview.transform().m11() < 0 and preview.transform().m22() < 0
             dialog.findChild(QtWidgets.QPushButton, "submit").click()
 
         sim.on_write = record_write
@@ -202,7 +211,8 @@ def test_orientation_requires_new_alignment_and_trial_preserving_paint_order(tmp
             dialog.findChild(QtWidgets.QPushButton, "apply_page_orientation").click()
 
         QtCore.QTimer.singleShot(35, choose_pattern)
-        next(a for a in panel.plugin_commands.menu.actions() if a.text() == "转向…").trigger()
+        menu = panel.studio_panel.orientation_menu
+        next(a for a in menu.actions() if a.text() == "转向…").trigger()
         assert panel.page_orientation is None
 
         def flagged():

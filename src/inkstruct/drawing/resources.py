@@ -6,6 +6,7 @@ import shutil
 
 from PySide6 import QtCore as C, QtWidgets as W
 
+from ..studio_style import DisclosureButton
 from ..capture_management import valid_writer
 from ..resource_commands import ResourceCommandBar, bind_resource_menu
 from ..sample_library import SampleGroup, SampleLibrary
@@ -187,11 +188,7 @@ class ResourcesPage(W.QWidget):
         self.location.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
         location.addWidget(self.location, 1)
         body.addSpacing(8)
-        self.disclosure = W.QToolButton()
-        self.disclosure.setText("查看模型文件")
-        self.disclosure.setToolButtonStyle(C.Qt.ToolButtonTextBesideIcon)
-        self.disclosure.setCheckable(True)
-        self.disclosure.setArrowType(C.Qt.RightArrow)
+        self.disclosure = DisclosureButton("查看模型文件")
         body.addWidget(self.disclosure, 0, C.Qt.AlignLeft)
         self.files = card()
         details = W.QVBoxLayout(self.files)
@@ -202,7 +199,6 @@ class ResourcesPage(W.QWidget):
         body.addWidget(self.files)
         self.files.hide()
         self.disclosure.toggled.connect(self.files.setVisible)
-        self.disclosure.toggled.connect(lambda expanded: self.disclosure.setArrowType(C.Qt.DownArrow if expanded else C.Qt.RightArrow))
         body.addStretch()
         return panel
 

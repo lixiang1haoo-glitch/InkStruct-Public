@@ -49,6 +49,20 @@ def save_config(root, records):
     return task
 
 
+def test_greek_variants_and_italic_tiles_keep_original_task_characters(app):
+    dialog = SymbolTaskDialog('fixture')
+    for group, chars in [('greek', 'βθφ'), ('greek_variants', 'ϐϑϕ'), ('latin_italic', 'h')]:
+        for char in chars:
+            tile = dialog.characters[group][char]
+            tile.click()
+            if dialog.specimen_families:
+                tile.ensurePolished()
+                assert tile.font().family() == dialog.specimen_families[0]
+            assert tile.text() == ('ℎ' if char == 'h' else char)
+        assert set(dialog.selected()[group]) == set(chars)
+    assert {char for char, _, _ in dialog.plan()[1]} == set('βθφϐϑϕh')
+
+
 def test_individual_selection_no_presets_and_backward_task_styles(app):
     dialog = SymbolTaskDialog('fixture')
     assert not any(b.isChecked() for boxes in dialog.characters.values() for b in boxes.values())

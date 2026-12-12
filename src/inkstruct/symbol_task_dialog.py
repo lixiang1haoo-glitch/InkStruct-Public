@@ -4,12 +4,61 @@ import re
 
 from PySide6 import QtCore, QtWidgets
 
+from .editor.math_reference import ITALIC, specimen_families
 from .punctuation import capture_character, capture_label
 from .symbol_catalog import SYMBOL_GROUPS, character_preview
 from .symbol_reuse import inventory, reuse_options, validate_reuse
 from .symbol_review_dialog import InkPreview
 from .symbol_tasks import CUSTOM_PREFIX, TASK_GROUPS, imported_entries
 from .ui_behavior import compact_field
+
+
+SPECIMEN_GROUPS = {"latin_upright", "latin_italic", "digits", "greek", "greek_variants"}
+_ITALIC_DISPLAY = str.maketrans(ITALIC)
+
+
+def display_text(group, text):
+    # Mathematical variants are display glyphs only. Latin selection and task IDs stay ASCII.
+    return text.translate(_ITALIC_DISPLAY) if group == "latin_italic" else text
+
+
+class CharacterPanel(QtWidgets.QWidget):
+    """Keep upper and lower case on separate lines even when the form narrows."""
+
+    def __init__(self, group, buttons):
+        super().__init__()
+        self.buttons = buttons
+        self.break_at = {"latin_upright": 26, "latin_italic": 26, "greek": 24}.get(group)
+        self.columns = 0
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(24, 0, 0, 0)
+        surface = QtWidgets.QFrame()
+        surface.setProperty('inkRole', 'characterGrid')
+        row.addWidget(surface, 0, QtCore.Qt.AlignLeft)
+        self.grid = QtWidgets.QGridLayout(surface)
+        self.grid.setContentsMargins(10, 8, 10, 8)
+        self.grid.setSpacing(4)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not self.buttons:
+            return
+        space = self.contentsRect().width() - self.layout().contentsMargins().left()
+        margins, gap = self.grid.contentsMargins(), self.grid.spacing()
+        width = max(button.sizeHint().width() for button in self.buttons.values())
+        capacity = max(1, (space - margins.left() - margins.right() + gap) // (width + gap))
+        count = self.break_at or len(self.buttons)
+        rows = (count + capacity - 1) // capacity
+        columns = (count + rows - 1) // rows
+        if self.columns == columns:
+            return
+        self.columns = columns
+        for index, button in enumerate(self.buttons.values()):
+            section, position = divmod(index, count)
+            self.grid.addWidget(button, section * rows + position // columns, position % columns)
+        self.grid.activate()
+        self.updateGeometry()
 
 
 class SymbolTaskDialog(QtWidgets.QDialog):
@@ -20,12 +69,6 @@ class SymbolTaskDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle('创建标点与扩展任务')
         self.setObjectName('symbol_task_dialog')
-        self.setStyleSheet('''
-            QDialog#symbol_task_dialog QCheckBox::indicator:unchecked {
-                background-color: transparent; border: 1px solid #8995a5;
-                border-radius: 2px;
-            }
-        ''')
         self.resize(880, 760)
         if embedded:
             self.setWindowFlags(QtCore.Qt.WindowType.Widget)
@@ -34,6 +77,8 @@ class SymbolTaskDialog(QtWidgets.QDialog):
         self._inventory_writer = None
         self.available, self.reuse = {}, {}
         self.checked = {key: set() for key in TASK_GROUPS}
+        self.specimen_families = specimen_families()
+        self.specimen_css = ", ".join(f'"{name}"' for name in self.specimen_families)
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
         self.name = QtWidgets.QLineEdit('标点与扩展采集')
@@ -69,43 +114,54 @@ class SymbolTaskDialog(QtWidgets.QDialog):
         layout.addLayout(form)
         hint = QtWidgets.QLabel('自由组合类别，展开后逐字勾选。只补已有样本不足的份数。未勾选的斜体不自动复用；复用须选用已有笔迹供体。中英文逗号、问号、括号等共用一次录制。')
         hint.setWordWrap(True)
+        hint.setProperty('inkRole', 'hint')
         layout.addWidget(hint)
-        self.groups, self.characters, self.panels = {}, {}, {}
+        self.groups, self.characters, self.panels, self.previews = {}, {}, {}, {}
         body = QtWidgets.QWidget()
         body_layout = QtWidgets.QVBoxLayout(body)
         for key in TASK_GROUPS:
             label, characters, _ = TASK_GROUPS[key]
             header = QtWidgets.QHBoxLayout()
-            check = QtWidgets.QCheckBox(f'{label}（{len(characters)} 个采集项）')
+            check = QtWidgets.QCheckBox(f'{label}（{len(characters)} 项）')
             check.setObjectName('task_group_' + key)
+            check.setProperty('inkRole', 'characterGroup')
             check.checkStateChanged.connect(
                 lambda state, g=key: self.select_group(g, state != QtCore.Qt.CheckState.Unchecked)
             )
             self.groups[key] = check
             header.addWidget(check)
+            button = QtWidgets.QPushButton('逐字选')
+            button.setObjectName('task_expand_' + key)
+            button.setProperty('inkRole', 'compact')
+            button.setAccessibleName(f'{label} · 逐字选')
+            header.addWidget(button)
             members = SYMBOL_GROUPS[key][1]
-            preview = QtWidgets.QLabel(character_preview(key, members))
+            preview = QtWidgets.QLabel()
+            self.previews[key] = preview
+            preview.setProperty('inkRole', 'hint')
+            preview.setWordWrap(True)
             preview.setTextFormat(QtCore.Qt.TextFormat.PlainText)
             preview.setToolTip(" ".join(members) + "\n同形的全角和半角字符只录一项。")
             header.addWidget(preview, 1)
-            button = QtWidgets.QPushButton('展开逐字选择')
-            button.setObjectName('task_expand_' + key)
-            button.setMaximumWidth(150)
-            header.addWidget(button)
             body_layout.addLayout(header)
-            panel = QtWidgets.QWidget()
             self.characters[key] = {}
+            panel = CharacterPanel(key, self.characters[key])
             panel.setVisible(False)
             self.panels[key] = panel
+            self.update_preview(key)
             if not embedded:
                 self.populate_characters(key)
             button.clicked.connect(lambda _, g=key, b=button: self.toggle_panel(g, b))
             body_layout.addWidget(panel)
         body_layout.addStretch()
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(body)
-        layout.addWidget(scroll, 1)
+        if embedded:
+            # CaptureTaskDialog already scrolls the entire form.
+            layout.addWidget(body)
+        else:
+            scroll = QtWidgets.QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(body)
+            layout.addWidget(scroll, 1)
         row = QtWidgets.QHBoxLayout()
         for title, checked in (('全选字符', True), ('全不选', False)):
             button = QtWidgets.QPushButton(title)
@@ -141,24 +197,41 @@ class SymbolTaskDialog(QtWidgets.QDialog):
             self.update_summary()
 
     def populate_characters(self, group):
-        grid = QtWidgets.QGridLayout(self.panels[group])
-        for index, char in enumerate(TASK_GROUPS[group][1]):
-            box = QtWidgets.QCheckBox(char)
+        for char in TASK_GROUPS[group][1]:
+            box = QtWidgets.QToolButton(self.panels[group])
+            box.setCheckable(True)
+            box.setProperty('inkRole', 'character')
+            box.setText(display_text(group, char).replace('&', '&&'))
+            box.setAccessibleName(f'{TASK_GROUPS[group][0]} · {capture_label(char)}')
+            box.setFocusPolicy(QtCore.Qt.StrongFocus)
             box.setObjectName(f'character_{group}_{ord(char):04X}')
-            box.setStyleSheet('font-size: 19px;' + ('font-style: italic;' if group == 'latin_italic' else ''))
+            if group in SPECIMEN_GROUPS and self.specimen_css:
+                box.setStyleSheet(f'font-family: {self.specimen_css}; font-size: 22px;')
             box.setToolTip(capture_label(char))
             box.setChecked(char in self.checked[group])
             box.toggled.connect(lambda checked, g=group, c=char: self.character_changed(g, c, checked))
             self.characters[group][char] = box
-            grid.addWidget(box, index // 10, index % 10)
 
     def toggle_panel(self, group, button):
         panel = self.panels[group]
         visible = panel.isHidden()
-        if visible and panel.layout() is None:
+        if visible and not self.characters[group]:
             self.populate_characters(group)
         panel.setVisible(visible)
-        button.setText('收起' if visible else '展开逐字选择')
+        self.update_preview(group)
+        button.setText('收起' if visible else '逐字选')
+        button.setAccessibleName(f'{TASK_GROUPS[group][0]} · {button.text()}')
+
+    def update_preview(self, group):
+        label = self.previews[group]
+        if self.panels[group].isHidden():
+            label.setText(display_text(group, character_preview(group, SYMBOL_GROUPS[group][1])))
+            if group in SPECIMEN_GROUPS and self.specimen_css and not label.styleSheet():
+                label.setStyleSheet(f'font-family: {self.specimen_css}; font-size: 16px;')
+        else:
+            if label.styleSheet():
+                label.setStyleSheet("")
+            label.setText(f'已选 {len(self.checked[group])} / {len(TASK_GROUPS[group][1])}')
 
     def writer_changed(self):
         self.reuse.clear()
@@ -198,6 +271,7 @@ class SymbolTaskDialog(QtWidgets.QDialog):
 
     def sync_group(self, group):
         selected = self.checked[group]
+        self.update_preview(group)
         count, total = len(selected), len(TASK_GROUPS[group][1])
         check = self.groups[group]
         with QtCore.QSignalBlocker(check):

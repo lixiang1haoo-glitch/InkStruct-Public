@@ -9,6 +9,7 @@ from .dock_diagram import DockPositionDiagram
 from .position_nudge import PositionNudge, ZFeedSpinBox
 
 from ..settings_pages import label, scroll_page
+from ..studio_style import apply_studio_style
 from .machine_panel import field, pair_widget
 
 
@@ -70,9 +71,9 @@ class GuidancePulse(QtWidgets.QWidget):
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        painter.setPen(QtGui.QPen(QtGui.QColor("#006c9e"), 3.))
+        painter.setPen(QtGui.QPen(self.palette().link().color(), 3.))
         painter.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(2, 2, -2, -2), 5, 5)
-        accent = QtGui.QColor("#6bddff")
+        accent = self.palette().accent().color()
         accent.setAlphaF(.25 + .75 * self.brightness)
         painter.setPen(QtGui.QPen(accent, 1.5))
         painter.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(2, 2, -2, -2), 5, 5)
@@ -104,21 +105,28 @@ class InitializationDialog(QtWidgets.QDialog):
         self.finished.connect(self.release_draft)
         self.fault = ""
         self.setWindowTitle(f"初始化写字机 · {panel.profile.name}")
-        self.resize(930, 540)
+        screen = self.screen().availableGeometry()
+        self.resize(min(930, screen.width() - 40), min(540, screen.height() - 80))
         layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 12)
+        layout.setSpacing(12)
         self.heading = label("")
+        self.heading.setProperty("inkRole", "panelTitle")
 
         body = QtWidgets.QWidget()
         form = QtWidgets.QVBoxLayout(body)
         columns = QtWidgets.QHBoxLayout()
+        columns.setSpacing(16)
         layout.addLayout(columns, 1)
         columns.addWidget(scroll_page(body), 6)
         controls = QtWidgets.QGroupBox("设备控制")
         right = QtWidgets.QVBoxLayout(controls)
+        right.setSpacing(8)
         columns.addWidget(scroll_page(controls), 5)
         self.dock_state = label("")
         right.addWidget(self.dock_state)
         self.position = label("")
+        self.position.setProperty("inkRole", "hint")
         right.addWidget(self.position)
         self.nudge = PositionNudge("移动笔架（X/Y）", unit="mm", minimum=.1, maximum=100, plotter=True)
         self.nudge.moved.connect(self.move)
@@ -142,7 +150,8 @@ class InitializationDialog(QtWidgets.QDialog):
         right.addWidget(self.z_jog_row)
         self.raise_pen = panel.button("抬笔", lambda: self.go_z(self.up))
         self.lower_pen = panel.button("落笔", lambda: self.go_z(self.down))
-        right.addWidget(pair_widget((self.raise_pen, self.lower_pen)))
+        self.pen_row = pair_widget((self.raise_pen, self.lower_pen))
+        right.addWidget(self.pen_row)
         right.addStretch()
         self.direction_box = QtWidgets.QWidget()
         directions = QtWidgets.QVBoxLayout(self.direction_box)
@@ -203,19 +212,12 @@ class InitializationDialog(QtWidgets.QDialog):
         form.addStretch()
         prompt = QtWidgets.QFrame()
         prompt.setObjectName("commissioningPrompt")
-        prompt.setStyleSheet("#commissioningPrompt { background: #183650; border-radius: 6px; }"
-                             "#commissioningPrompt QLabel { color: white; background: transparent; }")
+        prompt.setStyleSheet("#commissioningPrompt { background: palette(highlight); border-radius: 10px; }"
+                             "#commissioningPrompt QLabel { color: palette(highlighted-text); background: transparent; }")
         prompt_layout = QtWidgets.QVBoxLayout(prompt)
         prompt_layout.setContentsMargins(16, 12, 16, 12)
         prompt_layout.setSpacing(6)
         self.instructions = label("")
-        font = self.heading.font()
-        font.setBold(True)
-        font.setPointSizeF(max(14, font.pointSizeF() + 2))
-        self.heading.setFont(font)
-        instruction_font = self.instructions.font()
-        instruction_font.setPointSizeF(max(12, instruction_font.pointSizeF() + 1))
-        self.instructions.setFont(instruction_font)
         prompt_layout.addWidget(self.heading)
         prompt_layout.addWidget(self.instructions)
         form.insertWidget(0, prompt)
@@ -234,6 +236,7 @@ class InitializationDialog(QtWidgets.QDialog):
         panel.machine_error.connect(self.show_error)
         for button in self.findChildren(QtWidgets.QPushButton):
             button.setAutoDefault(False)
+        apply_studio_style(self)
         self.refresh()
 
     def draft_axes(self):
@@ -638,10 +641,13 @@ class InitializationDialog(QtWidgets.QDialog):
         dock = self.stage in {"dock", "axes"}
         self.dock_diagram.setVisible(choosing_dock)
         self.dock_state.setVisible(choosing_dock)
+        testing_lift = guiding and self.axis == 2
         for row in (self.z_step_row, self.z_feed_row, self.z_jog_row):
-            row.setVisible(not choosing_dock)
-        self.raise_pen.setVisible(not choosing_dock or (connected and not panel.pen_raised))
-        self.lower_pen.setVisible(not choosing_dock)
+            row.setVisible(testing_lift or heights or calibrating)
+        self.z_down.setVisible(heights or calibrating)
+        self.raise_pen.setVisible(heights or calibrating or (choosing_dock and connected and not panel.pen_raised))
+        self.lower_pen.setVisible(heights or calibrating)
+        self.pen_row.setVisible(not self.raise_pen.isHidden() or not self.lower_pen.isHidden())
         position_layout = self.position.parentWidget().layout()
         position_index = 2 if choosing_dock else 1
         if position_layout.indexOf(self.position) != position_index:
@@ -673,9 +679,9 @@ class InitializationDialog(QtWidgets.QDialog):
             else:
                 unlocked = True
             button.setEnabled(available and unlocked)
-        can_test_lift = available and (heights or guiding and self.axis == 2)
+        can_test_lift = available and (heights or testing_lift)
         self.z_step.setEnabled(can_test_lift)
-        self.z_feed.setEnabled(available)
+        self.z_feed.setEnabled(available and (testing_lift or heights or calibrating))
         self.z_up.setEnabled(can_test_lift)
         self.z_down.setEnabled(bool(available and heights))
         self.raise_pen.setEnabled(bool(available and not guiding and self.up is not None))
@@ -708,9 +714,8 @@ class InitializationDialog(QtWidgets.QDialog):
                 names = ("向右", "向下", "抬一点")
                 current = names[self.axis]
                 self.heading.setText(f"1 / 4   核对方向 · {current}")
-                hint = ("先让笔尖离纸，四周至少留出 1 mm 试动空间。"
-                        if probing or self.axis == 0 else "")
-                if self.axis == 2:
+                hint = "试动前请确认笔尖已离纸，四周至少留出 1 mm 空间。"
+                if testing_lift:
                     hint = "如果只听见声音或看不清动作，可在右栏调整「Z 轴速度」和「升降步长」。"
                 self.instructions.setText(self.fault or hint + f"点右栏的「{current}」，看笔尖实际往哪边动。"
                                           + (" 可以再点一次看清楚。" if self.observed else ""))

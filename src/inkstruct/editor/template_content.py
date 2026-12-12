@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtWidgets
 
 from ..document.markdown import parse_markdown
+from .document_resources import DocumentResourcePicker, document_font_name
 from .template_field_form import FieldFormDialog
 
 TemplateContentDialog = FieldFormDialog
@@ -15,6 +16,8 @@ class TemplateContentPanel(QtWidgets.QWidget):
     def __init__(self, editor):
         super().__init__()
         self.editor = editor
+        self.font_picker = DocumentResourcePicker(self, "font")
+        self.template_picker = DocumentResourcePicker(self, "template")
         self.template_undo, self.template_redo = [], []
         self.history_session = self.refresh_key = None
         col = QtWidgets.QVBoxLayout(self)
@@ -82,7 +85,7 @@ class TemplateContentPanel(QtWidgets.QWidget):
             b.clicked.connect(callback)
             col.addWidget(b)
         note = QtWidgets.QLabel(
-            "在模板库制作可复用模板。\n模板随文档保存，换版需明确确认。"
+            "在模板库制作可复用模板。\n模板随文档保存，换用其他模板后可撤销。"
         )
         note.setWordWrap(True)
         col.addWidget(note)
@@ -98,7 +101,7 @@ class TemplateContentPanel(QtWidgets.QWidget):
 
     def refresh(self):
         from ..fonts.library import fingerprint
-        from ..resource_catalog import TemplateStore, workspace_for
+        from ..resource_catalog import FontMetadata, TemplateStore, workspace_for
 
         w = self.editor
         t = w.flow.template
@@ -119,6 +122,12 @@ class TemplateContentPanel(QtWidgets.QWidget):
         self.newer_template_button.setVisible(self.revision_lookup[1] is not None)
         self.connect_font_button.setVisible(bool(w.resolver.font_identity and not w.run_path))
         snapshot = getattr(w, "snapshot", None)
+        font_catalog_stamp = None
+        if w.run_path and Path(w.run_path).suffix.lower() == '.inkfont':
+            try:
+                font_catalog_stamp = fingerprint(FontMetadata(Path(w.run_path).parent).path)
+            except OSError:
+                pass
         key = (
             w.mode, w.source_session.document_id,
             w.source_session.revision,
@@ -127,23 +136,15 @@ class TemplateContentPanel(QtWidgets.QWidget):
             bool(getattr(w, "worker", None)),
             w.timer.isActive(),
             w.run_path,
+            font_catalog_stamp,
             w.resolver.resource_key,
         )
         if key == self.refresh_key:
             return
         self.refresh_key = key
-        path = getattr(w, 'run_path', '')
-        from ..resource_catalog import FontMetadata
-        label = ''
-        if path and Path(path).suffix == '.inkfont':
-            try:
-                data = FontMetadata(Path(path).parent).read().get(Path(path).name, {})
-                label = data.get('alias') or data.get('summary', {}).get('manifest', {}).get('name', '')
-            except (ValueError, OSError):
-                pass
-        if not label:
-            writers = {g.writer_id for pool in w.resolver.pools.values() for g in pool if g.font_core}
-            label = '、'.join(sorted(writers)) + ' · 本文冻结字形' if writers else '本文资源（可在文件详情中查看路径）'
+        label = document_font_name(w)
+        self.font_picker.set_document_name(label)
+        self.template_picker.set_document_name(t.name if t else "普通页面")
         self.font_summary.setText('字体：' + label +
                                  f'\n已冻结选样 {len(w.resolver.selections)} 处')
         self.fields.clear()
@@ -255,15 +256,15 @@ class TemplateContentPanel(QtWidgets.QWidget):
         dialog = TemplatePicker(self.editor.flow.template, self)
         try:
             if dialog.exec() == QtWidgets.QDialog.Accepted:
-                from .resource_apply import TemplateApplyDialog
-                check = TemplateApplyDialog(self.editor, dialog.template, self)
-                if check.exec() == QtWidgets.QDialog.Accepted:
-                    self.message.setText("已应用到当前文档，正文、样式和选样保留。可用编辑菜单撤销。")
-                check.deleteLater()
+                self.use_template(dialog.template)
         except (ValueError, TypeError, OSError) as error:
             self.message.setText(str(error))
         finally:
             dialog.deleteLater()
+
+    def use_template(self, template):
+        from .resource_apply import apply_document_resource
+        apply_document_resource(self.editor, template=template, parent=self.editor)
 
     def choose_font(self):
         from ..resources_ui import FontPicker, use_document_font
@@ -279,7 +280,7 @@ class TemplateContentPanel(QtWidgets.QWidget):
     def connect_font(self):
         from ..fonts.library import find_font_release
         from ..resource_catalog import workspace_for
-        from .resource_apply import ResourceApplyDialog
+        from .resource_apply import apply_document_resource
 
         w = self.editor
         identity = w.resolver.font_identity
@@ -288,29 +289,27 @@ class TemplateContentPanel(QtWidgets.QWidget):
         try:
             path = find_font_release(workspace_for(w) / 'fonts', identity)
             if path is None:
-                self.message.setText('字体库没有找到精确原版本。可选择原版文件，或使用“更换本文字体…”查看新版影响。')
+                self.message.setText('字体库没有找到精确原版本。可选择原版文件，或点击“更换本文字体…”换用其他字体。')
                 selected, _ = QtWidgets.QFileDialog.getOpenFileName(self, '选择本文原版字体', '', '字体 (*.inkfont)')
                 if not selected:
                     return
                 path = Path(selected)
-            dialog = ResourceApplyDialog(w, font=path, exact_identity=identity, parent=self)
-            if dialog.exec() == QtWidgets.QDialog.Accepted:
-                self.message.setText('已完整验证并连接原版字体；原冻结选样保留。')
-            dialog.deleteLater()
+            apply_document_resource(w, font=path, exact_identity=identity, parent=w)
         except (OSError, ValueError) as error:
             self.message.setText(str(error))
 
     def view_newer_template(self):
         from .resource_apply import TemplateApplyDialog
-
         self.refresh()
         if self.revision_lookup[1] is None:
             return
         store, entry = self.revision_lookup[1]
         try:
+            # Viewing a revision alone must leave the current template in place.
             dialog = TemplateApplyDialog(self.editor, store.read(entry), self)
-            if dialog.exec() == QtWidgets.QDialog.Accepted:
-                self.message.setText('已换用新版模板，当前文档可撤销。')
+            dialog.setWindowTitle('查看新版模板')
+            dialog.buttons.button(QtWidgets.QDialogButtonBox.Ok).setText('换用此版')
+            dialog.exec()
             dialog.deleteLater()
         except (OSError, ValueError, TypeError) as error:
             self.message.setText(str(error))

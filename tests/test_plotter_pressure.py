@@ -232,12 +232,13 @@ def test_plugin_settings_and_native_serial_job(tmp_path, monkeypatch):
         panel.dry_button.click()
         wait(lambda: not panel.busy)
         assert not any(b" X" in command and b" Z" in command for command in wire.commands[start:])
+        before = list(accepted)
         panel.write_button.click()
         wait(lambda: not panel.busy)
         assert any(b" X" in command and b" Z" in command for command in wire.commands[start:])
         assert panel.journal.read() == (3, False)
         assert panel.device.position[2] == panel.profile.pen_drive.up
-        assert "轻笔 -1.25 mm，重笔 -1.3 mm" in accepted[-1]
+        assert accepted == before
         library.toggle.setChecked(False)
         assert panel.pressure_for(panel.job) is None
     finally:

@@ -38,7 +38,11 @@ class SourceToolbar(QtWidgets.QWidget):
         self.setObjectName("source_toolbar")
         row = QtWidgets.QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(4)
+        row.setSpacing(3)
+        self.mode = window.mode_picker
+        self.mode.setAccessibleName("内容模式")
+        self.mode.setToolTip("内容模式")
+        row.addWidget(self.mode)
         self.align_buttons = {}
         for key, title in ALIGNMENTS:
             button = self.button(row, title, "source_align_" + key)
@@ -51,20 +55,39 @@ class SourceToolbar(QtWidgets.QWidget):
         menu = QtWidgets.QMenu(self.more)
         self.restore = menu.addAction("恢复文档默认", lambda: self.align(""))
         self.more.setText("")
+        self.more.setArrowType(QtCore.Qt.DownArrow)
+        self.more.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
         self.more.setMenu(menu)
         self.more.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.separator(row)
+        self.align_menu = self.button(row, "对齐", "source_align_menu")
+        self.align_menu.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        compact = QtWidgets.QMenu(self.align_menu)
+        self.align_menu.setMenu(compact)
+        for button in self.align_buttons.values():
+            action = compact.addAction(button.icon(), button.text(), button.click)
+            action.setCheckable(True)
+            action.setEnabled(button.isEnabled())
+            button.toggled.connect(action.setChecked)
+        compact.addSeparator()
+        compact.addAction(self.restore)
+        self.align_menu.hide()
         self.fields = self.button(row, "填写字段…", "source_fill_fields")
         self.fields.clicked.connect(lambda: self.open_fields())
-        self.separator(row)
         self.paste = self.button(row, "粘贴", "paste_source")
-        self.paste.setToolTip("将剪贴板文字粘贴到光标处，可撤销")
+        from ..app_shell import PaletteIcon
+        PaletteIcon(self.fields, "fields")
+        self.fields.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
+        PaletteIcon(self.paste, "paste")
+        self.paste.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.paste.setToolTip("粘贴到光标处或替换选中文字，可撤销")
         self.paste.clicked.connect(self.paste_source)
         row.addStretch(1)
         self.context = QtWidgets.QLabel()
         self.context.setObjectName("source_toolbar_context")
         self.context.setWordWrap(True)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Fixed)
+        # The visible set adapts to the splitter, without imposing the full
+        # toolbar's minimum width on the page preview.
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
 
         self.parse_timer = QtCore.QTimer(self)
         self.parse_timer.setInterval(100)
@@ -87,12 +110,22 @@ class SourceToolbar(QtWidgets.QWidget):
         row.addWidget(button)
         return button
 
-    @staticmethod
-    def separator(row):
-        line = QtWidgets.QFrame()
-        line.setFrameShape(QtWidgets.QFrame.Shape.VLine)
-        line.setFrameShadow(QtWidgets.QFrame.Shadow.Sunken)
-        row.addWidget(line)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = event.size().width()
+        fixed = sum(b.sizeHint().width() for b in (
+            self.mode, *self.align_buttons.values(), self.more, self.paste
+        )) + self.layout().spacing() * 6
+        metrics = self.fields.fontMetrics()
+        label = self.fields.accessibleName()
+        available = width - fixed - 14
+        self.fields.setText(label if available >= metrics.horizontalAdvance(label) else "字段")
+        self.fields.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly if available >= metrics.horizontalAdvance("字段")
+                                       else QtCore.Qt.ToolButtonIconOnly)
+        compact = width < fixed + self.fields.sizeHint().width()
+        for button in (*self.align_buttons.values(), self.more):
+            button.setVisible(not compact)
+        self.align_menu.setVisible(compact)
 
     def field_definitions(self):
         flow = self.window.flow
@@ -173,6 +206,8 @@ class SourceToolbar(QtWidgets.QWidget):
             button.setToolTip(f"{title}（{action}）" + (f"\n{hint}" if hint else ""))
         self.context.setText(hint or (action if plain else "当前段落 · " + dict(ALIGNMENTS).get(mode, "文档默认")))
         self.more.setEnabled(not plain and not hint)
+        self.align_menu.setEnabled(not hint)
+        self.align_menu.setToolTip(hint or "段落对齐")
         self.restore.setEnabled(not hint and bool(mode))
 
     def align(self, mode):
@@ -233,7 +268,7 @@ class SourceToolbar(QtWidgets.QWidget):
         form.setMaximumHeight(235)
         form.source_button.hide()
         layout = view.source_pane.layout()
-        layout.insertWidget(layout.indexOf(self.editor), form)
+        layout.insertWidget(layout.indexOf(self) + 1, form)
         self.inline_field_form = form
         w.canvas.active_field_id = field_id
 

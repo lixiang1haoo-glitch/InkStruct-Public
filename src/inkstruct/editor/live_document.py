@@ -83,7 +83,9 @@ class LiveDocument:
         box.setText("允许本机 AI 客户端读取和修改这份打开的文档？")
         box.setInformativeText("这包括未保存的内容。应用内可以撤销改动。关闭文档或点击「结束 AI 协作」即可收回访问。")
         allow = box.addButton("允许协作", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        cancel = box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
         session = w.source_session
         box.exec()
         if box.clickedButton() is not allow or w.source_session is not session:

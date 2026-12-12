@@ -42,7 +42,8 @@ def _character_scores(records, targets, source, diversity, cancelled):
             choices.append((font_candidate_priority(summary), trajectory, glyph, payload))
         priority = min(choice[0] for choice in choices)
         active = [(t, g, p) for rank, t, g, p in choices if rank == priority]
-        quality = fmean(source_points(g, p) for _, g, p in active) if source else 0
+        # A blend adds a writing to choose, but no new source observation.
+        quality = fmean(source_points(g, p) for _, g, p in active if g.get("category") != "I") if source else 0
         replay = source and any((g.get("method") == "same_character" or g.get("category") == "R") for _, g, _ in active)
         count = len({geometry_key(t) for t, _, _ in active}) if diversity else 0
         yield quality, replay, diversity_points(count), count >= 2

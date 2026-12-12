@@ -1,4 +1,4 @@
-"""Isolated impact checks; only an explicit confirmation changes document resources."""
+"""Check document resources in isolation and apply the selected release atomically."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -198,16 +198,16 @@ class ResourceHistory:
 
 
 class ResourceApplyDialog(QtWidgets.QDialog):
-    def __init__(self, editor, *, font=None, template=None, exact_identity=None, parent=None):
+    def __init__(self, editor, *, font=None, template=None, exact_identity=None, parent=None, automatic=False):
         super().__init__(parent or editor)
         self.editor, self.font, self.template = editor, str(font) if font else None, template
         self.is_font = font is not None
+        self.automatic = automatic
         self.setWindowTitle('连接原版本 · 完整验证' if exact_identity else
                             '更换本文字体 · 影响确认' if self.is_font else '更换本文模板 · 适配确认')
         self.resize(820, 620)
         self.token = document_token(editor)
         self.result = None
-        self.requires_acknowledgement = False
         self.closed = False
         self.path_stamp = fingerprint(font) if font else None
         col = QtWidgets.QVBoxLayout(self)
@@ -221,10 +221,6 @@ class ResourceApplyDialog(QtWidgets.QDialog):
         self.issues.setColumnWidth(1, 110)
         col.addWidget(self.issues, 1)
         self.issues.itemDoubleClicked.connect(self.locate)
-        self.acknowledge = QtWidgets.QCheckBox('我已查看上述影响；仍将此资源应用到本文（问题继续保留）')
-        self.acknowledge.hide()
-        self.acknowledge.toggled.connect(self.update_action)
-        col.addWidget(self.acknowledge)
         self.note = QtWidgets.QLabel('仅改变当前文档，不设置新文档默认。确认后可以撤销；原文、字段和现有校正配置保留。')
         self.note.setWordWrap(True)
         col.addWidget(self.note)
@@ -242,11 +238,12 @@ class ResourceApplyDialog(QtWidgets.QDialog):
             from .mixed import build_markdown
             target_resolver = resolver
             target_flow, invalid = flow, ()
-            # Font previews compare against the authoritative embedded snapshot.
-            # An unavailable external copy must not prevent a manual replacement.
-            baseline_run = '' if self.is_font and Path(run).suffix == '.inkfont' else run
-            baseline = build_markdown(session, revision, clone_resolver(resolver), baseline_run, symbols,
-                                      page, style, flow, None)
+            baseline = None
+            if not automatic:
+                # A manually requested comparison uses the authoritative embedded snapshot.
+                baseline_run = '' if self.is_font and Path(run).suffix == '.inkfont' else run
+                baseline = build_markdown(session, revision, clone_resolver(resolver), baseline_run, symbols,
+                                          page, style, flow, None)
             if self.is_font:
                 progress('正在验证字体并检查本文…')
                 package = verified_font(Path(self.font), progress)
@@ -255,12 +252,15 @@ class ResourceApplyDialog(QtWidgets.QDialog):
                 if not exact_identity:
                     target_resolver, _ = font_resolver(package, resolver)
             else:
-                target_flow, invalid = template_replacement(flow, template, baseline['document'])
+                from ..document.markdown import parse_markdown
+                document = (baseline['document'] if baseline else
+                            parse_markdown(session, dialect=flow.source_dialect, field_blocks=flow.named_fields))
+                target_flow, invalid = template_replacement(flow, template, document)
             result = build_markdown(session, revision, target_resolver,
                                     self.font if self.is_font else run, '' if self.is_font else symbols,
                                     page, style, target_flow, None)
             return {**result, 'retained': len(target_resolver.selections),
-                    'baseline': baseline['snapshot'], 'target_flow': target_flow,
+                    'baseline': baseline['snapshot'] if baseline else None, 'target_flow': target_flow,
                     'invalid_bindings': invalid, 'previous_choices': tuple(resolver.selections.values()),
                     'old_template': flow.template, 'page_profile': page}
         self.job = Job(calculate)
@@ -280,6 +280,9 @@ class ResourceApplyDialog(QtWidgets.QDialog):
                 raise ValueError('检查期间文档或资源已经变化，请取消后重新检查。')
             self.result = result
             snapshot = result['snapshot']
+            if self.automatic:
+                self.accept()
+                return
             errors = sum(d.severity == 'error' for d in snapshot.diagnostics)
             warnings = sum(d.severity == 'warning' for d in snapshot.diagnostics)
             baseline = result['baseline']
@@ -295,6 +298,16 @@ class ResourceApplyDialog(QtWidgets.QDialog):
                 new_missing = [d for d in snapshot.diagnostics if d.code == 'asset-missing'
                                and (d.span.start, d.span.end) not in old_missing]
                 impact = f'冻结选样保留 {previous-len(changed)}/{previous} 处；需要重新选样 {len(changed)} 处；新增缺字 {len(new_missing)} 处。'
+                impact += f" 页数 {len(baseline.pages)} → {len(snapshot.pages)}。"
+                before = {f.occurrence_id: (page.index, f.line_index, f.logical_bounds)
+                          for page in baseline.pages for f in page.fragments if not f.repeated}
+                for page in snapshot.pages:
+                    moved = [f for f in page.fragments if not f.repeated and f.occurrence_id in before
+                             and before[f.occurrence_id] != (page.index, f.line_index, f.logical_bounds)]
+                    if moved:
+                        start = min(f.span.start for f in moved)
+                        end = max(f.span.end for f in moved)
+                        changes.append(('重排', f'{start}–{end}', f'第 {page.index + 1} 页 · {len(moved)} 处位置或尺寸变化'))
                 for choice in changed:
                     owner = by_id.get(choice.occurrence_id) or nodes[choice.occurrence_id.split(':math-rule:')[0]]
                     changes.append(('重新选样', f'{owner.span.start}–{owner.span.end}', choice.character))
@@ -322,8 +335,6 @@ class ResourceApplyDialog(QtWidgets.QDialog):
                 self.issues.addTopLevelItem(item)
             for warning in result['resolver'].usage_warnings():
                 self.issues.addTopLevelItem(QtWidgets.QTreeWidgetItem(['来源提醒', warning['character'], '；'.join(warning['reasons'])]))
-            self.requires_acknowledgement = bool(snapshot.diagnostics or changes or result['resolver'].usage_warnings())
-            self.acknowledge.setVisible(self.requires_acknowledgement)
             self.update_action()
         except (ValueError, OSError) as error:
             self.failed(str(error))
@@ -333,10 +344,13 @@ class ResourceApplyDialog(QtWidgets.QDialog):
             self.result = None
             self.summary.setText('未应用：' + error)
             self.update_action()
+            if self.automatic:
+                self.editor.status.setText('未换用资源：' + error)
+                self.editor.statusBar().showMessage('未换用资源：' + error, 10000)
+                self.reject()
 
     def update_action(self):
-        self.buttons.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(
-            self.result is not None and (not self.requires_acknowledgement or self.acknowledge.isChecked()))
+        self.buttons.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(self.result is not None)
 
     def locate(self):
         item = self.issues.currentItem()
@@ -345,7 +359,7 @@ class ResourceApplyDialog(QtWidgets.QDialog):
             self.editor.navigate_span(diagnostic.span)
 
     def accept(self):
-        if self.result is None or (self.requires_acknowledgement and not self.acknowledge.isChecked()):
+        if self.result is None:
             return
         try:
             if not self.unchanged():
@@ -376,3 +390,43 @@ class ResourceApplyDialog(QtWidgets.QDialog):
 class TemplateApplyDialog(ResourceApplyDialog):
     def __init__(self, editor, template, parent=None):
         super().__init__(editor, template=template, parent=parent)
+
+
+def apply_document_resource(editor, *, font=None, template=None, exact_identity=None, parent=None, applied=None):
+    previous = getattr(editor, 'pending_resource_change', None)
+    if previous is not None:
+        previous.reject()
+    # The inline toolbar is a direct picker. The library and dedicated picker
+    # show a trial layout before changing a document that contains text.
+    review = bool(font and not exact_identity and parent is not None and parent is not editor
+                  and editor.source_session.source.strip())
+    try:
+        dialog = ResourceApplyDialog(editor, font=font, template=template, exact_identity=exact_identity,
+                                     parent=parent if review else editor, automatic=not review)
+    except (OSError, ValueError) as error:
+        QtWidgets.QMessageBox.warning(parent or editor, '资源未能换用', str(error))
+        return
+    editor.pending_resource_change = dialog
+    host = editor.window()
+    status = host.statusBar() if isinstance(host, QtWidgets.QMainWindow) else editor.statusBar()
+    status.showMessage('正在检查所选字体…' if font else '正在检查所选模板…', 4000)
+    if parent and isinstance(parent.window(), QtWidgets.QDialog):
+        parent.window().finished.connect(dialog.reject)
+
+    def finished(result):
+        if editor.pending_resource_change is not dialog:
+            return
+        editor.pending_resource_change = None
+        if result == QtWidgets.QDialog.DialogCode.Accepted:
+            editor.template_content_panel.refresh()
+            count = len(dialog.result['invalid_bindings'])
+            status.showMessage(f'已换用模板，{count} 项字段对应需要核对。' if count else '已换用，可撤销。', 5000)
+            if applied:
+                applied()
+        elif dialog.result is None and dialog.summary.text().startswith('未应用'):
+            status.showMessage(dialog.summary.text(), 10000)
+        dialog.deleteLater()
+
+    dialog.finished.connect(finished)
+    if review:
+        dialog.open()

@@ -21,6 +21,7 @@ def _qt():
 def main(argv=None, *, create_only=False, workspace=None, database=None):
     QtCore, QtWidgets = _qt()
     from .generation_progress_ui import GenerationProgress
+    from .studio_style import DisclosureButton
     from .theme import set_tone
     from .ui_behavior import AdaptiveActions, compact_field
 
@@ -189,13 +190,18 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.target_selection_actions = AdaptiveActions((self.target_details_button, self.target_change))
             target_layout.addWidget(self.target_selection_actions)
 
-            self.options_toggle = QtWidgets.QToolButton()
+            options_header = QtWidgets.QHBoxLayout()
+            self.options_toggle = DisclosureButton("生成选项")
+            self.options_toggle.setProperty("inkRole", "compact")
             self.options_toggle.setObjectName("generation_options")
-            self.options_toggle.setCheckable(True)
-            self.options_toggle.setArrowType(QtCore.Qt.ArrowType.RightArrow)
-            self.options_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             self.options_toggle.setAccessibleName("生成选项")
-            layout.addWidget(self.options_toggle, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
+            options_header.addWidget(self.options_toggle)
+            self.options_summary = QtWidgets.QLabel()
+            self.options_summary.setProperty("inkRole", "hint")
+            self.options_summary.setWordWrap(True)
+            options_header.addWidget(self.options_summary, 1)
+            options_header.addStretch()
+            layout.addLayout(options_header)
             self.options_panel = QtWidgets.QWidget()
             generation_form = QtWidgets.QFormLayout(self.options_panel)
             generation_form.setRowWrapPolicy(QtWidgets.QFormLayout.RowWrapPolicy.WrapLongRows)
@@ -226,16 +232,15 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.candidate_default = DEFAULT_CANDIDATES
             self.candidate_limit = QtWidgets.QSpinBox()
             self.candidate_limit.setObjectName("generation_candidate_limit")
-            self.candidate_limit.setAccessibleName("每字成品上限")
+            self.candidate_limit.setAccessibleName("期望生成写法数量")
             self.candidate_limit.setRange(1, MAX_CANDIDATES)
-            self.candidate_limit.setSuffix(" 份")
+            self.candidate_limit.setSuffix(" 种")
             self.candidate_limit.setValue(self.preferred_candidate_limit())
             self.candidate_limit.setToolTip(
-                "优先保留作者原录和完整部件候选。实际份数取决于真实来源和完整检查；"
-                "增加上限会增加尝试次数、生成时间和包体。"
+                "尽量为每个字生成指定数量的写法。可用写法较少时，保留实际生成的数量。"
             )
 
-            generation_form.addRow("每字最多保留", compact_field(self.candidate_limit))
+            generation_form.addRow("期望生成写法数量", compact_field(self.candidate_limit))
             self.source_score = QtWidgets.QCheckBox("计算来源分")
             self.source_score.setObjectName("generation_source_score")
             self.source_score.setToolTip("按候选的笔迹来源计分。")
@@ -305,11 +310,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.result_actions.addWidget(self.failure_details)
             self.result_actions.addStretch()
             layout.addLayout(self.result_actions)
-            details = QtWidgets.QToolButton()
-            details.setText("运行记录")
-            details.setCheckable(True)
-            details.setArrowType(QtCore.Qt.ArrowType.RightArrow)
-            details.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            details = DisclosureButton("运行记录")
             layout.addWidget(details)
             self.log = QtWidgets.QPlainTextEdit()
             self.log.setReadOnly(True)
@@ -317,8 +318,6 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             layout.addWidget(self.log, 1)
             self.log.hide()
             details.toggled.connect(self.log.setVisible)
-            details.toggled.connect(lambda checked: details.setArrowType(
-                QtCore.Qt.ArrowType.DownArrow if checked else QtCore.Qt.ArrowType.RightArrow))
             layout.addStretch()
             self.generation_progress.connect(self.show_generation_progress)
             self.generation_preparation.connect(self.show_generation_preparation)
@@ -335,9 +334,8 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.refresh()
 
         def toggle_options(self, checked):
-            self.options_toggle.setArrowType(
-                QtCore.Qt.ArrowType.DownArrow if checked else QtCore.Qt.ArrowType.RightArrow)
             self.options_panel.setVisible(checked)
+            self.options_summary.setVisible(not checked)
 
         def use_capture_samples(self):
             self.manual_samples = False
@@ -541,7 +539,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.current_action.setEnabled(self.target_current_button.isEnabled())
             for widget in (self.writer, self.samples, self.browse, self.follow_samples, self.options_panel):
                 widget.setEnabled(not self.busy)
-            self.options_toggle.setText(f"生成选项 · {self.method.currentText()} · 每字最多 {self.candidate_limit.value()} 个字形")
+            self.options_summary.setText(f"{self.method.currentText()} · 每字期望 {self.candidate_limit.value()} 种写法")
             self.result_title.setText("本次结果" if current else "上次结果" if has_batch else "生成结果")
             self.inspect_button.setVisible(has_batch)
             self.failure_details.setVisible(has_batch and bool(self.generated_failures))
@@ -720,6 +718,10 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
                 counts = value.get("categories", {})
                 lines = [" · ".join(f"{label} {counts.get(code, 0)} 字" for code, label in
                          (("R","整字回放"),("P","纯部件"),("A","原录含单笔"),("M","混合"),("S","仅参考")))] if counts else []
+                interpolation = value.get("interpolation", {})
+                if interpolation.get("supplemented_characters"):
+                    lines.append(f"插值补写 {interpolation['supplemented_characters']} 字"
+                                 f" · 其中 {interpolation['filled_characters']} 字达到期望数量")
                 if "source_score" in scores:
                     lines.append(f"来源分 {scores['source_score']:.2f} · 整字回放 {scores['replayed_count']} 字")
                 if "diversity_score" in scores:

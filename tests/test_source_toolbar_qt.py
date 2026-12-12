@@ -78,6 +78,17 @@ wait(lambda: w.snapshot and w.canvas.isEnabled() and not w.worker)
 toolbar.refresh()
 assert any(chip.text()=="学生姓名" and chip.isVisible() for chip in toolbar.chips)
 assert w.menuBar().actions()[2].text()=="视图" and w.mode_picker.isVisible()
+assert w.mode_picker.parentWidget() is toolbar
+assert not any(b.text()=="大纲" for b in w.findChildren(QtWidgets.QToolButton))
+outline = next(a for menu in w.menuBar().findChildren(QtWidgets.QMenu) if menu.title()=="视图"
+               for a in menu.actions() if a.text()=="大纲")
+outline.trigger()
+app.processEvents()
+assert w.block_picker.isVisible()
+split = w.workspace_views.splitter
+split.moveSplitter(440, 1)
+app.processEvents()
+assert toolbar.align_buttons["center"].isVisible()
 index = source.index("123")
 w.navigate_span(SourceSpan(index+1,index+2))
 QtTest.QTest.mouseClick(toolbar.align_buttons["center"], QtCore.Qt.MouseButton.LeftButton)
@@ -85,27 +96,39 @@ assert "\\begin{paragraphalign}{center}\n123\n\\end{paragraphalign}" in w.source
 assert w.editor.textCursor().selectedText()=="123"
 QtTest.QTest.keyClick(w.editor, QtCore.Qt.Key.Key_Z, QtCore.Qt.KeyboardModifier.ControlModifier)
 assert w.source_session.source == source
+split.moveSplitter(210, 1)
+app.processEvents()
+toolbar.refresh()
+controls = [w.mode_picker, toolbar.fields, toolbar.paste]
+assert all(b.isVisible() and toolbar.rect().contains(b.geometry()) for b in controls)
+assert max(b.geometry().center().y() for b in controls)-min(b.geometry().center().y() for b in controls) <= 1
+if toolbar.align_menu.isVisible():
+    w.navigate_span(SourceSpan(index+1,index+2))
+    toolbar.align_menu.menu().actions()[1].trigger()
+    assert "\\begin{paragraphalign}{center}" in w.source_session.source
+    w.editor.undo()
+    assert w.source_session.source == source
 w.mode_picker.setCurrentIndex(w.mode_picker.findData("plain-text"))
 assert w.source_session.source == source and not toolbar.fields.isEnabled()
-assert not toolbar.align_buttons["center"].isEnabled()
+toolbar.refresh()
+assert toolbar.align_buttons["center"].isEnabled()
+assert "行首空格" in toolbar.align_buttons["center"].toolTip()
+assert not toolbar.more.isEnabled()
 w.mode_picker.setCurrentIndex(w.mode_picker.findData("markdown"))
 wait(lambda: w.canvas.isEnabled() and not w.worker and not w.timer.isActive())
 toolbar.refresh()
 regions=toolbar.preview_fields(0,w.canvas.page_rect(0))
 assert len(regions)==1 and regions[0][2]
-handled=[]
-def fill():
-    from inkstruct.editor.template_field_form import FieldFormDialog
-    modal=app.activeModalWidget()
-    assert isinstance(modal, FieldFormDialog)
-    item=modal.inputs["field_60d06071"]
-    assert item.hasFocus()
-    item.setPlainText("789")
-    handled.append(True)
-    modal.accept()
-QtCore.QTimer.singleShot(50,fill)
 QtTest.QTest.mouseDClick(w.canvas,QtCore.Qt.MouseButton.LeftButton,pos=regions[0][1].center().toPoint())
-assert handled and ":::field field_60d06071\n789\n:::" in w.source_session.source
+app.processEvents()
+from inkstruct.editor.template_field_form import FieldFormDialog
+form = toolbar.inline_field_form
+assert isinstance(form, FieldFormDialog) and app.activeModalWidget() is None
+item = form.inputs["field_60d06071"]
+assert item.hasFocus()
+item.setPlainText("789")
+form.accept()
+assert toolbar.inline_field_form is None and ":::field field_60d06071\n789\n:::" in w.source_session.source
 w.dirty=False
 w.close()
 app.processEvents()

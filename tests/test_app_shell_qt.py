@@ -29,7 +29,7 @@ snapshot=w.editor.snapshot;choices=w.editor.resolver.selection_records()
 identity=w.editor.source_session.identity_record();flow=w.editor.flow
 assert choices
 assert not w.tabs.tabBar().isVisible() and not w.menuBar().isVisible()
-assert list(w.navigation_buttons)==[0,1,3,6,5,2,4]
+assert list(w.navigation_buttons)==[0,1,3,6,5,2,4,7]
 for button in w.navigation_buttons.values():assert not button.icon().isNull() and button.accessibleName()
 assert w.settings_button.text()=='设置' and not w.settings_button.icon().isNull()
 from inkstruct.fonts import APP_VERSION
@@ -39,7 +39,8 @@ assert w.settings_button.parentWidget() is w.shell_sidebar
 assert not w.settings_button.isCheckable()
 assert any(a.text()=='关于 InkStruct' and a.shortcut().toString()=='F1' for a in w.shell_sidebar.actions())
 paste=w.editor.findChild(QtWidgets.QToolButton,'paste_source')
-assert paste.text()=='粘贴' and paste.toolButtonStyle()==QtCore.Qt.ToolButtonTextBesideIcon
+assert paste.accessibleName()=='粘贴' and not paste.icon().isNull()
+assert paste.toolButtonStyle()==QtCore.Qt.ToolButtonIconOnly
 templates=w.template_library
 assert '普通页面' in templates.summary.text() and templates.layouts.isHidden()
 assert '重复单页' in templates.layout_name.text()
@@ -51,22 +52,32 @@ assert templates.summary.text()=='资源不可读取 · 原记录保留' and tem
 assert not templates.use_button.isEnabled()
 templates.list.clear();templates.describe()
 # Both compact and normal windows keep navigation/settings outside scrollable module bodies.
-for width,height in ((1360,900),(1000,720)):
+assert w.shell_sidebar.width()==72
+for width,height in ((1440,900),(1280,720),(1000,720)):
  w.resize(width,height);app.processEvents()
  settings=w.settings_button.mapTo(w,QtCore.QPoint())
  library=w.navigation_buttons[2]
  assert settings.y()>library.mapTo(w,QtCore.QPoint(0,library.height())).y()
  assert w.tabs.mapTo(w,QtCore.QPoint()).y()==0
  for index,button in w.navigation_buttons.items():
-  QtTest.QTest.mouseClick(button,QtCore.Qt.LeftButton);app.processEvents()
+  if not button.isVisible():
+   assert w.studio_navigation.more.isVisible()
+   w.studio_navigation.extra[index].trigger()
+  else:
+   QtTest.QTest.mouseClick(button,QtCore.Qt.LeftButton)
+  app.processEvents()
+  if index==6 and w.drawing.paper_dialog.isVisible():
+   w.drawing.paper_dialog.findChild(QtWidgets.QDialogButtonBox).button(QtWidgets.QDialogButtonBox.Ok).click()
+   app.processEvents()
   assert w.tabs.currentIndex()==index and button.isChecked()
   assert sum(b.isChecked() for b in w.navigation_buttons.values())==1
   assert w.settings_button.mapTo(w,QtCore.QPoint())==settings
-  assert w.rect().contains(button.mapTo(w,button.rect().center()))
+  visible_button=button if button.isVisible() else w.studio_navigation.more
+  assert w.rect().contains(visible_button.mapTo(w,visible_button.rect().center()))
   assert w.rect().contains(w.settings_button.mapTo(w,w.settings_button.rect().center()))
  # Programmatic transitions and keyboard navigation must use the same selected state.
  w.tabs.setCurrentIndex(3);w.editor.editor.setFocus();app.processEvents()
- for key,index in ((QtCore.Qt.Key_1,0),(QtCore.Qt.Key_2,1),(QtCore.Qt.Key_3,3),(QtCore.Qt.Key_4,2),(QtCore.Qt.Key_5,4),(QtCore.Qt.Key_6,5)):
+ for key,index in ((QtCore.Qt.Key_1,0),(QtCore.Qt.Key_2,1),(QtCore.Qt.Key_3,3),(QtCore.Qt.Key_4,2),(QtCore.Qt.Key_5,4),(QtCore.Qt.Key_6,5),(QtCore.Qt.Key_7,6),(QtCore.Qt.Key_8,7)):
   QtTest.QTest.keyClick(w, key, QtCore.Qt.AltModifier);app.processEvents()
   assert w.tabs.currentIndex()==index and w.navigation_buttons[index].isChecked()
 from inkstruct.settings_pages import AboutPage

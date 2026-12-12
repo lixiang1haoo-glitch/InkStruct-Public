@@ -4,8 +4,9 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 
 class PlotTaskPreview(QtWidgets.QGraphicsView):
-    def __init__(self, page, parent=None):
+    def __init__(self, page, parent=None, *, highlight="#ce242e"):
         super().__init__(parent)
+        self.highlight = highlight
         self.setAccessibleName("本页笔画预览")
         self.setToolTip("拖动平移，滚轮缩放。")
         self.setMinimumHeight(235)
@@ -45,6 +46,15 @@ class PlotTaskPreview(QtWidgets.QGraphicsView):
     def pad_scene(self):
         size = self.mapToScene(self.viewport().rect()).boundingRect().size()
         self.setSceneRect(self.paper.adjusted(-size.width(), -size.height(), size.width(), size.height()))
+        self.update_selection_width()
+
+    def update_selection_width(self):
+        item, width, dot = self.strokes[self.selected]
+        if not dot:
+            pen = item.pen()
+            pen.setCosmetic(True)
+            pen.setWidthF(max(2., width * abs(self.transform().m11())))
+            item.setPen(pen)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -55,7 +65,7 @@ class PlotTaskPreview(QtWidgets.QGraphicsView):
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y() or event.pixelDelta().y()
-        old = self.transform().m11()
+        old = abs(self.transform().m11())
         zoom = min(120., max(.12, old * 1.2 ** (delta / 120.)))
         self.scale(zoom / old, zoom / old)
         self.pad_scene()
@@ -69,17 +79,15 @@ class PlotTaskPreview(QtWidgets.QGraphicsView):
                     range(min(old, index), max(old, index) + 1))
         for position in affected:
             item, width, dot = self.strokes[position]
-            color = QtGui.QColor("#ce242e" if position == index else "#161616" if position < index else "#a3a3a3")
+            color = QtGui.QColor(self.highlight if position == index else "#161616" if position < index else "#a3a3a3")
             pen = QtGui.QPen(QtCore.Qt.PenStyle.NoPen) if dot else QtGui.QPen(color, width)
             pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
-            if position == index and not dot:
-                pen.setCosmetic(True)
-                pen.setWidthF(2.0)
             item.setPen(pen)
             if dot:
                 item.setBrush(QtGui.QBrush(color))
             item.setZValue(3 if position == index else 1)
+        self.update_selection_width()
         if self.following:
             self.center_selected()
 

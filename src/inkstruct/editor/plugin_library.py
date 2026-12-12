@@ -16,6 +16,8 @@ STATUS = {
     "enable_pending": "等待启用",
     "disable_pending": "等待停用",
 }
+
+
 class ActivationSwitch(QtWidgets.QCheckBox):
     """A switch with Qt's native checked state, focus and keyboard behavior."""
 
@@ -35,9 +37,7 @@ class ActivationSwitch(QtWidgets.QCheckBox):
         muted = palette.color(QtGui.QPalette.ColorRole.Mid)
         is_on = self.isChecked()
         fill = highlight if is_on else muted
-        knob = QtGui.QColor("#ffffff")
-        if is_on and fill.lightness() > 155:
-            knob = QtGui.QColor("#19242f")
+        knob = palette.button().color()
         if not self.isEnabled():
             fill = palette.color(QtGui.QPalette.ColorGroup.Disabled, QtGui.QPalette.ColorRole.Mid)
             knob = palette.color(QtGui.QPalette.ColorGroup.Disabled, QtGui.QPalette.ColorRole.ButtonText)
@@ -72,6 +72,7 @@ class PluginLibrary(QtWidgets.QWidget):
 
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(12)
         root.addWidget(self.label("插件库", role="title"))
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.setObjectName("plugin_library_tabs")
@@ -81,7 +82,7 @@ class PluginLibrary(QtWidgets.QWidget):
         column = QtWidgets.QVBoxLayout(local)
         column.setContentsMargins(4, 8, 4, 4)
         heading = QtWidgets.QHBoxLayout()
-        scope = self.label("当前工作区")
+        scope = self.label("当前工作区", role="sectionTitle")
         scope.setToolTip(str(workspace))
         heading.addWidget(scope)
         heading.addStretch(1)
@@ -98,7 +99,9 @@ class PluginLibrary(QtWidgets.QWidget):
         rail = QtWidgets.QWidget()
         list_column = QtWidgets.QVBoxLayout(rail)
         list_column.setContentsMargins(0, 0, 0, 0)
+        list_column.setSpacing(8)
         self.search = QtWidgets.QLineEdit()
+        self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("搜索名称、开发者或标识")
         self.search.setAccessibleName("搜索插件")
         list_column.addWidget(self.search)
@@ -122,7 +125,8 @@ class PluginLibrary(QtWidgets.QWidget):
         scroll.setWidgetResizable(True)
         detail = QtWidgets.QWidget()
         body = QtWidgets.QVBoxLayout(detail)
-        body.setContentsMargins(12, 4, 6, 8)
+        body.setContentsMargins(16, 4, 8, 8)
+        body.setSpacing(12)
         summary = QtWidgets.QHBoxLayout()
         summary.setSpacing(10)
         self.detail_icon = QtWidgets.QLabel()
@@ -131,8 +135,8 @@ class PluginLibrary(QtWidgets.QWidget):
         summary.addWidget(self.detail_icon, 0, QtCore.Qt.AlignmentFlag.AlignTop)
         titles = QtWidgets.QVBoxLayout()
         titles.setSpacing(2)
-        self.name = self.label(role="sectionTitle")
-        self.state = self.label()
+        self.name = self.label(role="panelTitle")
+        self.state = self.label(role="hint")
         titles.addWidget(self.name)
         titles.addWidget(self.state)
         summary.addLayout(titles, 1)
@@ -148,7 +152,10 @@ class PluginLibrary(QtWidgets.QWidget):
         body.addLayout(summary)
         self.description = self.label()
         body.addWidget(self.description)
+        self.usage = self.label()
+        body.addWidget(self.usage)
         self.remove_button = QtWidgets.QPushButton("移除…")
+        self.remove_button.setProperty("inkRole", "danger")
         self.remove_button.setObjectName("plugin_remove")
         self.remove_button.clicked.connect(self.remove_selected)
         actions = QtWidgets.QHBoxLayout()
@@ -161,7 +168,7 @@ class PluginLibrary(QtWidgets.QWidget):
             actions.addWidget(button)
         actions.addStretch(1)
         body.addLayout(actions)
-        self.metadata = self.label()
+        self.metadata = self.label(role="hint")
         self.metadata.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         body.addWidget(self.metadata)
         self.permissions_title = self.label("权限", role="sectionTitle")
@@ -281,6 +288,8 @@ class PluginLibrary(QtWidgets.QWidget):
         self.run_button.hide()
         self.permissions_title.hide()
         self.permissions.hide()
+        self.usage.clear()
+        self.usage.hide()
         self.metadata.clear()
         self.state.clear()
         if item is None:
@@ -325,30 +334,40 @@ class PluginLibrary(QtWidgets.QWidget):
         compatible = f"{plugin.minimum} 起"
         if plugin.maximum:
             compatible += f"，低于 {plugin.maximum}"
-        metadata = [
+        self.metadata.setText("\n".join([
             f"开发者  {plugin.author or '未提供'}",
             f"插件版本  {plugin.version or '未提供'}",
             f"适用版本  {compatible}",
             f"插件标识  {plugin.plugin_id}",
-        ]
-        for command in plugin.commands:
-            locations = []
-            for placement in command["placements"]:
-                pos = placement["position"]
-                if placement["surface"] == "drawing.file":
-                    locations.append("绘图 → 文件")
-                    continue
-                locations.append({"before": "「开始书写」左侧", "after": "「开始书写」右侧",
-                                  "within": "「更多」菜单"}[pos])
-            where = "或".join(dict.fromkeys(locations))
-            if command["placements"][0]["surface"].startswith("plotter."):
-                where = f"写字机面板 · {where}"
-            metadata.append(f"使用入口  {where} · {command['label']}")
-        self.metadata.setText("\n".join(metadata))
+        ]))
+        if plugin.commands and status != "unavailable":
+            self.usage.setText("\n".join(self.command_hint(command, status) for command in plugin.commands))
+            self.usage.show()
         self.permissions.setText("\n".join(text for permission, text in PERMISSION_TEXT.items()
                                            if permission in plugin.permissions))
         self.permissions_title.show()
         self.permissions.show()
+
+    @staticmethod
+    def command_hint(command, status):
+        label = command["label"]
+        placements = command["placements"]
+        plotter = placements[0]["surface"].startswith("plotter.")
+        if plotter:
+            locations = [{"before": "「开始书写」左侧", "after": "「开始书写」右侧",
+                          "within": "「更多」菜单"}[p["position"]] for p in placements]
+            # The panel moves direct actions into More when the available width changes.
+            locations.append("「更多」菜单")
+            where = "写字机面板的" + "或".join(dict.fromkeys(locations))
+        else:
+            where = "绘图 → 文件"
+        if status == "disabled":
+            return f"启用后可在{where}使用「{label}」。"
+        if status == "enable_pending":
+            return f"本页作业结束后，可在{where}使用「{label}」。"
+        if status == "disable_pending":
+            return f"本页作业结束后将移除「{label}」入口。"
+        return f"使用入口  {where} → {label}" + ("（页面就绪后）" if plotter else "")
 
     def feedback(self, text):
         self.notice.setText(text)

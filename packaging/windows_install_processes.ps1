@@ -6,14 +6,40 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # The installer calls this only for the selected directory. Never close another
-# copy of InkStruct or its client. Exit bits are app=1, MCP=2, other tool=4.
+# copy of InkStruct or its client. Exit bits are app=1, MCP=2, manual close=4.
+function Find-InkStructLocks {
+    # CIM may be unavailable in a restricted desktop session. Local process
+    # handles can confirm the executable path, but not the MCP command line.
+    # Require manual closure for every match and fail closed on unreadable paths.
+    foreach ($name in 'InkStruct', 'InkStructTool') {
+        foreach ($process in [Diagnostics.Process]::GetProcessesByName($name)) {
+            try {
+                if ($process.HasExited) { continue }
+                $path = $process.MainModule.FileName
+                if (-not $path) { throw "Cannot identify process $($process.Id)" }
+                if ([StringComparer]::OrdinalIgnoreCase.Equals(
+                    $path, [IO.Path]::Combine($targetRoot, "$name.exe"))) {
+                    [pscustomobject]@{ Id = $process.Id; Kind = 4; Path = $path }
+                }
+            } finally {
+                $process.Dispose()
+            }
+        }
+    }
+}
+
 function Find-InkStructProcesses {
-    Get-CimInstance Win32_Process -OperationTimeoutSec 8 -Filter "Name = 'InkStruct.exe' OR Name = 'InkStructTool.exe'" |
-        Where-Object {
-            $_.ExecutablePath -and [StringComparer]::OrdinalIgnoreCase.Equals(
-                $_.ExecutablePath, [IO.Path]::Combine($targetRoot, $_.Name))
-        } |
+    try {
+        $instances = @(Get-CimInstance Win32_Process -OperationTimeoutSec 8 -Filter "Name = 'InkStruct.exe' OR Name = 'InkStructTool.exe'")
+    } catch {
+        Find-InkStructLocks
+        return
+    }
+    $instances |
         ForEach-Object {
+            if (-not $_.ExecutablePath) { throw "Cannot identify process $($_.ProcessId)" }
+            if (-not [StringComparer]::OrdinalIgnoreCase.Equals(
+                $_.ExecutablePath, [IO.Path]::Combine($targetRoot, $_.Name))) { return }
             $kind = if ($_.Name -eq 'InkStruct.exe') {
                 1
             } elseif ($_.CommandLine -match '(?:\s|^)"?--inkstruct-mcp"?(?:\s|$)') {

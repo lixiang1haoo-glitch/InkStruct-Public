@@ -226,21 +226,33 @@ svg = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 30">'
        b'<path d="M 10,10 H 30" stroke="#24354b" stroke-width="4"/>'
        b'<path d="M 40,10 H 60" stroke="#111827" stroke-width="4"/>'
        b'<path d="M 70,10 H 80" stroke="#dc2626" stroke-width="4"/></svg>')
-for pane in (library.ink_preview, library.character_preview):
-    pane.set_preview(svg)
+pane = library.ink_preview
+pane.set_preview(svg)
+sample = library.characters.preview
+sample.resize(200, 200)
+stroke = ((30, 80, 225, 80),)
+sample.set_ink(stroke)
 for mode in ("light", "dark", "light"):
     use_platform_theme(app, windows11_accents=True, mode=mode)
     app.processEvents()
-    for pane in (library.ink_preview, library.character_preview):
-        assert pane.preview_svg == svg
-        image = QtGui.QImage(90, 30, QtGui.QImage.Format_RGB32)
-        painter = QtGui.QPainter(image)
-        pane.renderer().render(painter)
-        painter.end()
-        paper, ink, formula, missing = [image.pixelColor(x, y) for x, y in ((2, 2), (20, 10), (50, 10), (75, 10))]
-        assert (paper.lightness() < 128) == (mode == "dark")
-        assert (ink.lightness() > 128) == (formula.lightness() > 128) == (mode == "dark")
-        assert missing.red() > missing.green()
+    assert pane.preview_svg == svg
+    image = QtGui.QImage(90, 30, QtGui.QImage.Format_RGB32)
+    painter = QtGui.QPainter(image)
+    pane.renderer().render(painter)
+    painter.end()
+    paper, ink, formula, missing = [image.pixelColor(x, y) for x, y in ((2, 2), (20, 10), (50, 10), (75, 10))]
+    assert (paper.lightness() < 128) == (mode == "dark")
+    assert (ink.lightness() > 128) == (formula.lightness() > 128) == (mode == "dark")
+    assert missing.red() > missing.green()
+    assert sample.ink == stroke
+    image = sample.grab().toImage()
+    dpr = image.devicePixelRatio()
+    size = min(sample.width(), sample.height()) - 2
+    x = sample.width() / 2 - size * .18
+    y = sample.height() / 2 + size * (80 / 255 - .5)
+    paper, line = (image.pixelColor(round(x*dpr), round((y+dy)*dpr)) for dy in (-15, 0))
+    assert (line.lightness() > paper.lightness()) == (mode == "dark")
+    assert abs(line.lightness() - paper.lightness()) > 80, (mode, image.size(), paper.name(), line.name())
 library.close()
 """
     result = subprocess.run(
@@ -319,6 +331,7 @@ QtCore.QSettings.setDefaultFormat(QtCore.QSettings.Format.IniFormat)
 QtCore.QSettings.setPath(QtCore.QSettings.Format.IniFormat, QtCore.QSettings.Scope.UserScope, sys.argv[1])
 settings = GlobalDefaultsStore.make_settings()
 settings.setValue(THEME_KEY, "invalid")
+settings.setValue("appearance_layout_v1", "classic")
 assert theme_preference(settings) == "system"
 window = InkStructWindow(workspace=Path(sys.argv[1]) / "workspace")
 editor = window.editor
@@ -328,6 +341,9 @@ dialog = SettingsDialog(editor, window.collector, window, category="appearance")
 page = dialog.pages["appearance"]
 assert page.theme.currentData() == "system"
 assert dialog.scope == 'app' and dialog.copy_button.isHidden()
+assert not dialog.findChild(QtWidgets.QComboBox, "workspace_layout")
+assert dialog.property("studioSurface")
+light_style = dialog.styleSheet()
 page.theme.setCurrentIndex(page.theme.findData("dark"))
 dialog.confirm_discard=lambda:True
 dialog.reject()
@@ -347,6 +363,8 @@ assert not settings.contains(GlobalDefaultsStore.KEY)
 dialog = SettingsDialog(editor, window.collector, window, category="appearance")
 page = dialog.pages["appearance"]
 assert page.theme.currentData() == "dark"
+assert dialog.styleSheet() != light_style
+assert settings.value("appearance_layout_v1") == "classic"
 dialog.reset_current()
 assert page.theme.currentData() == "system"
 dialog.accept()

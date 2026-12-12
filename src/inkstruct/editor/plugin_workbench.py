@@ -156,8 +156,10 @@ class PluginWorkbench(QtCore.QObject):
     def token(self, hook):
         if hook.startswith("plotter."):
             panel = self.library.panel
-            return (id(panel.job), panel.connection_id, panel.profile, panel.motion_feed, panel.done,
-                    panel.pen_raised, panel.current_page_ready())
+            return (id(panel.job), id(panel.paper_page), id(panel.snapshot), panel.page_list.currentRow(),
+                    panel.page_orientation, panel.registration, panel.connection_id, panel.profile,
+                    panel.motion_feed, panel.done, panel.uncertain, panel.pen_raised,
+                    panel.current_page_ready(), panel.plugin_commands.generation)
         return (self.editor.source_session.document_id, self.editor.revision, self.editor.flow,
                 self.editor.page_picker.value() if hook == "layout.decorate" else None,
                 id(self.editor.snapshot) if hook == "layout.decorate" else None)
@@ -280,7 +282,7 @@ class PluginWorkbench(QtCore.QObject):
                 reason, _ = panel.write_blocker(retained, panel.candidate is not None, panel.current_page_ready())
                 if reason or panel.outdated_progress:
                     raise ValueError(reason or "本页有旧版续写记录，请先在写字机面板核对。")
-                panel.start_writing(manual_start=start - 1)
+                panel.start_writing(manual_start=start - 1, proposal_blocker=current)
             return
         checked(output, optional=("feed_mm_min", "z_feed_mm_min"))
         xy = output.get("feed_mm_min", payload["feed_mm_min"])

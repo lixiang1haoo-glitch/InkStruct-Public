@@ -47,11 +47,21 @@ class DirectionButton(QtWidgets.QToolButton):
         ]))
 
 
+class DockFeedPicker(QtWidgets.QComboBox):
+    """The dock keeps the speed annotation in its caption and in the popup."""
+
+    def initStyleOption(self, option):
+        super().initStyleOption(option)
+        if self.currentData() is not None:
+            option.currentText = f"{self.currentData()} mm/min"
+
+
 class PositionNudge(QtWidgets.QWidget):
     moved = QtCore.Signal(float, float)
     feed_changed = QtCore.Signal(int)
 
-    def __init__(self, title, *, unit, minimum, maximum, step=1., decimals=3, plotter=False, z_feed=None):
+    def __init__(self, title, *, unit, minimum, maximum, step=1., decimals=3, plotter=False, z_feed=None,
+                 dock=False):
         super().__init__()
         self.setObjectName("position_nudge")
         self.setAccessibleName(title)
@@ -61,7 +71,8 @@ class PositionNudge(QtWidgets.QWidget):
         group.setContentsMargins(0, 0, 0, 0)
         group.setSpacing(4)
         group.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-        group.addWidget(QtWidgets.QLabel(title))
+        if not dock:
+            group.addWidget(QtWidgets.QLabel(title))
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(12)
         group.addLayout(row)
@@ -86,17 +97,26 @@ class PositionNudge(QtWidgets.QWidget):
         settings = QtWidgets.QVBoxLayout()
         settings.setSpacing(4)
         settings.addStretch()
+        self.speed_title = None
         if plotter:
             self.step = QtWidgets.QComboBox()
             for value in STEP_PRESETS:
                 self.step.addItem(f"{value:g} mm", value)
             self.step.setCurrentIndex(STEP_PRESETS.index(step))
-            self.feed = QtWidgets.QComboBox()
+            self.feed = DockFeedPicker() if dock else QtWidgets.QComboBox()
             self.feed.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
             self.feed_key = None
             self.feed.currentIndexChanged.connect(self.choose_feed)
             self.feed.setToolTip("保存到当前设备，点动、空走和书写共用此速度。")
-            if z_feed is None:
+            if dock:
+                # A device's maximum-speed label must not widen the manual-control viewport.
+                self.add_setting(settings, "点动步长", self.step)
+                self.speed_title = self.setting_label("XY 运动速度", self.feed)
+                group.addWidget(self.speed_title)
+                group.addWidget(self.feed)
+                for control in (self.step, self.feed):
+                    control.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+            elif z_feed is None:
                 self.add_setting(settings, "点动步长", self.step)
                 self.add_setting(settings, "运动速度", self.feed)
             else:
@@ -119,8 +139,9 @@ class PositionNudge(QtWidgets.QWidget):
             self.add_setting(settings, "步长", self.step)
             self.step.setAccessibleName(title + "步长")
         settings.addStretch()
-        row.addLayout(settings)
-        row.addStretch()
+        row.addLayout(settings, 1 if dock else 0)
+        if z_feed is None and not dock:
+            row.addStretch()
 
     @staticmethod
     def setting_label(title, control):
@@ -162,6 +183,9 @@ class PositionNudge(QtWidgets.QWidget):
                 if maximum is not None:
                     self.feed.addItem(f"{maximum} mm/min（设备最高）", maximum)
             self.feed.setCurrentIndex(self.feed.findData(feed))
+            if self.speed_title is not None:
+                annotation = " · 设备最高" if feed == maximum else " · 当前值" if feed not in FEED_PRESETS else ""
+                self.speed_title.setText("XY 运动速度" + annotation)
 
     def choose_feed(self, index):
         if index < 0 or self.feed_key is None:

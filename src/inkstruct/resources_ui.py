@@ -16,7 +16,7 @@ class FontPicker(QtWidgets.QDialog):
         self.path = None
         self.cancelled = False
         col = QtWidgets.QVBoxLayout(self)
-        col.addWidget(QtWidgets.QLabel('只选择资源；新文档默认需在设置中应用，本文更换需另行确认影响。'))
+        col.addWidget(QtWidgets.QLabel('选择的字体用于新建文档。' if default else '选择字体后应用到当前文档，可撤销。'))
         self.browser = FontLibrary(workspace_for(parent) / 'fonts')
         self.browser.create_button.hide()
         self.browser.more_button.hide()
@@ -24,7 +24,7 @@ class FontPicker(QtWidgets.QDialog):
         self.browser.archive_action.setShortcut(QtGui.QKeySequence())
         self.browser.findChild(QtWidgets.QToolButton, "resource_remove").hide()
         for button in self.browser.selection_buttons:
-            if button.text() != '用于当前文档…':
+            if button is not self.browser.use_button:
                 button.setVisible(False)
             else:
                 button.setText('选择此字体')
@@ -75,8 +75,7 @@ def open_management(editor, category='templates'):
     else:
         resources = FontLibrary(workspace_for(editor) / 'fonts')
         def apply_font(path):
-            if use_document_font(editor, path, dialog):
-                dialog.accept()
+            use_document_font(editor, path, dialog, applied=dialog.accept)
 
         resources.use_requested.connect(apply_font)
     col.addWidget(resources)
@@ -87,9 +86,6 @@ def open_management(editor, category='templates'):
     dialog.deleteLater()
 
 
-def use_document_font(editor, path, parent=None):
-    from .editor.resource_apply import ResourceApplyDialog
-    dialog = ResourceApplyDialog(editor, font=path, parent=parent)
-    result = dialog.exec()
-    dialog.deleteLater()
-    return result == QtWidgets.QDialog.Accepted
+def use_document_font(editor, path, parent=None, *, applied=None):
+    from .editor.resource_apply import apply_document_resource
+    apply_document_resource(editor, font=path, parent=parent, applied=applied)

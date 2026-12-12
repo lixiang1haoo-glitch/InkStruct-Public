@@ -38,11 +38,17 @@ app.processEvents()
 f = w.centralWidget()
 count = f.candidate_limit
 assert f.options_panel.isHidden() and f.source_panel.isHidden()
+assert f.options_toggle.text() == '生成选项' and f.options_summary.isVisible()
+assert not f.options_toggle.isChecked() and not f.options_toggle.icon().isNull()
 f.options_toggle.click()
+assert f.options_summary.isHidden() and f.options_toggle.isChecked() and f.options_panel.isVisible()
 f.sample_details.click()
 app.processEvents()
 assert count.minimum() == 1 and count.maximum() == MAX_CANDIDATES == 64
 assert count.objectName() == 'generation_candidate_limit'
+assert count.accessibleName() == '期望生成写法数量'
+assert any(label.text() == '期望生成写法数量' and label.isVisible()
+           for label in f.findChildren(QtWidgets.QLabel))
 assert count.sizeHint().width() <= count.width() < 150
 assert not f.method.isHidden() and f.parallelism.width() < 300
 assert f.writer.width() <= 340 and f.samples.width() > f.writer.width()
@@ -59,7 +65,18 @@ assert all(field.mapTo(f, QtCore.QPoint(0, field.height())).y() <= f.parallelism
 w.resize(1220, 820)
 app.processEvents()
 if sys.argv[2] == 'restore':
-    assert count.value() == 8 and '每字最多 8 个字形' in f.options_toggle.text()
+    assert count.value() == 8 and '每字期望 8 种写法' in f.options_summary.text()
+    count.setFocus()
+    count.lineEdit().selectAll()
+    QtTest.QTest.keyClicks(count.lineEdit(), '4')
+    QtTest.QTest.keyClick(count, QtCore.Qt.Key_Tab)
+    QtTest.QTest.mouseClick(f.options_toggle, QtCore.Qt.LeftButton)
+    app.processEvents()
+    assert f.options_panel.isHidden() and f.options_summary.isVisible()
+    assert '每字期望 4 种写法' in f.options_summary.text()
+    f.candidate_preferences.sync()
+elif sys.argv[2] == 'restore_four':
+    assert count.value() == 4 and '每字期望 4 种写法' in f.options_summary.text()
 elif sys.argv[2] == 'invalid':
     assert count.value() == DEFAULT_CANDIDATES == 4
 else:
@@ -72,7 +89,7 @@ else:
     QtTest.QTest.keyClicks(count.lineEdit(), '8')
     QtTest.QTest.keyClick(count, QtCore.Qt.Key_Tab)
     app.processEvents()
-    assert count.value() == 8 and '每字最多 8 个字形' in f.options_toggle.text()
+    assert count.value() == 8 and '每字期望 8 种写法' in f.options_summary.text()
     f.busy = True
     f.refresh()
     assert not count.isEnabled() and count.value() == 8
@@ -90,6 +107,7 @@ else:
     pending.pop()()
     assert calls[-1][1]['candidate_limit'] == 8 and calls[-1][1]['same_character'] is True
     f.method.setCurrentIndex(1)
+    assert '严格判定' in f.options_summary.text() and f.options_summary.isHidden()
     f.do_generate()
     pending.pop()()
     assert calls[-1][0][3] == 'v638-strict' and calls[-1][1]['same_character'] is True
@@ -108,7 +126,7 @@ QtCore.QThreadPool.globalInstance().waitForDone()
 
 
 def test_candidate_count_input_preferences_method_lock_and_dispatch(tmp_path):
-    for stage in ("write", "restore", "invalid"):
+    for stage in ("write", "restore", "restore_four", "invalid"):
         result = subprocess.run(
             [sys.executable, "-B", "-X", "utf8", "-c", PROGRAM, str(tmp_path), stage],
             env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},

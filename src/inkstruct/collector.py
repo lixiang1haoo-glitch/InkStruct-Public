@@ -157,7 +157,11 @@ def main(argv: list[str] | None = None, *, create_only=False, workspace=None, da
             if self.stroke_reference is None:
                 return
             item = self.task.current_item() if self.task else None
-            self.stroke_reference.set_character(item.character if item else None)
+            self.stroke_reference.set_state(
+                item.character if item else None,
+                len(self.canvas.trajectory.strokes),
+                self.canvas.pen_down,
+            )
 
         def _stroke_check(self) -> StrokeCountCheck | None:
             item = self.task.current_item() if self.task else None
@@ -363,7 +367,7 @@ def main(argv: list[str] | None = None, *, create_only=False, workspace=None, da
     window = CollectorWindow()
     window.show()
     if smoke_test:
-        window.single_widget.stroke_reference.set_character("永")
+        window.single_widget.stroke_reference.set_state("永", 0, False)
 
         def finish_smoke_test() -> None:
             screenshot = next(

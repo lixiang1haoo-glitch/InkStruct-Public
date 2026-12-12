@@ -95,7 +95,14 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         before = len(controller.commands)
         assert w.nudge.isVisible() and not w.trial_button.isVisible()
         assert not w.nudge.buttons[(0, 1)].isEnabled() and not w.lower_pen.isEnabled()
-        assert not w.z_step.isEnabled() and w.z_feed.isEnabled() != startup_moves
+        def check_xy_controls():
+            assert not w.z_step.isEnabled() and not w.z_feed.isEnabled()
+            assert all(not b.isVisible() for b in (
+                w.z_step, w.z_feed, w.z_up, w.z_down, w.raise_pen, w.lower_pen))
+            assert w.stop.isVisible()
+            if not panel.startup_pending:
+                assert "试动前请确认笔尖已离纸" in w.instructions.text()
+        check_xy_controls()
         assert w.guidance.target is (w.advance if startup_moves else w.nudge.buttons[(1, 0)])
         assert w.advance.isEnabled() == startup_moves
         def act(button):
@@ -108,8 +115,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
             assert not w.z_up.isEnabled()
             act(w.advance)
             assert set(controller.commands[before:]) <= {b"?"}
-            assert w.z_feed.isEnabled()
-            w.z_feed.setValue(10000)
+            check_xy_controls()
         act(w.nudge.buttons[(1, 0)])
         assert w.guidance.target is w.advance
         assert controller.commands[before:].count(b"$J=G91 G21 X1 F60\n") == 1
@@ -117,6 +123,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         if corexy:
             assert panel.needs_control_probe and panel.setup_profile.control_evidence is None
         act(w.advance)
+        check_xy_controls()
         act(w.nudge.buttons[(0, 1)])
         assert not panel.needs_control_probe
         if corexy:
@@ -127,9 +134,13 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
         assert not w.advance.isEnabled()
         act(w.nudge.buttons[(0, 1)])
         assert controller.position[1] == origin[1]
-        assert not w.z_step.isEnabled() and w.z_feed.isEnabled()
+        check_xy_controls()
         act(w.advance)
         assert w.z_step.isEnabled() and w.z_feed.isEnabled() and not w.z_down.isEnabled()
+        assert all(b.isVisible() for b in (w.z_step, w.z_feed, w.z_up, w.stop))
+        assert all(not b.isVisible() for b in (w.z_down, w.raise_pen, w.lower_pen))
+        if startup_moves:
+            w.z_feed.setValue(10000)
         assert w.z_feed.speed() == (10000 if startup_moves else None)
         assert w.guidance.target is w.z_up
         assert w.z_step.currentData() == .1
@@ -149,6 +160,7 @@ def test_guided_initialization_and_exclusive_axis_trial(tmp_path, startup_moves,
             assert prefix + command in controller.commands[before_z:]
         act(w.advance)
         assert "2 / 4" in w.heading.text()
+        assert all(b.isVisible() for b in (w.z_step, w.z_feed, w.z_up, w.z_down, w.raise_pen, w.lower_pen, w.stop))
         assert w.z_step.currentData() == step
         w.z_step.setCurrentIndex(w.z_step.findData(.1))
         act(w.remember_up)
@@ -437,6 +449,9 @@ def test_stepper_hold_qt_controls(tmp_path, monkeypatch, route):
 
     try:
         click(manager.link)
+        assert manager.datum_register.text() == "开始初始化…"
+        assert manager.datum_register.property("inkRole") == "primary"
+        assert not manager.adjust_height.isVisible() and not manager.check_directions.isVisible()
         assert writes() == []
         if route == "close":
             before = serial.commands.copy()

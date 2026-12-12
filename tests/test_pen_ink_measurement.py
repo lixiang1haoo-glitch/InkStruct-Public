@@ -87,10 +87,13 @@ def exercise(root, *, demo=False):
         with patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(source), "")):
             library.import_button.click()
         assert library.selected().name == "笔墨测量" and not library.toggle.isChecked()
-        assert "绘图 → 文件" in library.metadata.text() and not commands()
+        assert library.usage.isVisible() and "启用后可在绘图 → 文件" in library.usage.text()
+        assert "绘图 → 文件" not in library.metadata.text() and not commands()
         library.toggle.click()
-        assert len(commands()) == 1
+        assert "使用入口  绘图 → 文件 → 笔墨测量" in library.usage.text() and len(commands()) == 1
+        assert not any(a.text() == "笔墨测量…" for a in window.editor.machine_panel.plugin_commands.menu.actions())
         window.navigation_buttons[6].click()
+        window.drawing.paper_dialog.findChild(QtWidgets.QDialogButtonBox).button(QtWidgets.QDialogButtonBox.Ok).click()
         results = []
 
         def inspect():

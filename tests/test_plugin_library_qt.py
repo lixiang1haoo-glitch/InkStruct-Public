@@ -8,6 +8,29 @@ import sys
 import pytest
 
 
+def test_missing_bundle_and_start_permission_do_not_mount_commands(tmp_path, monkeypatch):
+    import json
+    from inkstruct.editor import plugin_catalog as catalog
+
+    bundled = catalog.BUNDLED
+    monkeypatch.setattr(catalog, "BUNDLED", tmp_path / "missing")
+    library = catalog.PluginCatalog(tmp_path)
+    assert library.active() == ()
+    entry, = library.entries.values()
+    assert entry.name and "无法读取内置插件" in entry.reason
+
+    def read(name):
+        data = (bundled / name).read_bytes()
+        if name == "resume.ui.json":
+            ui = json.loads(data)
+            ui["permissions"].remove("plotter.start_at.propose")
+            return json.dumps(ui).encode()
+        return data
+
+    with pytest.raises(ValueError, match="起笔提案权限"):
+        catalog.read_declaration(read)
+
+
 def test_plugin_icon_filename_and_dimensions_are_bounded():
     from inkstruct.editor.plugin_catalog import BUNDLED, PNG_HEADER, read_icon
 
@@ -89,6 +112,9 @@ def exercise(folder):
         assert command("resume") and command("legacy")
         assert panel.plugin_commands.menu.isEmpty()
         assert library.name.text() == "断墨续写"
+        assert "使用入口" in library.usage.text() and "使用入口" not in library.metadata.text()
+        assert "「开始书写」右侧" in library.usage.text() and "「更多」" in library.usage.text()
+        assert library.description.y() < library.usage.y() < library.metadata.y()
         assert "InkStruct" in library.metadata.text() and "查看本页的笔画" in library.permissions.text()
         assert library.toggle.isChecked() and "断墨续写" in library.toggle.accessibleName()
         custom = library.rows.item(0).icon().pixmap(26, 26).toImage()
@@ -100,6 +126,7 @@ def exercise(folder):
         QtTest.QTest.keyClick(library.toggle, QtCore.Qt.Key.Key_Space)
         assert not library.toggle.isChecked()
         assert not command("resume")
+        assert library.usage.text().startswith("启用后可在")
         assert [x.plugin_id for x in PluginCatalog(workspace).active()] == ["org.example.legacy"]
 
         with patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(imported), "")):
@@ -116,10 +143,12 @@ def exercise(folder):
 
         library.filter_box.setCurrentIndex(library.filter_box.findData("unavailable"))
         assert library.rows.count() == 1 and "无法读取插件包" in library.description.text()
+        assert not library.usage.isVisible() and not library.usage.text()
         library.filter_box.setCurrentIndex(library.filter_box.findData("disabled"))
         assert library.rows.count() == 1 and library.name.text() == "断墨续写"
         library.search.setText("不存在的搜索项")
         assert library.rows.count() == 0 and not library.toggle.isVisible()
+        assert not library.usage.isVisible()
         library.search.clear()
         window.tabs.setCurrentIndex(3)
         window.navigation_buttons[7].setFocus()

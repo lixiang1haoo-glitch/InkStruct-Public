@@ -41,6 +41,10 @@ def invoke(plugin, hook, payload, options, *, cancelled=lambda: False, seed=None
     if cancelled():
         raise InterruptedError("已取消插件调用。")
     allow = {"SYSTEMROOT", "WINDIR", "TEMP", "TMP"}
+    if sys.platform == "win32":
+        # platform.machine() falls back to these two fields when WMI is
+        # unavailable. Wasmtime needs the architecture to load its DLL.
+        allow.update({"PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"})
     if not getattr(sys, "frozen", False):
         allow.add("PYTHONPATH")
     env = {key: value for key, value in os.environ.items() if key.upper() in allow}

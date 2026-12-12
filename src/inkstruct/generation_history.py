@@ -64,6 +64,8 @@ def xy(points):
 
 
 def source_kind(kind):
+    if kind == "interpolated":
+        return "插值生成"
     if kind in {"reference", "explicit_gap"}:
         return "标准骨架"
     if kind in {"author_group", "author_complete_component", "author_hybrid_retained"}:
@@ -81,8 +83,8 @@ def inspect_candidates(batch, character):
         if data.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1", "inkstruct_637_run_v1", "inkstruct_638_run_v1"}:
             strokes = [StrokeSource(tuple(str(i+1) for i in origin["slots"]), xy(stroke["points"]),
                                     "整字回放" if glyph["category"] == "R" else source_kind(origin["kind"]),
-                                    origin["character"], origin["sample_id"], origin["source_sha256"],
-                                    raw_order=origin["source_raw_order"])
+                                    origin.get("character", ""), origin.get("sample_id", ""), origin.get("source_sha256", ""),
+                                    raw_order=origin.get("source_raw_order"))
                        for stroke, origin in zip(glyph["strokes"], sources, strict=True)]
             yield version, strokes, data.get("profile") or {}
         elif "segments" in glyph:

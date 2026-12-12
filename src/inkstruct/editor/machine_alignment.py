@@ -1,26 +1,33 @@
 """Local paper marks and single-sheet registration."""
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from uuid import UUID
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtSvg, QtWidgets
 
 from ..document.flow_template import FlowTemplate
 from ..document.schema import digest
 from ..document.template import PageTemplate
+from ..drawing.paper import DrawingPaper
 from ..plotter.page_orientation import ParityOrientation, has_double_loop, preview_registration
 from ..plotter.profiles import PageAlignment
 from ..sample_preview import InkViewport, SampleView
 from ..settings_pages import label
+from ..resource_catalog import TemplateStore
 
 
 def template_family(template, snapshot):
+    if isinstance(template, DrawingPaper):
+        return template.family
     if getattr(template, 'revision', None):
         return template.revision.template_id
     local = getattr(template, 'family_id', '')
-    return str(UUID(hex=local)) if local else snapshot.document_id
+    return str(UUID(hex=local)) if local else getattr(snapshot, "document_id", None)
 
 
 def page_context(template, snapshot=None, index=0, *, layout=None):
+    if isinstance(template, DrawingPaper):
+        return template.sheet_key, (template.width, template.height), None, template.name
     if isinstance(template, FlowTemplate):
         source = layout or template.layout(index)
         size = template.width_mm, template.height_mm
@@ -54,10 +61,86 @@ class FixturePlacement:
     source: str
 
 
+def layout_picture(template, face):
+    """The measured paper background (or its template geometry) in paper coordinates."""
+    if face.background:
+        return QtGui.QImage.fromData(face.background.png_bytes())
+    from ..document.template_authoring import geometry_preview
+    identifier = face.layout_id if isinstance(template, FlowTemplate) else (
+        "first" if face is template.first else "continuation")
+    renderer = QtSvg.QSvgRenderer(geometry_preview(template, identifier).encode())
+    width, height = template.width_mm, template.height_mm
+    scale = 960 / max(width, height)
+    image = QtGui.QImage(max(1, round(width * scale)), max(1, round(height * scale)),
+                         QtGui.QImage.Format.Format_RGB32)
+    image.fill(QtCore.Qt.GlobalColor.white)
+    with QtGui.QPainter(image) as painter:
+        renderer.render(painter)
+    return image
+
+
+def measured_paper_picture(workspace, key, family, template, snapshot, index):
+    """Match a paper by the measured geometry key, including for older local records."""
+    if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+        raise ValueError("版式记录标识无效。")
+    if index is not None and snapshot.pages[index].background:
+        return QtGui.QImage.fromData(snapshot.pages[index].background.png_bytes())
+
+    def matching_face(candidate):
+        if isinstance(candidate, FlowTemplate):
+            return next((face for face in candidate.effective_layouts
+                         if page_context(candidate, snapshot, layout=face)[0] == key), None)
+        if isinstance(candidate, PageTemplate):
+            return next((face for i, face in enumerate((candidate.first, candidate.continuation))
+                         if page_context(candidate, snapshot, i)[0] == key), None)
+
+    if isinstance(template, (FlowTemplate, PageTemplate)):
+        face = matching_face(template)
+        if face is not None:
+            return layout_picture(template, face)
+    if family.startswith("drawing-paper:"):
+        return QtGui.QImage()
+    cache = Path(workspace) / "plotter-paper-previews" / (key + ".png")
+    if cache.is_file():
+        image = QtGui.QImage(str(cache))
+        if not image.isNull():
+            return image
+    store = TemplateStore(Path(workspace) / "templates")
+    for item in store.entries():
+        if item.get("revision", {}).get("template_id", family) != family:
+            continue
+        try:
+            candidate = store.read(item)
+            if template_family(candidate, snapshot) == family:
+                face = matching_face(candidate)
+                if face is not None:
+                    return layout_picture(candidate, face)
+        except (ValueError, OSError):
+            continue
+    return QtGui.QImage()
+
+
+def cache_measured_paper(workspace, key, template, index):
+    if not isinstance(template, (FlowTemplate, PageTemplate)):
+        return
+    directory = Path(workspace) / "plotter-paper-previews"
+    path = directory / (key + ".png")
+    if path.exists():
+        return
+    face = (template.layout(index) if isinstance(template, FlowTemplate)
+            else template.first if index == 0 else template.continuation)
+    image = layout_picture(template, face).scaled(960, 960, QtCore.Qt.KeepAspectRatio,
+                                                  QtCore.Qt.SmoothTransformation)
+    directory.mkdir(exist_ok=True)
+    file = QtCore.QSaveFile(str(path))
+    if file.open(QtCore.QIODevice.WriteOnly) and image.save(file, "PNG"):
+        file.commit()
+
+
 class AlignmentCanvas(InkViewport):
     picked = QtCore.Signal(float, float)
 
-    def __init__(self, size, backdrop, *, page=None):
+    def __init__(self, size, backdrop, *, page=None, paths=()):
         view = SampleView()
         super().__init__(view)
         view.bounds = QtCore.QRectF(0, 0, *size)
@@ -65,8 +148,8 @@ class AlignmentCanvas(InkViewport):
         self.backdrop = backdrop
         self.orientation = 0
         self.plan = QtGui.QPainterPath()
-        if page:
-            for stroke in page.strokes:
+        for stroke in page.strokes if page else paths:
+            if stroke.points:
                 x, y = stroke.points[0]
                 self.plan.moveTo(x, y)
                 for x, y in stroke.points[1:]:
@@ -243,8 +326,8 @@ class PageOrientationDialog(QtWidgets.QDialog):
 
 class AlignmentDialog(QtWidgets.QDialog):
     def __init__(self, panel, key, size, mark, title, *, recovery=False, temporary=False, archived=False,
-                 orientation=None):
-        super().__init__(panel)
+                 orientation=None, backdrop=None, paths=(), parent=None, preview_note=""):
+        super().__init__(parent or panel)
         self.panel = panel
         self.key = key
         self.sheet = None if archived else (panel.snapshot, panel.paper_page.index)
@@ -256,21 +339,23 @@ class AlignmentDialog(QtWidgets.QDialog):
         self.resize(680, 600)
         col = QtWidgets.QVBoxLayout(self)
         page = None if archived else panel.snapshot.pages[panel.paper_page.index]
-        backdrop = QtGui.QImage.fromData(page.background.png_bytes(), "PNG") if page and page.background else QtGui.QImage()
-        self.canvas = AlignmentCanvas(size, backdrop, page=panel.paper_page if orientation is not None else None)
+        if backdrop is None:
+            backdrop = QtGui.QImage.fromData(page.background.png_bytes()) if page and page.background else QtGui.QImage()
+        self.canvas = AlignmentCanvas(size, backdrop, page=panel.paper_page if orientation is not None else None,
+                                     paths=paths or (page.paint_ops if page else ()))
         self.canvas.orientation = orientation or 0
         self.canvas.editable = orientation is not None or not (temporary or recovery)
         self.canvas.picked.connect(self.pick)
         col.addWidget(self.canvas, 1)
         if archived:
-            col.addWidget(label(f'请放入此版式的原规格印刷纸（{size[0]:g} × {size[1]:g} mm）。'))
+            col.addWidget(label(f'请放入此版式的纸张（{size[0]:g} × {size[1]:g} mm）。{preview_note}'))
         if orientation is not None:
             col.addWidget(label("对照底纸摆放页面，把抬起的笔尖移到纸面原点。可在预览中重新选点。"
                                 if mark else
                                 "请在预览中选择纸面原点，再把抬起的笔尖移到纸上对应的位置。"))
         else:
-            col.addWidget(label("请按原挡边摆纸，把笔尖移到标记。" if self.mark else
-                                "请点击纸面标记，再把笔尖移到该处。"))
+            col.addWidget(label("请按原挡边摆纸，把抬起的笔尖移到纸面原点。" if self.mark else
+                                "请在预览中选择纸面原点，再把抬起的笔尖移到纸上对应的位置。"))
         self.pad = panel.motion_controls(panel.jog)
         col.addWidget(self.pad)
         self.pen = panel.button("抬笔", panel.toggle_pen)

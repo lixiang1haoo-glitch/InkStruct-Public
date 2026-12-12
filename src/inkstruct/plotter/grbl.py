@@ -276,6 +276,7 @@ class MotionControl:
     z_feed: int | None = None
     manual_reference_lost: bool = False
     preview_report: tuple | None = None
+    recovery_docking: bool = False
 
     def observe_for_preview(self, status):
         self.preview_report = (monotonic(), status) if status is not None else None
@@ -1387,6 +1388,9 @@ class GrblLink:
         if dock is None or not state.has_position_reference or (area is not None and not (
                 area.contains(state.position[:2]) and area.contains(dock))):
             return state, False
+        # Only the verified path below is a return. A fault may end at the pen lift.
+        control.recovery_docking = True
+        self.phase("running")
         state = self.move_path(state, (machine_point(dock),), area, feed, self.drive.up, control)
         state = self.verify_rest(control, state)
         if math.dist(state.position[:2], dock) > XY_TOLERANCE_MM:

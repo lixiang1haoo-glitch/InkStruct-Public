@@ -21,7 +21,8 @@ def wait(predicate):
         app.processEvents();time.sleep(.005)
     assert predicate(),'timeout'
 def settle():
-    wait(lambda:b.metadata_job is None and b.inspection_job is None and not b.preview_timer.isActive())
+    wait(lambda:b.metadata_job is None and b.inspection_job is None and not b.preview_timer.isActive()
+                and b.characters.inventory_job is None and b.characters.sample_job is None)
 library=root/'fonts';library.mkdir()
 if case!='empty':
     source=root/'original.inkfont'
@@ -49,16 +50,28 @@ elif case=='filter-and-clear':
     assert b.detail_stack.currentWidget() is b.details_tabs
     assert b.use_button.property('inkRole')=='primary'
     assert b.create_button.property('inkRole')!='primary'
-    b.character_search.setText('A');settle()
-    assert b.sample_count.text() and b.version_info.toPlainText() and b.file_info.toPlainText()
+    b.details_tabs.setCurrentWidget(b.characters)
+    b.characters.search.setText('A');settle()
+    assert b.characters.sample_select.count() == 2
+    assert b.characters.preview.isVisible() and b.characters.preview.ink
+    assert b.characters.heading.text() and b.version_info.toPlainText() and b.file_info.toPlainText()
+    b.coverage_buttons["pressure"].click();settle()
+    assert b.characters.extension_group.button(1).isChecked()
+    assert "原始采集" in b.characters.channel_labels["pressure"][1].text()
+    assert "1 / 1 笔" in b.characters.channel_labels["time"][1].text()
+    assert "压力与时间数据" in b.file_info.toPlainText()
+    chosen = b.characters.grid.currentIndex()
+    b.details_tabs.setCurrentIndex(0);b.details_tabs.setCurrentWidget(b.characters);settle()
+    assert b.characters.grid.currentIndex() == chosen
+    assert b.characters.extension_group.button(1).isChecked()
     old_epoch=b.inspection_epoch
     b.search.setText('不存在的字体');app.processEvents()
     assert b.empty_title.text()=='没有匹配的字体'
     assert b.inspection_epoch>old_epoch and not b.use_button.isEnabled()
     assert not b.preview_timer.isActive()
-    assert not b.sample_count.text() and not b.resource_state.text()
+    assert not b.characters.sample_select.count() and not b.resource_state.text()
     assert not b.version_info.toPlainText() and not b.file_info.toPlainText()
-    assert b.character_list.count()==b.version_list.count()==0
+    assert b.characters.model.rowCount()==b.version_list.count()==0
     # A result or failure from the old choice must not fill the empty panel.
     b.inspected((str(library/'valid.inkfont'),old_epoch,{}))
     b.inspection_failed('旧任务报错',str(library/'valid.inkfont'),old_epoch)
@@ -73,7 +86,7 @@ elif case=='broken-and-stale':
     path.write_bytes(b'not a font');b.refresh();settle()
     assert b.empty_title.text()=='字体暂不可读取'
     assert b.empty_text.text() and not b.use_button.isEnabled()
-    assert not b.sample_count.text() and not b.file_info.toPlainText()
+    assert not b.characters.sample_select.count() and not b.file_info.toPlainText()
     b.inspected((str(path),old_epoch,{}))
     b.inspection_failed('迟到结果',str(path),old_epoch)
     assert b.empty_title.text()=='字体暂不可读取' and not b.preview_state.text()
@@ -92,8 +105,8 @@ elif case=='keyboard-and-picker':
     assert b.search.accessibleName()=='搜索字体'
     assert b.list.accessibleName()=='字体列表'
     picker=FontPicker(b);picker.show();app.processEvents()
-    assert picker.browser.create_button.isHidden() and picker.browser.default_button.isHidden()
-    assert [x.text() for x in picker.browser.selection_buttons if not x.isHidden()]==['选择此字体']
+    assert picker.browser.create_button.isHidden() and not picker.browser.default_button.isVisible()
+    assert [x.text() for x in picker.browser.selection_buttons if x.isVisible()]==['选择此字体']
     picker.reject();assert picker.path is None
     QtCore.QThreadPool.globalInstance().waitForDone();app.processEvents();picker.deleteLater()
 elif case=='compact-preview':

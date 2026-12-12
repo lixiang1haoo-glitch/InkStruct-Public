@@ -281,7 +281,9 @@ class PluginEntry:
 
     @property
     def name(self):
-        return self.contribution.name if self.contribution else self.path.stem
+        if self.contribution:
+            return self.contribution.name
+        return self.path.stem if self.path else self.key
 
     @property
     def source(self):
@@ -327,9 +329,15 @@ class PluginCatalog:
             self.choices, self.settings_hash = {}, None
             self.error = f"无法读取工作区的插件启停记录。{error}"
         entries = {}
-        bundled = read_declaration(lambda name: (BUNDLED / name).read_bytes())
-        entries[bundled.plugin_id] = self.entry(bundled.plugin_id, None, bundled)
-        seen = {bundled.plugin_id}
+        seen = set()
+        try:
+            bundled = read_declaration(lambda name: (BUNDLED / name).read_bytes())
+            entries[bundled.plugin_id] = self.entry(bundled.plugin_id, None, bundled)
+            seen.add(bundled.plugin_id)
+        except PLUGIN_ERRORS as error:
+            # A damaged bundled contribution must not keep the editor from starting.
+            key = f"内置插件 · {BUNDLED.name}"
+            entries[key] = PluginEntry(key, None, None, reason=f"无法读取内置插件。{error}")
         for path in sorted(self.folder.glob("*.inkplugin")):
             try:
                 plugin = read_archive(self.package_bytes(path))

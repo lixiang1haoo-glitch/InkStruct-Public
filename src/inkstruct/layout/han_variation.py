@@ -62,7 +62,8 @@ def random_values(identity, seed, channel):
 def natural_metrics(boxes, config, radius):
     """Measure spacing and reserve motion room before wrapping/pagination."""
     if (not config or not config.enabled or config.schema_version == LEGACY
-            or not any((config.strength,config.size_strength,config.spacing_strength,config.baseline_strength))):
+            or not any((config.strength, config.size_strength, config.spacing_strength,
+                        config.baseline_curve is None and config.baseline_strength))):
         return boxes
     result = list(boxes)
     def eligible(box):
@@ -74,7 +75,7 @@ def natural_metrics(boxes, config, radius):
         bounds = box.glyph.layout_bounds
         baseline = box.glyph.layout_metrics.baseline
         reserve = box.em * (.065*config.strength + .05*config.size_strength)
-        vertical = reserve + box.em*.12*config.baseline_strength
+        vertical = reserve if config.baseline_curve else reserve + box.em*.12*config.baseline_strength
         left = max(0, reserve-(box.origin_offset+bounds[0]*box.em-radius))
         right = max(0, reserve-(box.advance-box.origin_offset-bounds[2]*box.em-radius))
         top = max(0, vertical-(box.ascent-(baseline-bounds[1])*box.em-radius))
@@ -134,6 +135,12 @@ def varied_strokes(strokes, occurrence_id, config):
     return tuple(result)
 
 
+def blend_motion(original, changed, fraction):
+    return tuple(tuple((x + fraction * (vx - x), y + fraction * (vy - y))
+                       for (x, y), (vx, vy) in zip(stroke, moved, strict=True))
+                 for stroke, moved in zip(original, changed, strict=True))
+
+
 def fit_motion(original, changed, bounds, radius):
     """Limit an exceptional motion without renormalizing every glyph's shape."""
     lo_x,lo_y,hi_x,hi_y=bounds
@@ -145,13 +152,13 @@ def fit_motion(original, changed, bounds, radius):
                 delta=b[axis]-a[axis]
                 if delta>0:fraction=min(fraction,max(0,(hi-a[axis])/delta))
                 elif delta<0:fraction=min(fraction,max(0,(lo-a[axis])/delta))
-    return tuple(tuple((a[0]+fraction*(b[0]-a[0]),a[1]+fraction*(b[1]-a[1]))
-                       for a,b in zip(before,after)) for before,after in zip(original,changed)),fraction
+    return blend_motion(original, changed, fraction), fraction
 
 
 def apply_variation(snapshot, document, config, *, cancelled=None):
     if (not config.enabled or (config.schema_version == LEGACY and not config.strength)
-            or (config.schema_version != LEGACY and not any((config.strength,config.size_strength,config.spacing_strength,config.baseline_strength)))):
+            or (config.schema_version != LEGACY and not any((config.strength, config.size_strength,
+                config.spacing_strength, config.baseline_curve is None and config.baseline_strength)))):
         return snapshot
     eligible = eligible_occurrences(document)
     pages = []
@@ -172,10 +179,11 @@ def apply_variation(snapshot, document, config, *, cancelled=None):
                               for x, y in op.points)]
             original = tuple(op.points for _, op in matches)
             strokes = varied_strokes(original, fragment.occurrence_id, config)
-            shift = 0
+            shift, fraction = 0, 1.0
             if config.schema_version != LEGACY and matches:
-                shift = random_values(fragment.occurrence_id,config.seed,"baseline")[0]*.12*fragment.glyph_em_mm*config.baseline_strength
-                strokes = tuple(tuple((x,y+shift) for x,y in stroke) for stroke in strokes)
+                if config.baseline_curve is None:
+                    shift = random_values(fragment.occurrence_id,config.seed,"baseline")[0]*.12*fragment.glyph_em_mm*config.baseline_strength
+                    strokes = tuple(tuple((x,y+shift) for x,y in stroke) for stroke in strokes)
                 strokes,fraction = fit_motion(original,strokes,fragment.logical_bounds,max(op.width_mm/2 for _,op in matches))
                 shift *= fraction
             points = []
@@ -185,7 +193,8 @@ def apply_variation(snapshot, document, config, *, cancelled=None):
             if points:
                 ink = (min(x-r for x,y,r in points), min(y-r for x,y,r in points),
                        max(x+r for x,y,r in points), max(y+r for x,y,r in points))
-            fragments.append(replace(fragment, ink_bounds=ink, baseline_mm=fragment.baseline_mm+shift))
+            fragments.append(replace(fragment, ink_bounds=ink, baseline_mm=fragment.baseline_mm+shift,
+                                     variation_fraction=fraction))
         pages.append(replace(page, fragments=tuple(fragments),
                              paint_ops=tuple(changed.get(i, op) for i, op in enumerate(page.paint_ops))))
     return replace(snapshot, pages=tuple(pages))

@@ -7,6 +7,7 @@ import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .studio_style import DisclosureButton
 from .fonts import APP_VERSION
 from .mcp_connection import confirmed
 from .mcp_server import PROTOCOLS
@@ -119,8 +120,9 @@ class AssistantPage(QtWidgets.QWidget):
         connection.setSpacing(8)
         connection.addSpacing(10)
         connection.addWidget(self.section("连接客户端"))
-        connection.addWidget(label("选择你用的 AI 客户端或配置格式。"))
-        formats = QtWidgets.QHBoxLayout()
+        self.privacy = label("选择你用的 AI 客户端或配置格式。使用云端模型时，交给 AI 处理的内容可能会发送到模型服务。")
+        connection.addWidget(self.privacy)
+        self.formats = QtWidgets.QHBoxLayout()
         self.format = QtWidgets.QComboBox()
         self.format.setAccessibleName("连接配置格式")
         for key, (title, _, _, _) in FORMATS.items():
@@ -130,10 +132,10 @@ class AssistantPage(QtWidgets.QWidget):
         self.save = self.button("保存配置…", self.save_config)
         self.add_harness = self.button("添加到 DeepSeek Harness", self.install_harness)
         self.add_harness.setProperty("inkRole", "primary")
-        for widget in (self.format, self.add_harness, self.copy, self.save):
-            formats.addWidget(widget)
-        formats.addStretch()
-        connection.addLayout(formats)
+        self.formats.addWidget(self.format)
+        self.formats.addWidget(self.add_harness)
+        self.formats.addStretch()
+        connection.addLayout(self.formats)
         self.harness_actions = QtWidgets.QWidget()
         harness_layout = QtWidgets.QVBoxLayout(self.harness_actions)
         harness_layout.setContentsMargins(0, 0, 0, 0)
@@ -154,16 +156,16 @@ class AssistantPage(QtWidgets.QWidget):
         connection.addWidget(self.config_feedback)
         self.format.currentIndexChanged.connect(self.show_format_hint)
 
-        self.manual = QtWidgets.QToolButton()
-        self.manual.setText("手动配置")
-        self.manual.setCheckable(True)
-        self.manual.setArrowType(QtCore.Qt.ArrowType.RightArrow)
-        self.manual.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.manual = DisclosureButton("手动配置")
+        self.manual.setProperty("inkRole", "compact")
         self.manual.toggled.connect(self.show_manual)
         connection.addWidget(self.manual, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
         self.details = QtWidgets.QWidget()
         detail_column = QtWidgets.QVBoxLayout(self.details)
         detail_column.setContentsMargins(0, 0, 0, 0)
+        self.manual_exports = QtWidgets.QHBoxLayout()
+        self.manual_exports.addStretch()
+        detail_column.addLayout(self.manual_exports)
         detail_column.addWidget(label("名称填 inkstruct，连接方式选「本机程序」或 stdio。"))
         form = QtWidgets.QFormLayout()
         self.command_field = self.field("程序路径")
@@ -185,10 +187,6 @@ class AssistantPage(QtWidgets.QWidget):
         check.addWidget(self.test)
         check.addWidget(self.status, 1)
         connection.addLayout(check)
-        connection.addSpacing(8)
-        privacy = label("使用云端模型时，交给 AI 处理的内容可能会发送到模型服务。")
-        privacy.setProperty("inkRole", "status")
-        connection.addWidget(privacy)
         column.addWidget(self.connection)
         column.addStretch()
 
@@ -282,13 +280,18 @@ class AssistantPage(QtWidgets.QWidget):
 
     def show_manual(self, show):
         self.details.setVisible(show)
-        self.manual.setArrowType(QtCore.Qt.ArrowType.DownArrow if show else QtCore.Qt.ArrowType.RightArrow)
         self.manual.setText("收起手动配置" if show else "手动配置")
         self.show_format_hint()
 
     def show_format_hint(self):
         harness = self.format.currentData() == "harness"
         self.add_harness.setVisible(harness)
+        # Harness already has an installation button alongside the format.
+        # Keep its file-based alternatives with the manual instructions.
+        target = self.manual_exports if harness else self.formats
+        if target.indexOf(self.copy) < 0:
+            for button in (self.copy, self.save):
+                target.insertWidget(target.count() - 1, button)
         show_export = not harness or self.manual.isChecked()
         self.copy.setVisible(show_export)
         self.save.setVisible(show_export)

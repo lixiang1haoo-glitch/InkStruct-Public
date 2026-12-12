@@ -52,6 +52,15 @@ def test_checklist_sources_and_published_selection(app, tmp_path, monkeypatch):
     assert not library.build_button.isEnabled()
 
     wait_for(library.build_button.isEnabled)
+    button = library.build_button
+    button.setFocus()
+    for width in (620, 800, 1000):
+        library.publication.resize(width, 600)
+        app.processEvents()
+        option = QtWidgets.QStyleOptionButton()
+        button.initStyleOption(option)
+        content = button.style().subElementRect(QtWidgets.QStyle.SE_PushButtonContents, option, button)
+        assert content.width() >= button.fontMetrics().horizontalAdvance(button.text())
     assert "生成 · 1 字" in library.batch_summary.text() and str(tmp_path) not in library.batch_summary.text()
     assert library.samples_summary.text() == "fixture 的采集样本"
     rows = library.group_rows

@@ -116,12 +116,14 @@ class N1Worker(QtCore.QThread):
     phase = QtCore.Signal(str)
     handshake_notice = QtCore.Signal(str)
     progress = QtCore.Signal(int, int)
+    _page_progress = QtCore.Signal(object, int, int)
     writing_motion_started = QtCore.Signal(float)
     eta_history_changed = QtCore.Signal()
 
     def __init__(self, parent=None, *, serial_factory=N1Serial):
         super().__init__(parent)
         self.serial_factory = serial_factory
+        self._page_progress.connect(self._forward_progress)
         self.trace = CommunicationLog()
         self.drive = PenDrive()
         self.needs_probe = False
@@ -137,6 +139,7 @@ class N1Worker(QtCore.QThread):
         self.observe_first_idle = False
         self.stopped_at = self.closed_idle = None
         self.control = None
+        self.page_failure = None
         self.closing = False
         self.retained_port = None
         self.queue_needs_clear = False
@@ -145,9 +148,16 @@ class N1Worker(QtCore.QThread):
         self.timing_transport = None
         self.reported_idle_delay = None
 
+    @QtCore.Slot(object, int, int)
+    def _forward_progress(self, owner, done, total):
+        # Resolve ownership on the GUI thread, even when two runs use the same page.
+        if owner is self.control:
+            self.progress.emit(done, total)
+
     def submit(self, kind, *arguments):
         if self.closing:
             return False
+        self.page_failure = None
         self.control = MotionControl(drive=self.drive, z_feed=self.z_feed)
         self.requests.put((kind, arguments, self.control))
         return True
@@ -296,7 +306,6 @@ class N1Worker(QtCore.QThread):
                         link.referenced_idle_xy = args[0]
                     continue
                 control.drive = self.drive
-                self.page_failure = None
                 timing_trial = None
                 return_clock = None
                 return_outcome = "failed"
@@ -500,6 +509,7 @@ class N1Worker(QtCore.QThread):
                                                  pen_move=pen_move, height=height, z_feed=z_feed)
                     elif kind in {"dry", "write"}:
                         page, area, feed, *settings = args
+                        link.progress = lambda done, total, owner=control: self._page_progress.emit(owner, done, total)
                         options = dict(settings[0]) if settings else {}
                         dock = options.pop("failure_dock", None)
                         submitted = options.pop("timing_submitted", None)
@@ -540,6 +550,7 @@ class N1Worker(QtCore.QThread):
                                 raise Stopped("设备正在关闭。")
                             link.preview_observer = control.observe_for_preview
                             self.page_failure = str(stop)
+                            self.phase.emit("running")
                             recovery_start = monotonic()
                             try:
                                 anchor = link.verify_rest(control, stop.anchor)
@@ -555,6 +566,7 @@ class N1Worker(QtCore.QThread):
                             if timing_trial is not None:
                                 timing_trial.end("interrupted")
                             self.page_failure = str(error)
+                            self.phase.emit("running")
                             recovery_start = monotonic()
                             try:
                                 result, parked = link.park_interrupted_page(error.anchor, control, area, dock, feed)

@@ -320,9 +320,10 @@ class WorkbenchUI:
             if document_mode
             else "保存修改会更新当前模板。另存为新模板会创建独立副本。"
             if save_revision is not None
-            else "保存模板后，可在模板库中找到它。" if create_mode
+            else "保存到模板库即可使用。需要单独的 JSON 文件时，请选择「另存文件并入库…」。" if create_mode
             else "编辑模板副本，另存新文件；不改变当前文档和全局默认。"
         )
+        self.scope_label.setProperty("inkRole", "hint")
         self.scope_label.setWordWrap(True)
         if self.template.migration:
             self.scope_label.setText(
@@ -567,13 +568,14 @@ class WorkbenchUI:
         cancel.clicked.connect(self.reject)
         bottom.addWidget(cancel)
         if save_revision is not None or create_mode:
-            save_as = QtWidgets.QPushButton("另存为新模板…")
+            save_as = QtWidgets.QPushButton("另存文件并入库…" if create_mode else "另存为新模板…")
             save_as.clicked.connect(self.save)
             bottom.addWidget(save_as)
         self.confirm = QtWidgets.QPushButton(
             "应用到当前文档" if document_mode else "保存修改" if save_revision is not None
-            else "保存模板" if create_mode else "另存为新模板…"
+            else "保存到模板库" if create_mode else "另存为新模板…"
         )
+        self.confirm.setProperty("inkRole", "primary")
         self.confirm.clicked.connect(self.accept)
         bottom.addWidget(self.confirm)
         col.addLayout(bottom)

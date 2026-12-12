@@ -23,6 +23,8 @@ def group(record):
 
 
 def origin_label(summary):
+    if summary.get("generation_mode") == "interpolation":
+        return "插值生成"
     if summary.get("source_kind") in {"composed", "reused", "reuse"} or any(
             key in summary for key in ("symbol_construction", "confirmed_reuse", "mapped_reuse", "shared_punctuation")):
         return "合成/复用"

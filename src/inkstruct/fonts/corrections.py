@@ -1,13 +1,13 @@
 """Derive a fully verified font without overwriting its source or hiding provenance."""
 
 import copy
-import os
 import tempfile
 import uuid
 import zipfile
 from dataclasses import asdict
 from pathlib import Path
 
+from .atomic_publish import publish_staged
 from .core import (
     FontPackage,
     decode,
@@ -100,7 +100,7 @@ def correct_font(source, output, glyph, correction, *, all_samples=False,
         statistics = verify_font(verified, progress=progress)
         # Publish only a fully verified snapshot; never overwrite a concurrent
         # publication or expose a failed verification as a usable font package.
-        os.link(staged, output)
+        publish_staged(staged, output)
     return {"path": str(output), "manifest": manifest, "verification": statistics,
             "corrected_candidates": result_stats,
             "message": f"已另存校正字体：{output}；原包和当前文档保持原样"}

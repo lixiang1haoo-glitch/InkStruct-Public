@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtWidgets
 
 from ..settings_pages import section
+from ..studio_tokens import PADDING
 from ..symbol_catalog import SYMBOL_GROUPS
 from ..theme import set_tone
 from ..writer_links import WriterLinkRequired, WriterLinks
@@ -36,6 +37,21 @@ class Job(QtCore.QRunnable):
             self.signals.completed.emit(self.function(self.signals.progress.emit))
         except Exception as error:  # noqa: BLE001 - transport worker failures to UI
             self.signals.failed.emit(str(error))
+
+
+class _BuildButton(QtWidgets.QPushButton):
+    """Keep the full action label when Windows reuses a disabled size hint."""
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        text = self.fontMetrics().horizontalAdvance(self.text())
+        hint.setWidth(max(hint.width(), text + 2 * (PADDING["buttonInline"] + 1)))
+        return hint
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.Type.EnabledChange:
+            self.updateGeometry()
 
 
 class FontLibrary(FontManagement, QtWidgets.QWidget):
@@ -102,7 +118,7 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.detail = QtWidgets.QLabel("还没有字体。可导入字体包，或从已完成的生成结果制作字体。")
         self.detail.setWordWrap(True)
         layout.addWidget(self.detail)
-        self.use_button = QtWidgets.QPushButton("用于当前文档…")
+        self.use_button = QtWidgets.QPushButton("用于当前文档")
         self.use_button.setObjectName("font_use_document")
         self.use_button.setMinimumWidth(self.use_button.fontMetrics().horizontalAdvance(self.use_button.text()) + 36)
         self.use_button.setToolTip("先检查对当前文档的影响，再确认应用。")
@@ -129,6 +145,10 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         self.list.currentItemChanged.connect(self.describe)
         self.setup_management()
         self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.characters.start_inventory()
 
     def setup_publication(self):
         self.publication.resize(800, 650)
@@ -259,7 +279,7 @@ class FontLibrary(FontManagement, QtWidgets.QWidget):
         footer.addWidget(self.publication_progress, 1)
         close = QtWidgets.QPushButton("取消")
         close.clicked.connect(self.publication.reject)
-        self.build_button = QtWidgets.QPushButton("制作并加入字体库")
+        self.build_button = _BuildButton("制作并加入字体库")
         self.build_button.setProperty("inkRole", "primary")
         self.build_button.clicked.connect(self.build)
         for button in (close, self.build_button):

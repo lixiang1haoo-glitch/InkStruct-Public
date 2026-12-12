@@ -3,12 +3,14 @@
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .plot_task_preview import PlotTaskPreview
+from .plugin_catalog import PLUGIN_ERRORS
 
 
-class PanelPlugins:
+class PanelPlugins(QtCore.QObject):
     """Mount registered commands around a host-owned primary control."""
 
     def __init__(self, panel, row, primary):
+        super().__init__(panel)
         self.panel, self.row, self.primary = panel, row, primary
         self.extra = QtWidgets.QToolButton(panel)
         self.extra.setText("更多")
@@ -20,7 +22,56 @@ class PanelPlugins:
         self.extra.hide()
         row.addWidget(self.extra)
         self.controls = []
+        self.direct = []
         self.compute_menu = None
+        self.generation = 0
+        self.available = False
+        self.dialog_open = False
+        self.extra.setFixedHeight(41)
+        row.parentWidget().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.LayoutRequest):
+            self.arrange()
+        return False
+
+    def set_available(self, available):
+        self.available = available
+        self.arrange()
+
+    def arrange(self):
+        """Keep the real start anchor; move secondary commands to More when space is tight."""
+        row = self.row
+        room = row.parentWidget().contentsRect().marginsRemoved(row.contentsMargins()).width()
+        spacing = max(0, row.spacing())
+        # Studio gives the host action and each direct plugin equal stretch.
+        # Summing size hints would let a long plugin label clip in its share.
+        stretched = []
+        for i in range(row.count()):
+            control = row.itemAt(i).widget()
+            if control and not control.isHidden() and control is not self.extra and not any(
+                    control is button for button, _, _ in self.direct):
+                if row.stretch(i):
+                    stretched.append(control.sizeHint().width())
+                else:
+                    room -= control.sizeHint().width() + spacing
+        # The menu itself occupies space as soon as any command spills into it.
+        fit = len(self.direct) if self.available else 0
+        if not self.panel.next_action.isHidden():
+            fit = 0
+        while fit:
+            need_menu = fit < len(self.direct) or len(self.menu.actions()) > len(self.direct) or any(
+                declared for _, _, declared in self.direct)
+            widths = stretched + [button.sizeHint().width() for button, _, _ in self.direct[:fit]]
+            needed = len(widths) * (max(widths) + spacing)
+            needed += self.extra.sizeHint().width() if need_menu else -spacing
+            if needed <= room:
+                break
+            fit -= 1
+        for index, (button, action, declared) in enumerate(self.direct):
+            button.setVisible(index < fit)
+            action.setVisible(declared or (self.available and index >= fit))
+        self.extra.setVisible(self.available and not self.menu.isEmpty())
 
     def refresh_compute_menu(self):
         if self.compute_menu is not None:
@@ -28,13 +79,17 @@ class PanelPlugins:
             self.panel.plugin_compute_actions(self.compute_menu)
 
     def reload(self, contributions):
+        self.generation += 1
         for control, _ in self.controls:
             if isinstance(control, QtWidgets.QWidget):
                 control.setObjectName("")
                 control.hide()
+                control.setEnabled(False)
                 self.row.removeWidget(control)
                 control.deleteLater()
         self.controls.clear()
+        self.direct.clear()
+        self.panel.studio_panel.orientation_menu.clear()
         self.menu.clear()
         for plugin in contributions:
             for command in plugin.commands:
@@ -43,37 +98,110 @@ class PanelPlugins:
         if getattr(self.panel, "plugin_compute_actions", None) and any(
                 hook.startswith("plotter.") for plugin in contributions for hook in plugin.hooks or {}):
             self.compute_menu = self.menu.addMenu("写字机插件")
-        self.extra.setVisible(not self.menu.isEmpty())
+        self.arrange()
 
     def mount(self, command, view, plugin):
-        if view["kind"] == "plotter.page_orientation":
-            callback = lambda: self.panel.open_orientation_dialog(view["title"])
-        else:
-            callback = lambda: self.panel.open_plot_plugin(view, plugin) if plugin.options else self.panel.open_plot_plugin(view)
+        if view["context"] != "plotter.page_task":
+            return
+        generation = self.generation
+        orientation = view["kind"] == "plotter.page_orientation"
+
+        def callback():
+            if (generation != self.generation or self.dialog_open or not self.available
+                    or plugin not in self.panel.plugin_catalog.active()):
+                return
+            if orientation:
+                self.panel.open_orientation_dialog(view["title"])
+            else:
+                self.panel.open_plot_plugin(view, plugin)
+
+        label = command["label"] + "…"
+        required = command["enabled_when"]
+        if orientation:
+            heading = self.panel.studio_panel.orientation_menu.addAction(label, callback)
+            self.controls.append((heading, required))
         placements = command["placements"]
         direct = next((p for p in placements if p["surface"] == "plotter.controls"
                        and p["anchor"] == "plotter.start" and p["position"] in {"after", "before"}), None)
-        count = sum(isinstance(w, QtWidgets.QPushButton) for w, _ in self.controls)
-        if direct and count < 2:
-            button = self.panel.button(command["label"] + "…", callback)
+        in_menu = any(p["surface"] == "plotter.menu" for p in placements)
+        action = self.menu.addAction(label, callback)
+        self.controls.append((action, required))
+        if direct and len(self.direct) < 2:
+            button = self.panel.button(label, callback)
             button.setObjectName("plugin-" + command["id"])
+            button.setFixedHeight(41)
+            button.setMinimumWidth(0)
+            button.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
             index = self.row.indexOf(self.primary)
             if direct["position"] == "after":
                 index = self.row.indexOf(self.extra)
                 stop = self.row.indexOf(self.panel.stop_button)
-                index = min(index, stop) if stop >= 0 else index
-            self.row.insertWidget(index, button)
-            self.controls.append((button, command["enabled_when"]))
-        in_menu = any(p["surface"] == "plotter.menu" for p in placements)
-        if in_menu or (direct and count >= 2 and direct["overflow"] == "more"):
-            action = self.menu.addAction(command["label"] + "…", callback)
-            self.controls.append((action, command["enabled_when"]))
+                if stop > self.row.indexOf(self.primary):
+                    index = min(index, stop)
+            self.row.insertWidget(index, button, 1)
+            self.direct.append((button, action, in_menu))
+            self.controls.append((button, required))
 
     def refresh(self, page_ready, busy):
         conditions = {"plotter.page_ready": page_ready and not busy}
         for control, required in self.controls:
             control.setEnabled(not busy and all(conditions.get(key, False) for key in required))
         self.extra.setEnabled(not busy)
+
+    def open_dialog(self, view, plugin=None):
+        panel = self.panel
+        if (self.dialog_open or panel.busy or panel.closing or
+                not panel.current_page_ready() or not panel.paper_page.strokes):
+            return
+        page, job, snapshot = panel.paper_page, panel.job, panel.snapshot
+        profile, connection = panel.profile, panel.connection_id
+        direction, registration = panel.page_orientation, panel.registration
+        generation = self.generation
+
+        def blocker():
+            if generation != self.generation or (plugin and plugin not in panel.plugin_catalog.active()):
+                return "插件已停用或更换，请关闭弹窗后重新选择。"
+            if (panel.paper_page is not page or panel.job is not job or panel.snapshot is not snapshot
+                    or panel.connection_id != connection or panel.profile != profile
+                    or panel.page_orientation != direction or panel.registration != registration
+                    or panel.page_list.currentRow() != page.index or not panel.current_page_ready()):
+                return "书写任务已有变化，请关闭弹窗后重新选择起笔。"
+            if panel.outdated_progress:
+                return "此页已有旧版笔序记录。请先在写字机面板核对并清除该记录。"
+            retained = bool(getattr(panel.worker, "retained_port", None))
+            return panel.write_blocker(retained, panel.candidate is not None, True)[0]
+
+        try:
+            if plugin and plugin.options:
+                options = panel.plugin_catalog.options_for(plugin)
+                state = {key: {"initial": options.get(key, value["initial"])}
+                         if type(options.get(key)) is type(value["initial"]) else value
+                         for key, value in view["state"].items()}
+                view = {**view, "state": state}
+            order = "原笔顺" if panel.original_order.isChecked() else "路径优化"
+            if direction is not None:
+                order = f"旋转 {direction}° · {order}"
+            dialog = PlotPluginDialog(panel, view, page, blocker, order, orientation=direction)
+            panel.shutting_down.connect(dialog.reject)
+        except PLUGIN_ERRORS as error:
+            panel.message(f"无法打开插件界面 · {error}", error=True)
+            return
+        self.dialog_open = True
+        try:
+            if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted or dialog.selection is None:
+                return
+            if problem := blocker():
+                panel.message(problem, error=True)
+                return
+            index = dialog.selection - 1
+            if (job is None or len(job.strokes) != len(page.strokes) or not 0 <= index < len(job.strokes)
+                    or job.strokes[index].name != page.strokes[index].stroke_id):
+                panel.message("预览笔序与作业不一致，请重新打开插件。", error=True)
+                return
+            panel.start_writing(manual_start=index, proposal_blocker=blocker)
+        finally:
+            self.dialog_open = False
+            dialog.deleteLater()
 
 
 def sight_icon(color):
@@ -90,11 +218,13 @@ def sight_icon(color):
 
 
 class PlotPluginDialog(QtWidgets.QDialog):
-    def __init__(self, panel, view, page, blocker, order):
+    def __init__(self, panel, view, page, blocker, order, *, orientation=None):
         super().__init__(panel)
         self.setWindowTitle(view["title"])
-        self.resize(770, 690)
+        available = self.screen().availableGeometry().size()
+        self.resize(min(770, available.width() - 32), min(690, available.height() - 64))
         self.page, self.blocker = page, blocker
+        self.orientation = orientation
         self.state = {key: value["initial"] for key, value in view["state"].items()}
         self.state = {key: max(1, min(len(page.strokes), value)) if type(value) is int else value
                       for key, value in self.state.items()}
@@ -141,6 +271,8 @@ class PlotPluginDialog(QtWidgets.QDialog):
                 layout.addWidget(control, int(child["type"] in {"plot_preview", "slider"}))
         elif kind == "plot_preview":
             widget = PlotTaskPreview(self.page)
+            if self.orientation == 180:
+                widget.rotate(180)
             def update_preview(_):
                 ordinal, follow = self.state[node["cursor"]], self.state[node["follow"]]
                 if widget.selected != ordinal - 1:
@@ -166,7 +298,8 @@ class PlotPluginDialog(QtWidgets.QDialog):
             else:
                 delta = node["delta"]
                 widget = QtWidgets.QToolButton()
-                widget.setText("−" if delta < 0 else "+")
+                compact = widget.fontMetrics().horizontalAdvance(node["label"]) > 80
+                widget.setText(("−" if delta < 0 else "+") if compact else node["label"])
                 widget.setAccessibleName(node["label"])
                 widget.setToolTip(node["label"])
                 widget.clicked.connect(lambda: self.assign(name, max(low, min(high, self.state[name] + delta))))
@@ -178,6 +311,9 @@ class PlotPluginDialog(QtWidgets.QDialog):
             widget.setToolTip(node["label"])
             if node["icon"] == "crosshair":
                 widget.setIcon(sight_icon(widget.palette().color(QtGui.QPalette.ColorRole.ButtonText)))
+                if widget.fontMetrics().horizontalAdvance(node["label"]) <= 100:
+                    widget.setText(node["label"])
+                    widget.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             else:
                 widget.setText(node["label"])
             widget.setCheckable(True)

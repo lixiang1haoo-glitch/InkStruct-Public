@@ -94,7 +94,8 @@ class InkStructWindow(QtWidgets.QMainWindow):
     def __init__(self, *, workspace=None, database=None):
         app = QtWidgets.QApplication.instance()
         install_zh_cn(app)
-        use_platform_theme(app, windows11_accents=True, mode=theme_preference(GlobalDefaultsStore.make_settings()))
+        settings = GlobalDefaultsStore.make_settings()
+        use_platform_theme(app, windows11_accents=True, mode=theme_preference(settings))
         super().__init__()
         from .collector import main as collector
         from .desktop import main as generator
@@ -197,9 +198,13 @@ class InkStructWindow(QtWidgets.QMainWindow):
         self.template_library.applied_to_document.connect(self.show_document)
         self.generator.centralWidget().publish_requested.connect(self.use_generated)
         self.generator.centralWidget().history_publish_requested.connect(self.publish_generated_batch)
-        self.statusBar().showMessage(
-            f"InkStruct {APP_VERSION} · 采集、生成、字体与排版 · 工作区：" + str(self.workspace)
+        status = self.statusBar()
+        status.setToolTip(str(self.workspace))
+        status.addPermanentWidget(QtWidgets.QLabel(f"InkStruct  {APP_VERSION}   "))
+        self.tabs.currentChanged.connect(
+            lambda index: status.showMessage(f"{self.tabs.tabText(index)}    ·    Ctrl+, 设置    ·    F1 关于")
         )
+        status.showMessage("排版    ·    Ctrl+, 设置    ·    F1 关于")
         about = QtGui.QAction("关于 InkStruct", self)
         about.triggered.connect(lambda: self.open_settings(category="about"))
         self.menuBar().addAction(about)
@@ -215,8 +220,12 @@ class InkStructWindow(QtWidgets.QMainWindow):
         path = Path(path)
         suffix = path.suffix.lower()
         if suffix == ".inkdraw":
-            self.tabs.setCurrentWidget(self.drawing)
-            return self.drawing.request_open_path(path)
+            if self.tabs.currentWidget() is not self.drawing and self.drawing.panel and self.drawing.panel.close_blocker():
+                return False
+            started = self.drawing.request_open_path(path)
+            if started:
+                self.tabs.setCurrentWidget(self.drawing)
+            return started
         if suffix in {".inkdoc", ".inkreview", ".inktable"}:
             self.show_document()
             return self.editor.request_open_project(path)
@@ -272,8 +281,7 @@ class InkStructWindow(QtWidgets.QMainWindow):
 
     def choose_font_for_document(self, path):
         from .resources_ui import use_document_font
-        if use_document_font(self.editor, path, self):
-            self.show_document()
+        use_document_font(self.editor, path, self, applied=self.show_document)
 
     def show_document(self):
         self.tabs.setCurrentWidget(self.editor)

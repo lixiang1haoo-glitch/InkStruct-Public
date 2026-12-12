@@ -28,6 +28,7 @@ from PySide6 import QtCore, QtTest, QtWidgets
 from inkstruct.fonts.management_ui import DEFAULT_FONT_LABEL, DEFAULT_FONT_ROLE
 from inkstruct.fonts.ui import FontLibrary
 from inkstruct.global_defaults import GlobalDefaultsStore
+from inkstruct.studio_tokens import DARK, LIGHT
 from inkstruct.theme import use_platform_theme
 
 old, latest, other = map(Path, sys.argv[1:])
@@ -76,9 +77,17 @@ assert library.selected() == other
 assert library.list.selectedItems() == [row(other)]
 assert row(old).data(DEFAULT_FONT_ROLE)
 
-for mode in ("light", "dark"):
-    use_platform_theme(app, mode=mode)
+for mode, colors in (("light", LIGHT), ("dark", DARK)):
+    use_platform_theme(app, windows11_accents=True, mode=mode)
     app.processEvents()
+    for focus in (library.list, library.search):
+        focus.setFocus()
+        app.processEvents()
+        assert focus.hasFocus() and library.selected() == other
+        area = library.list.visualItemRect(row(other))
+        image = library.list.viewport().grab(area).toImage()
+        pixels = {image.pixelColor(x, y).name() for y in range(image.height()) for x in range(image.width())}
+        assert {colors["selected"], colors["onSelected"]}.issubset(pixels)
     for path in (old, other):
         option = QtWidgets.QStyleOptionViewItem()
         option.initFrom(library.list)

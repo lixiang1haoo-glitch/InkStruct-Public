@@ -1,7 +1,6 @@
 """Control a USB-connected N1 from the layout sidebar."""
 
 import base64
-import json
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from dataclasses import asdict, replace
@@ -10,6 +9,7 @@ from uuid import uuid4
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..app_shell import PaletteIcon
 from ..document.schema import digest
 from ..document.flow_template import FlowTemplate, same_layout_revision
 from ..plotter.adapters import adapt_page, can_export_with_image_omission
@@ -25,13 +25,17 @@ from ..plotter.qt_connection import N1Worker, serial_ports
 from ..plotter.schema import PlotPage
 from ..renderers.pages import page_draw
 from ..resource_catalog import workspace_for
-from ..settings_pages import label, scroll_page, section
+from ..settings_pages import label, scroll_page
 from ..theme import set_tone
 from ..plotter.docking import DockTrial, dock_from_mark, idle_xy
-from .machine_alignment import AlignmentDialog, FixturePlacement, PageOrientationDialog, page_context, template_family
+from .machine_alignment import (AlignmentDialog, FixturePlacement, PageOrientationDialog, cache_measured_paper,
+                                measured_paper_picture, page_context, template_family)
+from .machine_page_history import PageHistory
+from .machine_checkpoint import CheckpointDialog
 from .machine_page_work import PageWork, measure_page, prepare_page
-from .plugin_catalog import PLUGIN_ERRORS, PluginCatalog
-from .plugin_ui import PanelPlugins, PlotPluginDialog
+from .machine_motion_view import motion_view
+from .plugin_catalog import PluginCatalog
+from .plugin_ui import PanelPlugins
 from .position_nudge import PositionNudge
 from .pressure_dialog import PressureDialog
 
@@ -66,6 +70,7 @@ class MachinePreview(QtWidgets.QWidget):
         self.job = None
         self.point = None
         self.mark_points = ()
+        self.show_markers = True
         self.paths = {}
         self.review_path = {}
         self.paper = None
@@ -107,6 +112,10 @@ class MachinePreview(QtWidgets.QWidget):
     @staticmethod
     def add_path(paths, stroke):
         path = paths.setdefault(stroke.width_mm, QtGui.QPainterPath())
+        if len(stroke.points) == 1:
+            radius = stroke.width_mm / 4
+            path.addEllipse(QtCore.QPointF(*stroke.points[0]), radius, radius)
+            return
         path.moveTo(*stroke.points[0])
         for point in stroke.points[1:]:
             path.lineTo(*point)
@@ -128,6 +137,8 @@ class MachinePreview(QtWidgets.QWidget):
                                      self.area.right - self.area.left, self.area.bottom - self.area.top)
             scene = scene.united(boundary)
         target = QtCore.QRectF(self.rect()).adjusted(16, 16, -16, -16)
+        if target.isEmpty():
+            return
         scale = min(target.width() / scene.width(), target.height() / scene.height())
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         painter.translate(target.center())
@@ -159,6 +170,8 @@ class MachinePreview(QtWidgets.QWidget):
         if boundary:
             painter.setPen(QtGui.QPen(QtGui.QColor("#34946a"), 1 / scale, QtCore.Qt.PenStyle.DashLine))
             painter.drawRect(boundary)
+        if not self.show_markers:
+            return
         painter.setPen(QtGui.QPen(QtGui.QColor("#9a5c12"), 1 / scale))
         for x, y in self.mark_points:
             painter.drawLine(QtCore.QPointF(x - 1.8, y), QtCore.QPointF(x + 1.8, y))
@@ -177,6 +190,17 @@ class MachinePreview(QtWidgets.QWidget):
 PLOTTER_MOVEMENT_HINT = "写字机通电时，请用软件点动。开机期间请勿触碰笔架。"
 
 
+def prepare_position(page, registration, area):
+    """Check the full-page footprint once, in the placement worker, keeping preview and recovery."""
+    job = position_page(page, registration)
+    if area is not None:
+        try:
+            job.check_strokes(area)
+        except ValueError as error:
+            return job, str(error)
+    return job, ""
+
+
 class MachinePanel(QtWidgets.QWidget):
     page_selected = QtCore.Signal(int)
     status_changed = QtCore.Signal(str)
@@ -190,6 +214,7 @@ class MachinePanel(QtWidgets.QWidget):
     def __init__(self, parent, *, worker_factory=N1Worker, ports=serial_ports):
         super().__init__(parent)
         self.setObjectName("machine_control_panel")
+        self.preparation = None
         self.ports = ports
         self.port_records = ()
         self.snapshot = None
@@ -198,6 +223,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.paper_page = self.unplaced_preview = None
         self.journal = self.raw_page = None
         self.done, self.uncertain = 0, False
+        self.reviewing_start = False
         self.progress_error = ""
         self.outdated_progress = False
         self.plan_error = self.placement_error = ""
@@ -210,9 +236,11 @@ class MachinePanel(QtWidgets.QWidget):
         self.fixture_placement = self.inherited_placement = None
         self.page_report = False
         self.registration = self.confirmed_area = None
+        self.area_problem = ""
         self.job = None
         self.page_return = None
         self.completed_pages = set()
+        self.page_history = PageHistory()
         self.dock_trial = None
         self.dock_reset_feedback = ""
         self.setup_profile = None
@@ -253,9 +281,8 @@ class MachinePanel(QtWidgets.QWidget):
         self.scroll = scroll_page(body)
         root.addWidget(self.scroll)
 
-        self.connection = QtWidgets.QGroupBox("设备")
-        connect_layout = QtWidgets.QVBoxLayout(self.connection)
-        self.device_picker = QtWidgets.QComboBox()
+        from .machine_widgets import DevicePicker
+        self.device_picker = DevicePicker()
         self.device_picker.setAccessibleName("当前写字机")
         self.device_picker.currentIndexChanged.connect(
             lambda: self.select_profile(self.device_picker.currentData())
@@ -265,102 +292,72 @@ class MachinePanel(QtWidgets.QWidget):
         self.manage_devices = self.button("设备管理…", self.open_devices)
         self.device_picker.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.device_picker.setMinimumContentsLength(5)
-        connect_layout.addWidget(pair_widget((self.device_picker, self.link_button, self.manage_devices)))
-        connect_layout.addWidget(self.release_port_button)
         self.position_label = label("未连接")
-        connect_layout.addWidget(self.position_label)
         self.connection_hint = label(PLOTTER_MOVEMENT_HINT)
-        connect_layout.addWidget(self.connection_hint)
         self.initialize_button = self.button("初始化或恢复停靠点…", self.recovery_options)
-        connect_layout.addWidget(self.initialize_button)
-        controls.addWidget(self.connection)
 
-        writing = QtWidgets.QGroupBox("书写页")
-        write_layout = QtWidgets.QVBoxLayout(writing)
         self.page_list = QtWidgets.QListWidget()
         self.page_list.setAccessibleName("书写页面")
         self.page_list.setMaximumHeight(112)
-        write_layout.addWidget(self.page_list)
         self.progress = QtWidgets.QProgressBar()
         self.progress.hide()
-        write_layout.addWidget(self.progress)
         self.report = label("")
         self.report.hide()
-        write_layout.addWidget(self.report)
-        controls.addWidget(writing)
-
-        alignment = QtWidgets.QWidget()
-        paper = QtWidgets.QVBoxLayout(alignment)
-        paper.setContentsMargins(0, 0, 0, 0)
         self.alignment_status = label("当前页待对位")
-        paper.addWidget(self.alignment_status)
         self.align_button = self.button("设置纸面原点…", self.open_alignment)
         self.temp_button = self.button("临时对位…", self.toggle_temporary)
         self.orientation_reset = self.button("恢复本页 0°…", lambda: self.open_orientation_dialog(target=0))
         self.orientation_reset.setObjectName("reset_page_orientation")
         self.orientation_reset.hide()
-        paper.addWidget(pair_widget((self.temp_button, self.align_button, self.orientation_reset)))
-        self.align_toggle = section(controls, "对位状态与设置", alignment, expanded=True)
-        self.align_toggle.hide()
-
         self.preview_button = self.button("预览落笔区域", self.toggle_preview)
         self.preview_button.setCheckable(True)
         self.dry_button = self.button("抬笔试走", lambda: self.run_job("dry"))
-        controls.addWidget(pair_widget((self.preview_button, self.dry_button)))
         self.preview = MachinePreview()
         self.preview.setMinimumSize(0, 180)
-        controls.addWidget(self.preview)
         self.preview.hide()
         self.estimate_label = label("")
         self.estimate_label.setToolTip("累计本页书写作业用时，含作业中的暂停。中断后等待续写和回停靠点的时间不计入。")
-        controls.addWidget(self.estimate_label)
         self.route_stats = label("")
         self.route_stats.setToolTip("按已确认完成的笔画累计纸面落笔距离。")
-        controls.addWidget(self.route_stats)
         self.route_stats.hide()
         self.original_order = QtWidgets.QCheckBox("按原笔序书写")
         self.prefer_original_order = False
         self.original_order.toggled.connect(self.change_routing)
-        controls.addWidget(self.original_order)
 
-        self.nudge = self.motion_controls(self.jog)
+        self.nudge = self.motion_controls(self.jog, dock=True)
         self.nudge.resize(self.nudge.sizeHint())
-        self.manual_toggle = section(controls, "手动控制 · 抬笔点动", self.nudge, expanded=True)
         self.return_button = self.button("回停靠点", self.park_at_datum)
         self.pen_button = self.button("落笔", self.toggle_pen)
         self.pen_button.installEventFilter(self)
         self.moving_down = self.button("暂停并落笔", lambda: self.request_moving_pen(True))
         self.pen_row = pair_widget((self.return_button, self.pen_button, self.moving_down))
-        controls.addWidget(self.pen_row)
-        self.manual_toggle.toggled.connect(self.pen_row.setVisible)
-        self.manual_context = None
-        self.job_controls_shown = False
         self.motion_phase = ""
+        self.interrupted_return = False
         self.resume_hint = label("")
-        controls.addWidget(self.resume_hint)
         self.discard_job_button = self.button("取消续写记录…", self.discard_incomplete_job)
-        controls.addWidget(self.discard_job_button)
         self.discard_job_button.hide()
-        controls.addStretch()
 
         self.primary_hint = label("")
         self.primary_hint.setAccessibleName("当前操作说明")
         self.help_target = None
         self.next_action = self.button("", self.take_next_action)
         self.next_action.hide()
-        root.addWidget(pair_widget((self.primary_hint, self.next_action)))
         self.finish_stroke = self.button("写完本笔并保留进度", self.interrupt_after_stroke)
-        root.addWidget(self.finish_stroke)
-        self.write_button = self.button("开始书写…", self.handle_primary)
+        self.write_button = self.button("开始书写", self.handle_primary)
+        self.write_button.installEventFilter(self)
+        self.next_action.installEventFilter(self)
         self.write_button.setProperty("inkRole", "primary")
+        self.write_icon = PaletteIcon(self.write_button, None)
         self.stop_button = self.button("停止", self.stop)
         self.stop_button.setProperty("inkRole", "danger")
+        PaletteIcon(self.stop_button, "stop")
         actions = pair_widget((self.write_button, self.stop_button))
         self.plugin_commands = PanelPlugins(self, actions.layout(), self.write_button)
         self.mounted_plugins = ()
         self.plugin_feed = None
         self.active_write_feed = None
-        root.addWidget(actions)
+        from .machine_studio import StudioPanel
+        self.studio_panel = StudioPanel(self, root, controls, actions)
         self.confirm_dock_on_rest = False
         self.startup_pending = False
         self.worker = worker_factory(self)
@@ -418,7 +415,7 @@ class MachinePanel(QtWidgets.QWidget):
         with QtCore.QSignalBlocker(self.device_picker):
             self.device_picker.clear()
             if not self.profiles:
-                self.device_picker.addItem("请选择或添加设备", None)
+                self.device_picker.addItem("未选择", None)
             for item in self.profiles:
                 self.device_picker.addItem(item.name, item.id)
             if self.profile:
@@ -456,6 +453,8 @@ class MachinePanel(QtWidgets.QWidget):
         if self.device is not None and (old.serial, old.port) != (profile.serial, profile.port):
             raise ValueError("请断开设备后更改 USB 标识。")
         self._persist_profile(profile)
+        if old and old.id != profile.id:
+            self.message("")
         if not same_datum:
             self.frame = None
             if old and old.datum and self.connection_id:
@@ -508,6 +507,8 @@ class MachinePanel(QtWidgets.QWidget):
         if not keep_alignment:
             self.registration = self.inherited_placement = self.job = None
         if self.raw_page is not None:
+            self.completed_pages = self.page_history.bind(self, self.snapshot)
+            self.update_page_states()
             self.request_session()
         else:
             self.invalidate_registration()
@@ -639,18 +640,7 @@ class MachinePanel(QtWidgets.QWidget):
             return False
         return self.submit("return", self.frame, self.confirmed_area, self.motion_feed)
 
-    def recovery_options(self, *, sheet=False):
-        if self.device and not sheet and (self.needs_control_probe or not self.has_dock):
-            self.open_initialization()
-            return
-        if not sheet or not self.device or self.datum_located or self.dock_trial or self.startup_pending:
-            self.open_devices()
-            return
-        try:
-            records = self.store.sheets(self.profile)
-        except (ValueError, OSError) as error:
-            self.message(f"无法读取本机纸面原点：{error}", error=True)
-            return
+    def recovery_marks(self, records):
         family = template_family(self.template, self.snapshot) if self.snapshot else None
         options = []
         seen = set()
@@ -671,28 +661,61 @@ class MachinePanel(QtWidgets.QWidget):
             if (key not in seen and self.profile.accepts_sheet(record) and layout
                     and (layout["family"] != family or key in current_geometry)):
                 options.append((layout["title"], key, None))
+        return options
+
+    def recovery_options(self, *, sheet=False):
+        if (not self.device or self.busy or self.closing or self.datum_located or self.dock_trial
+                or self.startup_pending):
+            return
+        if not sheet:
+            if self.needs_control_probe or not self.has_dock:
+                self.open_initialization()
+            elif self.pen_raised:
+                self.confirm_physical_dock()
+            return
+        if self.needs_control_probe or not self.has_dock:
+            return
+        session, snapshot, template = self.connection_id, self.snapshot, self.template
+        try:
+            records = self.store.sheets(self.profile)
+            options = self.recovery_marks(records)
+        except (ValueError, OSError, TypeError, KeyError, AttributeError) as error:
+            self.message(f"无法读取本机纸面原点：{error}", error=True)
+            return
         if not options:
-            self.open_devices()
+            self.message("此设备尚无可用的实测纸面原点。请将笔尖移到原停靠点后确认位置。", error=True)
             return
         labels = [f"{i + 1}. {item[0]}" for i, item in enumerate(options)]
-        choice, ok = QtWidgets.QInputDialog.getItem(self, "恢复停靠点", "选择与当前纸张一致的实测版式",
+        owner = QtWidgets.QApplication.activeModalWidget() or self
+        choice, ok = QtWidgets.QInputDialog.getItem(owner, "使用纸面原点恢复", "选择与当前纸张一致的实测版式",
                                                     [*labels, "重新初始化…"], 0, False)
-        if not ok:
+        if (not ok or self.connection_id != session or self.busy or not self.device or self.closing
+                or self.snapshot is not snapshot or self.template is not template):
             return
         if choice not in labels:
             self.open_initialization()
             return
         title, key, index = options[labels.index(choice)]
-        if index is not None:
-            self.page_list.setCurrentRow(index)
-            if self.current_page_ready():
-                self.open_alignment()
-            else:
-                self.message("页面准备好后，点击「用本页恢复停靠点」。")
-            return
         record = records[key]
-        dialog = AlignmentDialog(self, key, record["layout"]["size"], PageAlignment(record["mark"]),
-                                 title, recovery=True, archived=True)
+        info = record.get("layout", {})
+        size = page_context(self.template, self.snapshot, index)[1] if index is not None else info["size"]
+        page = self.snapshot.pages[index] if index is not None else None
+        paths = (*page.preview_ops, *page.paint_ops) if page else ()
+        family = info.get("family") or (template_family(self.template, self.snapshot) if self.snapshot else "")
+        try:
+            backdrop = measured_paper_picture(self.store.path.parent, key, family, self.template, self.snapshot, index)
+        except (OSError, ValueError):
+            backdrop = QtGui.QImage()
+        try:
+            mark = PageAlignment(record["mark"])
+            mark.validate_size(*size)
+        except (KeyError, TypeError, ValueError) as error:
+            self.message(f"所选版式的纸面原点无效：{error}", error=True)
+            return
+        note = (f"当前仅显示纸面轮廓和实测原点（X {mark.a[0]:g}、Y {mark.a[1]:g} mm）。"
+                if backdrop.isNull() and not paths else "")
+        dialog = AlignmentDialog(self, key, size, mark, title, recovery=True,
+                                 archived=True, backdrop=backdrop, paths=paths, parent=owner, preview_note=note)
         try:
             dialog.exec()
         finally:
@@ -820,6 +843,18 @@ class MachinePanel(QtWidgets.QWidget):
             return True
         return False
 
+    def open_preparation(self):
+        if self.preparation is not None or self.closing:
+            return
+        from .machine_panel_preparation import PreparationDialog
+        dialog = self.preparation = PreparationDialog(self)
+        try:
+            dialog.present()
+        finally:
+            self.preparation = None
+            dialog.deleteLater()
+            self.refresh_buttons()
+
     def toggle_preview(self):
         self.preview_enabled = self.preview_button.isChecked()
         self.preview.setVisible(self.preview_enabled)
@@ -827,8 +862,9 @@ class MachinePanel(QtWidgets.QWidget):
             self.update_preview()
             self.scroll.ensureWidgetVisible(self.preview)
 
-    def positioned(self, job):
-        self.job = job
+    def positioned(self, result):
+        self.job, self.area_problem = result
+        self.update_page_states()
         self.update_preview()
         self.refresh_buttons()
 
@@ -852,7 +888,7 @@ class MachinePanel(QtWidgets.QWidget):
             try:
                 self.store.import_marks(self.profile, marks)
             except (OSError, ValueError) as error:
-                self.message(f"旧版纸面标记尚未导入：{error}", error=True)
+                self.message(f"旧版纸面原点尚未导入：{error}", error=True)
 
     def sheet_context(self):
         return page_context(self.template, self.snapshot, self.paper_page.index)
@@ -957,6 +993,7 @@ class MachinePanel(QtWidgets.QWidget):
             self.turning_mark_hint = key, self.profile.id, PageAlignment(fixture.alignment.a)
         self.temporary = None
         self.unplaced_preview = None
+        self.progress.hide()
         self.reload_sheet()
         self.update_page_states()
         self.message(text + " 请按书写页的标识摆放，并重新对位和抬笔试走。", page_specific=True)
@@ -1050,8 +1087,13 @@ class MachinePanel(QtWidgets.QWidget):
                 virtual = self.profile.datum.to_body(point, self.frame)
                 _, size, _, title = self.sheet_context()
                 layout = {"family": template_family(self.template, self.snapshot), "size": list(size),
-                          "title": f"{getattr(self.template, 'name', '普通页面')} · {title}"}
+                          "title": (title if getattr(self.template, 'name', None) == title
+                                    else f"{getattr(self.template, 'name', '普通页面')} · {title}")}
                 self.store.save_sheet(self.profile, key, mark.a, virtual, self.paper_page.index + 1, layout=layout)
+                try:
+                    cache_measured_paper(self.store.path.parent, key, self.template, self.paper_page.index)
+                except (OSError, ValueError):
+                    pass  # Optional preview. The saved measurement remains authoritative.
                 self.temporary = None
         else:
             raise ValueError("请先恢复停靠点。")
@@ -1075,10 +1117,13 @@ class MachinePanel(QtWidgets.QWidget):
             self.communication.record("界面提示", text)
         if error:
             self.machine_error.emit(text)
+        self.report_error = error
         self.page_report = page_specific
         self.report.setText(text)
         self.report.setVisible(bool(text))
         set_tone(self.report, "danger" if error else "status")
+        if hasattr(self, "studio_panel"):
+            self.studio_panel.refresh_report()
         show_in_workspace = self.is_moving or error
         self.status_changed.emit(f"写字机 · {text}" if text and show_in_workspace else "")
         self.machine_state.emit()
@@ -1153,10 +1198,10 @@ class MachinePanel(QtWidgets.QWidget):
             work.cancel()
             work.cache.clear()
         self.preview_source = None
+        self.completed_pages = self.page_history.bind(self, snapshot)
         self.snapshot = snapshot
         self.template = self.candidate_template
         self.import_legacy_marks()
-        self.completed_pages.clear()
         self.selected_pages = {}
         self.diagnostic_pages = {}
         if any(d.severity == "error" for d in snapshot.diagnostics):
@@ -1173,23 +1218,40 @@ class MachinePanel(QtWidgets.QWidget):
             self.message(self.plan_error, error=True, page_specific=True)
 
     def select_page(self, index):
+        if self.busy or self.closing:
+            # Disabled lists can still receive programmatic selection changes.
+            if self.raw_page is not None and index != self.raw_page.index:
+                with QtCore.QSignalBlocker(self.page_list):
+                    self.page_list.setCurrentRow(self.raw_page.index)
+            return
+        if self.raw_page is not None and index == self.raw_page.index:
+            return
         if index >= 0:
             self.change_page()
             if not hasattr(self, "layout_document"):
                 self.page_selected.emit(index)
 
     def update_page_states(self):
+        following = self.page_history.summary(self).next_index
         for index in range(self.page_list.count()):
-            if index in self.completed_pages:
+            active = index == self.page_list.currentRow()
+            angle = self.orientation_for(self.snapshot, index, self.template)
+            if active and self.busy == "write":
+                status = "已暂停" if self.motion_phase == "paused" else "书写中"
+            elif active and self.busy == "page-return":
+                status = "回停中"
+            elif index in self.completed_pages:
                 status = "已完成"
-            elif self.busy == "write" and index == self.page_list.currentRow():
-                status = "书写中"
-            elif self.snapshot.pages[index].paint_ops:
-                status = "待写"
-            else:
+            elif not self.snapshot.pages[index].paint_ops:
                 status = "无可书写笔迹"
+            elif index == following:
+                status = "待换纸"
+            elif angle is not None and not (active and self.registration):
+                status = "需重新对位"
+            else:
+                status = "待写"
             item = self.page_list.item(index)
-            turned = self.orientation_for(self.snapshot, index, self.template) == 180
+            turned = angle == 180
             face = item.font()
             if face.bold() != turned:
                 face.setBold(turned)
@@ -1227,6 +1289,7 @@ class MachinePanel(QtWidgets.QWidget):
             self.plan_error = f"本页预检失败：{error}"
             self.raw_page = PlotPage(index, paper.width_mm, paper.height_mm, ())
         self.registration = self.inherited_placement = self.job = self.unplaced_preview = None
+        self.update_page_states()
         self.progress.hide()
         self.progress.reset()
         if self.page_report:
@@ -1294,12 +1357,12 @@ class MachinePanel(QtWidgets.QWidget):
             self.original_order.setChecked(self.prefer_original_order)
         if self.journal:
             try:
-                self.done, self.uncertain = self.journal.read()
-                if self.done == len(page.strokes) and self.done > 0:
-                    self.completed_pages.add(page.index)
-                    self.update_page_states()
-                if self.journal.path.exists():
-                    data = json.loads(self.journal.path.read_bytes())
+                data = self.journal.read_record()
+                if data:
+                    self.done, self.uncertain = data["completed"], data["check_stroke"]
+                    if self.done == len(page.strokes) and self.done > 0:
+                        self.completed_pages.add(page.index)
+                        self.update_page_states()
                     current_route = data.get("route_version") == ROUTING_VERSION
                     if current_route or self.done == len(page.strokes):
                         self.journal = self.journal.restore_time(data)
@@ -1347,7 +1410,7 @@ class MachinePanel(QtWidgets.QWidget):
         self.prepare_session()
         self.unplaced_preview = None
         if self.paper_page.strokes and self.registration:
-            self.job = position_page(self.paper_page, self.registration)
+            self.job, self.area_problem = prepare_position(self.paper_page, self.registration, self.confirmed_area)
         self.update_preview()
         self.refresh_buttons()
 
@@ -1392,10 +1455,16 @@ class MachinePanel(QtWidgets.QWidget):
     def show_estimate(self, measured):
         self.page_timing = measured
         self.display_remaining()
+        if not self.busy:
+            self.studio_panel.refresh_estimate()
 
     def display_remaining(self):
+        if self.busy == "dry":
+            self.refresh_motion_metrics()
+            return
         timing = self.page_timing
         if timing is None:
+            self.refresh_motion_metrics()
             return
         total = len(timing.remaining_ink) - 1
         done = total if self.raw_page.index in self.completed_pages else self.done
@@ -1420,6 +1489,11 @@ class MachinePanel(QtWidgets.QWidget):
         prefix = self.journal.skipped_prefix if self.journal else 0
         self.route_stats.setText(f"已书写距离 {timing.remaining_ink[prefix] - ink_left:.1f} mm · 剩余书写距离 {ink_left:.1f} mm")
         self.route_stats.show()
+        self.refresh_motion_metrics()
+
+    def refresh_motion_metrics(self):
+        if self.busy in {"write", "dry"} and hasattr(self, "studio_panel"):
+            self.studio_panel.refresh_motion()
 
     @property
     def incomplete_job(self):
@@ -1505,6 +1579,7 @@ class MachinePanel(QtWidgets.QWidget):
 
     def apply_fixture(self):
         self.placement_error = ""
+        self.area_problem = ""
         fixture = self.fixture_placement
         if not self.datum_located or not fixture or not self.current_page_ready():
             return
@@ -1515,10 +1590,10 @@ class MachinePanel(QtWidgets.QWidget):
         self.registration, self.inherited_placement, self.job = registration, fixture, None
         page = self.paper_page
         if page.strokes:
-            key = (id(page), registration)
+            key = (id(page), registration, self.confirmed_area)
             small = len(page.strokes) <= 16 and sum(len(s.points) for s in page.strokes) <= 128
-            self.placement_work.request(key, position_page, (page, registration), self.positioned,
-                                        self.position_failed, immediate=small)
+            self.placement_work.request(key, prepare_position, (page, registration, self.confirmed_area),
+                                        self.positioned, self.position_failed, immediate=small)
         self.update_preview()
         self.refresh_buttons()
 
@@ -1589,6 +1664,8 @@ class MachinePanel(QtWidgets.QWidget):
             if self.available_port() is None:
                 return "未找到所选设备的串口。请连接设备并在设备管理中刷新。", None
             return "请连接所选写字机。", None
+        if self.startup_pending:
+            return "请等待开机自检结束，再核对笔架位置。", self.manage_devices
         if self.stepper_motion_blocker:
             return self.stepper_motion_blocker, self.manage_devices
         if not self.datum_located:
@@ -1608,39 +1685,22 @@ class MachinePanel(QtWidgets.QWidget):
                 return self.placement_error, None
             if self.registration:
                 return "正在计算本页落笔位置…", None
-            return "请设置本版式的纸面原点。", self.align_button
+            return "待对位，请设置本版式的纸面原点。", self.align_button
         if not self.pen_raised:
             return "开始书写前请先抬笔。", self.pen_button
         if self.orientation_trial_needed():
             return "请先对当前摆放方向完成抬笔试走。", self.dry_button
         return "", None
 
-    def refresh_control_sections(self, retained):
-        active = self.busy in {"dry", "write", "page-return"}
-        if active != self.job_controls_shown:
-            self.job_controls_shown = active
-            self.align_toggle.setVisible(active)
-            self.align_toggle.setChecked(not active)
-        context = self.device is not None, retained
-        if context != self.manual_context:
-            self.manual_context = context
-            self.manual_toggle.setChecked(context[0])
-        self.manual_toggle.setVisible(not active)
-        self.nudge.setVisible(not active and self.manual_toggle.isChecked())
-        self.return_button.setVisible(not active)
-        self.pen_row.setVisible(self.can_pause_for_pen or self.manual_toggle.isChecked() and not active)
-
     def refresh_buttons(self, *_):
         busy, connected = self.busy is not None or self.closing, self.device is not None
         retained = bool(getattr(self.worker, "retained_port", None))
         moving = self.is_moving
-        canceling = moving and self.worker.control.stop_requested.is_set()
         available = connected and not busy
         positioning = available
         safe = positioning and self.datum_located
         ready = self.current_page_ready()
         document_ready = self.candidate is not None and self.candidate[0] is self.snapshot
-        self.refresh_control_sections(retained)
         self.discard_job_button.setVisible(not busy and self.incomplete_job)
         self.page_list.setEnabled(document_ready and not busy)
         self.device_picker.setEnabled(not connected and not retained and not busy)
@@ -1653,12 +1713,13 @@ class MachinePanel(QtWidgets.QWidget):
         needs_datum = connected and not self.datum_located
         self.initialize_button.setVisible(needs_datum)
         self.connection_hint.setVisible(self.profile is not None)
-        self.initialize_button.setText("恢复停靠点…" if self.has_dock else "开始初始化…")
+        self.initialize_button.setText("确认当前位置就是原停靠点" if self.has_dock else "开始初始化…")
         if self.needs_control_probe:
             self.initialize_button.setText("开始设备识别…")
-        self.initialize_button.setEnabled(positioning)
+        self.initialize_button.setEnabled(bool(positioning and needs_datum and not self.dock_trial and not self.startup_pending
+                                               and (self.needs_control_probe or not self.has_dock or self.pen_raised)))
         self.align_button.setEnabled(bool(ready and available and not self.dock_trial and not self.startup_pending))
-        self.align_button.setText("用本页恢复停靠点…" if needs_datum else
+        self.align_button.setText("使用纸面原点恢复…" if needs_datum else
                                   "重新对位…" if self.page_orientation is not None else "设置纸面原点…")
         self.temp_button.setVisible(self.page_orientation is None)
         self.orientation_reset.setVisible(self.page_orientation == 180)
@@ -1671,36 +1732,32 @@ class MachinePanel(QtWidgets.QWidget):
         self.refresh_motion_controls(self.nudge, positioning and self.datum_located)
         self.refresh_pen_button(self.pen_button)
         self.moving_down.setText("原地落笔" if self.can_pause_for_pen and
-                                 self.worker.control.pause_at_idle.is_set() else "暂停并落笔")
+                                 self.motion_phase == "paused" else "暂停并落笔")
         self.moving_down.setVisible(self.can_pause_for_pen)
         self.moving_down.setEnabled(self.pen_button.isEnabled())
         self.return_button.setEnabled(safe and self.pen_raised)
-        self.dry_button.setEnabled(safe and ready and self.job is not None)
+        self.dry_button.setEnabled(safe and ready and self.job is not None and not self.area_problem
+                                   and not self.startup_pending and not self.stepper_motion_blocker)
         self.help_target = None
-        if moving:
-            paused = self.worker.control.pause_at_idle.is_set()
-            self.write_button.setText("继续" if paused else "暂停")
-            self.write_button.setEnabled(not canceling)
-            if canceling:
-                hint = "已请求停止，正在等待设备停稳。"
-            elif self.busy == "page-return" or self.worker.control.returning_after_stop:
-                hint = "正在抬笔回停靠点。"
-            elif paused and self.motion_phase == "paused":
-                hint = "设备已暂停。"
-            elif paused or self.motion_phase == "pausing":
-                hint = "正在等待设备暂停…"
-            elif self.busy == "write":
-                hint = "正在写完当前笔。" if self.worker.control.finish_stroke.is_set() else "正在书写所选页。"
-            elif self.busy == "dry":
-                hint = "正在抬笔试走。"
-            else:
-                hint = "设备正在执行当前操作。"
+        motion = motion_view(self)
+        if motion:
+            text = "继续" if motion.paused else "暂停"
+            self.write_button.setText(motion.primary_text if motion.pending else text)
+            self.write_icon.set_name(None if motion.pending else "play" if motion.paused else "pause")
+            self.write_button.setEnabled(motion.primary_enabled)
+            hint = motion.title + "。" + motion.description
             blocker = ""
         else:
-            self.write_button.setText("核对纸面并续写…" if self.done or self.uncertain else "开始书写…")
+            self.write_icon.set_name(None)
+            self.write_button.setText("核对纸面并续写…" if self.done or self.uncertain else "开始书写")
             if self.outdated_progress or (self.raw_page and self.done and self.done == len(self.raw_page.strokes)):
                 self.write_button.setText("换纸后重写本页…")
             blocker, self.help_target = self.write_blocker(retained, document_ready, ready)
+            # A trial always covers the full page. Resuming a subset is checked
+            # separately by run_job against its actual starting stroke.
+            if self.job and self.area_problem and (self.help_target is self.dry_button or
+                    (not blocker and not self.uncertain and self.done in (0, len(self.job.strokes)))):
+                blocker, self.help_target = self.area_problem, None
             self.write_button.setEnabled(not blocker)
             if blocker:
                 hint = ("续写记录或笔迹准备失败，请查看本页报告。" if self.progress_error and blocker == self.progress_error else blocker)
@@ -1709,28 +1766,42 @@ class MachinePanel(QtWidgets.QWidget):
             elif self.done and self.done == len(self.raw_page.strokes):
                 hint = "本页已写完，请换纸后再开始。"
             elif self.uncertain:
-                hint = f"请从第 {self.done + 1} 笔起核对纸面。"
+                hint = f"{self.confirmed_stroke_text(self.done)}，请从第 {self.done + 1} 笔起核对纸面。"
             elif self.done:
                 hint = self.confirmed_stroke_text(self.done) + "，请核对纸面后续写。"
+            elif self.job is not None and self.orientation_trial_job is self.job:
+                hint = "抬笔试走已完成，可以开始书写。"
             else:
-                hint = f"第 {self.raw_page.index + 1} 页已就绪。"
+                hint = "已就绪，可以开始书写。"
+        page_index = self.page_list.currentRow()
+        if page_index >= 0 and (not moving or self.busy in {"write", "dry", "page-return"}):
+            hint = f"第 {page_index + 1} 页 · {hint}"
+        if not busy and self.help_target is None:
+            if not connected:
+                self.help_target = self.link_button if self.link_button.isEnabled() else self.manage_devices
+            elif needs_datum and not self.stepper_motion_blocker:
+                self.help_target = self.initialize_button
         self.next_action.setVisible(self.help_target is not None and self.help_target.isEnabled())
         if self.help_target is not None:
             self.next_action.setText(self.help_target.text())
         self.primary_hint.setText(hint)
         self.primary_hint.setToolTip(blocker or hint)
-        self.write_button.setToolTip(blocker or hint)
+        self.write_button.setToolTip(hint)
         set_tone(self.primary_hint, "warning" if blocker else "status")
-        self.finish_stroke.setVisible(self.busy == "write")
-        self.finish_stroke.setEnabled(self.busy == "write" and not canceling)
+        writing = motion is not None and motion.stage == "write"
+        self.finish_stroke.setVisible(writing)
+        self.finish_stroke.setEnabled(writing and motion.primary_enabled)
         self.stop_button.setVisible(moving)
-        self.stop_button.setEnabled(not self.closing and not canceling)
+        self.stop_button.setEnabled(bool(motion and motion.stop_enabled))
         if self.busy != "write":
             plugins = self.plugin_catalog.active()
             if plugins != self.mounted_plugins:
                 self.plugin_commands.reload(plugins)
                 self.mounted_plugins = plugins
         self.plugin_commands.refresh(bool(ready and self.paper_page.strokes), busy)
+        self.studio_panel.refresh(blocker, ready, retained)
+        if self.preparation is not None:
+            self.preparation.refresh()
         self.machine_state.emit()
 
     def submit(self, kind, *args):
@@ -1875,8 +1946,8 @@ class MachinePanel(QtWidgets.QWidget):
         else:
             self.submit("disconnect")
 
-    def motion_controls(self, move, *, z_feed=None):
-        pad = PositionNudge("抬笔点动", unit="mm", minimum=.1, maximum=100, plotter=True, z_feed=z_feed)
+    def motion_controls(self, move, *, z_feed=None, dock=False):
+        pad = PositionNudge("抬笔点动", unit="mm", minimum=.1, maximum=100, plotter=True, z_feed=z_feed, dock=dock)
         pad.moved.connect(move)
         pad.feed_changed.connect(self.change_feed)
         return pad
@@ -1920,10 +1991,19 @@ class MachinePanel(QtWidgets.QWidget):
 
     @property
     def can_pause_for_pen(self):
+        if self.busy == "write" and self.worker.control and self.worker.control.finish_stroke.is_set():
+            # A new pause would leave a finishing job waiting for a disabled Resume.
+            return False
         return self.is_moving and self.busy not in {
             "pen", "probe-units", "setup-z", "pressure-z", "setup-xy", "setup-line", "pressure-line"}
 
     def eventFilter(self, watched, event):
+        if watched in (getattr(self, "write_button", None), getattr(self, "next_action", None)):
+            event_type = QtCore.QEvent.Type
+            if event.type() == event_type.MouseButtonDblClick:
+                return True
+            if event.type() == event_type.KeyPress and event.isAutoRepeat():
+                return True
         if (watched is getattr(self, "pen_button", None) and not watched.isEnabled()
                 and event.type() == QtCore.QEvent.Type.MouseButtonPress):
             self.communication.pen_click("落笔" in watched.text(), f"{watched.text()} · {watched.toolTip()}", blocked=True)
@@ -1933,7 +2013,7 @@ class MachinePanel(QtWidgets.QWidget):
         moving = self.can_pause_for_pen
         down = self.device is not None and not self.pen_raised
         if moving:
-            button.setText("原地抬笔" if self.worker.control.pause_at_idle.is_set() else "暂停并抬笔")
+            button.setText("原地抬笔" if self.motion_phase == "paused" else "暂停并抬笔")
         else:
             button.setText("抬笔" if down else "落笔")
         reason = ""
@@ -1966,7 +2046,8 @@ class MachinePanel(QtWidgets.QWidget):
             return
         self.device = status
         self.show_position()
-        self.message("已暂停，笔尖已抬起。" if self.pen_raised else "已暂停，笔尖已落下。")
+        if control.pause_at_idle.is_set() and not control.stop_requested.is_set():
+            self.message("已暂停，笔尖已抬起。" if self.pen_raised else "已暂停，笔尖已落下。")
         self.refresh_buttons()
 
     def toggle_pen(self):
@@ -1989,44 +2070,7 @@ class MachinePanel(QtWidgets.QWidget):
             self.start_writing()
 
     def open_plot_plugin(self, view, plugin=None):
-        if self.busy or self.closing or not self.current_page_ready() or not self.paper_page.strokes:
-            return
-        page, job, connection = self.paper_page, self.job, self.connection_id
-
-        def blocker():
-            if self.paper_page is not page or self.job is not job or self.connection_id != connection:
-                return "书写任务已有变化，请关闭弹窗后重新选择起笔。"
-            if self.outdated_progress:
-                return "此页已有旧版笔序记录。请先在写字机面板核对并清除该记录。"
-            retained = bool(getattr(self.worker, "retained_port", None))
-            return self.write_blocker(retained, self.candidate is not None, self.current_page_ready())[0]
-
-        try:
-            if plugin and plugin.options:
-                options = self.plugin_catalog.options_for(plugin)
-                state = {key: {"initial": options.get(key, value["initial"])}
-                         if type(options.get(key)) is type(value["initial"]) else value
-                         for key, value in view["state"].items()}
-                view = {**view, "state": state}
-            order = "原笔顺" if self.original_order.isChecked() else "路径优化"
-            dialog = PlotPluginDialog(self, view, page, blocker, order)
-        except PLUGIN_ERRORS as error:
-            self.message(f"无法打开插件界面 · {error}", error=True)
-            return
-        try:
-            if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted or dialog.selection is None:
-                return
-            problem = blocker()
-            if problem:
-                self.message(problem, error=True)
-                return
-            index = dialog.selection - 1
-            if index >= len(job.strokes) or job.strokes[index].name != page.strokes[index].stroke_id:
-                self.message("预览笔序与作业不一致，请重新打开插件。", error=True)
-                return
-            self.start_writing(manual_start=index)
-        finally:
-            dialog.deleteLater()
+        self.plugin_commands.open_dialog(view, plugin)
 
     def pressure_for(self, job, start=0):
         if not self.profile or job is None or not any(
@@ -2103,49 +2147,93 @@ class MachinePanel(QtWidgets.QWidget):
             return f"已跳过前 {skipped} 笔，已确认书写 {max(0, done - skipped)} 笔"
         return f"已确认完成 {done} 笔"
 
-    def start_writing(self, *, manual_start=None):
-        if self.job is None or not self.pen_raised or not self.current_page_ready():
+    def start_writing(self, *, manual_start=None, proposal_blocker=None):
+        if (self.busy or self.closing or self.reviewing_start or self.job is None or not self.pen_raised
+                or self.progress_error or not self.current_page_ready()):
             return
         if self.orientation_trial_needed():
             self.message("请先对当前摆放方向完成抬笔试走。", page_specific=True)
             return
         if manual_start is not None and (self.outdated_progress or not 0 <= manual_start < len(self.job.strokes)):
             return
-        job, connection = self.job, self.connection_id
-        start = self.done if manual_start is None else manual_start
-        if self.uncertain and manual_start is None:
-            try:
-                end = self.journal.review_through() if self.journal else start + 1
-            except (ValueError, OSError) as error:
-                self.message(str(error), error=True)
-                return
-            if end > start + 1:
-                count, accepted = QtWidgets.QInputDialog.getInt(
-                    self, "核对纸面", f"请核对第 {start+1} 至 {end} 笔。纸面上最后完整写到第几笔？",
-                    start, start, end)
-                if not accepted:
-                    return
-                start = count
-            else:
-                box = QtWidgets.QMessageBox(self)
-                box.setWindowTitle("核对中断笔")
-                box.setText(f"请在原稿上核对第 {start + 1} 笔。未写完整可重写，已完整可从下一笔继续。")
-                rewrite = box.addButton("重写这一笔", QtWidgets.QMessageBox.ButtonRole.ActionRole)
-                skip = box.addButton("从下一笔继续", QtWidgets.QMessageBox.ButtonRole.ActionRole)
-                box.setDefaultButton(box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel))
-                box.exec()
-                if box.clickedButton() == skip:
-                    start += 1
-                elif box.clickedButton() != rewrite:
-                    return
+        if manual_start is None and not (self.done or self.uncertain or self.outdated_progress):
+            # An ordinary first write uses only the device's verified work area.
+            # Without one the controller applies its usual pen-up travel checks.
+            self.run_job("write")
+            return
+        self.reviewing_start = True
+        try:
+            self.review_writing(manual_start, proposal_blocker)
+        except (ValueError, OSError) as error:
+            self.message(f"无法核对续写记录。{error}", error=True)
+        finally:
+            self.reviewing_start = False
+
+    def review_writing(self, manual_start, proposal_blocker):
+        job, journal = self.job, self.journal
+        page, snapshot = self.paper_page, self.snapshot
+        connection, profile, frame = self.connection_id, self.profile, self.frame
+        position, area, angle = self.device.position, self.confirmed_area, self.page_orientation
+        record = journal.read_record() if journal else None
+        if (self.done or self.uncertain) and (not record or
+                (record["completed"], record["check_stroke"]) != (self.done, self.uncertain)):
+            raise ValueError("进度已变化，请重新选择本页。")
+
+        def check_context():
+            if (self.busy or self.closing or not self.current_page_ready()
+                    or self.job is not job or self.paper_page is not page or self.snapshot is not snapshot
+                    or self.page_list.currentRow() != job.index or self.journal is not journal
+                    or self.connection_id != connection or self.profile != profile or self.frame != frame
+                    or not self.pen_raised or self.device.position != position or self.confirmed_area != area
+                    or self.page_orientation != angle or self.orientation_trial_needed()
+                    or self.progress_error or (journal and record != journal.read_record())):
+                raise ValueError("页面、设备或作业状态已变化，请重新核对。")
+            if proposal_blocker and (problem := proposal_blocker()):
+                raise ValueError(problem)
+
         placement_note = ""
         if (self.done or self.uncertain) and self.saved_placement:
             old = self.saved_placement
             setup_note = f"（{old['setup']}）" if old['setup'] not in ('默认摆放', '纸面原点') else ""
             placement_note = f"上次对位{setup_note}的纸面原点为 {old['anchor']} mm。"
             if {key: value for key, value in old.items() if key != "pressure_heights"} != self.placement_details():
-                placement_note += "本次连接或对位已变化，请确认笔尖仍对准原稿的同一标记。"
-        title = "原稿已对位，继续书写" if start or self.uncertain else "开始书写"
+                placement_note += "本次连接或对位已变化，请确认笔尖仍对准原稿的同一纸面原点。"
+        if self.uncertain and manual_start is None:
+            through = record.get("review_through", self.done + 1)
+
+            def preview_details(start):
+                check_context()
+                return self.writing_details(job, start, placement_note + "请确认纸张、方向和对位正确。")
+
+            dialog = CheckpointDialog(self, page, self.done, through, angle, preview_details)
+            try:
+                if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted or dialog.start is None:
+                    return
+                check_context()
+                start = dialog.start
+                if start == len(job.strokes):
+                    try:
+                        replace(journal, placement=self.saved_placement).save(start, False)
+                    except OSError as error:
+                        self.message(f"无法保存末笔核对结果，请重试。{error}", error=True)
+                        return
+                    self.prepare_session()
+                    self.update_preview()
+                    self.refresh_buttons()
+                    self.message("本页笔迹已核对完成。请核对笔架的实际位置。", page_specific=True)
+                    return
+                mapping = dialog.mapping
+                local_area = dialog.area if dialog.use_area.isChecked() else None
+            finally:
+                dialog.deleteLater()
+            if mapping == self.pressure_for(job, start):
+                self.run_job("write", start=start, local_area=local_area)
+            else:
+                self.message("压力映射已变化，请重新核对。", error=True)
+            return
+
+        start = self.done if manual_start is None else manual_start
+        title = "原稿已对位，继续书写" if start else "开始书写"
         text = f"{placement_note}第 {job.index + 1} 页 · 已有 {start} 笔可跳过。请确认当前纸张、页面和对位正确。"
         if manual_start is not None:
             title = "开始断墨续写"
@@ -2153,9 +2241,27 @@ class MachinePanel(QtWidgets.QWidget):
                     f"本次跳过前 {start} 笔。请确认当前纸张、页面和对位正确。")
         elif self.outdated_progress or (self.done == len(job.strokes) and not self.uncertain):
             title = "在新纸上重写本页"
-            record = "有旧版中断记录" if self.outdated_progress else "已有完整书写记录"
-            text = f"第 {job.index + 1} 页{record}。确认已经换上空白纸，要从第一笔重新书写？"
+            record_label = "有旧版中断记录" if self.outdated_progress else "已有完整书写记录"
+            text = f"第 {job.index + 1} 页{record_label}。确认已经换上空白纸，要从第一笔重新书写？"
             start = 0
+        text, mapping, local_area = self.writing_details(job, start, text)
+        checkbox = None
+        if local_area is not None:
+            checkbox = QtWidgets.QCheckBox("我已核实上述区域，仅本次书写使用")
+            if not self.confirm(title, text, checkbox):
+                return
+        elif (manual_start is None or placement_note or mapping is not None
+              or (self.saved_placement and self.saved_placement.get("pressure_heights"))):
+            if not self.confirm(title, text):
+                return
+        check_context()
+        if mapping != self.pressure_for(job, start):
+            self.message("压力映射已变化，请重新核对。", error=True)
+            return
+        verified = local_area if checkbox is not None and checkbox.isChecked() else None
+        self.run_job("write", start=start, local_area=verified, manual=manual_start is not None)
+
+    def writing_details(self, job, start, text):
         mapping = self.pressure_for(job, start)
         if mapping is not None:
             text += f"\n压力映射 · 轻笔 {mapping.light:g} mm，重笔 {mapping.heavy:g} mm。"
@@ -2166,28 +2272,15 @@ class MachinePanel(QtWidgets.QWidget):
         text += " 写完后将抬笔回停靠点。"
         position = self.device.position[:2]
         local_area = None
-        checkbox = None
         if self.confirmed_area is None:
             local_area = job.clearance_box(position, PIN_INTERIOR_MM, return_target=return_target, start_index=start)
             text += (f"\n\n本页运动范围（含笔间移动及边缘余量），相对当前笔尖："
                      f"\n设备 X 方向 {local_area.left - position[0]:+.1f} 至 {local_area.right - position[0]:+.1f} mm"
                      f"\n设备 Y 方向 {local_area.top - position[1]:+.1f} 至 {local_area.bottom - position[1]:+.1f} mm。"
                      "\n核实整块区域均可到达并避开夹具后，可勾选下项，启用本次作业范围内的连续空走。")
-            checkbox = QtWidgets.QCheckBox("我已核实上述区域，仅本次书写使用")
-            accepted = self.confirm(title, text, checkbox)
         else:
-            try:
-                job.check(self.confirmed_area, position, start_index=start)
-            except ValueError as error:
-                self.message(str(error), error=True)
-                return
-            accepted = (manual_start is not None and not placement_note and mapping is None and not previous_mapping) or self.confirm(title, text)
-        if (accepted and self.job is job and self.device and self.device.position[:2] == position
-                and connection == self.connection_id and mapping == self.pressure_for(job, start)):
-            area = local_area if checkbox is not None and checkbox.isChecked() else None
-            if self.run_job("write", start=start, local_area=area, manual=manual_start is not None):
-                self.completed_pages.discard(job.index)
-                self.update_page_states()
+            job.check(self.confirmed_area, position, start_index=start)
+        return text, mapping, local_area
 
     def set_plugin_feed(self, xy, z):
         self.plugin_feed = (self.job, self.profile, self.connection_id, xy, z)
@@ -2203,6 +2296,8 @@ class MachinePanel(QtWidgets.QWidget):
         return self.motion_feed, self.profile.job_z_feed
 
     def run_job(self, kind, *, start=0, local_area=None, manual=False):
+        if self.busy or self.closing:
+            return False
         job = self.job
         area = self.confirmed_area
         if kind == "write" and area is None:
@@ -2258,6 +2353,7 @@ class MachinePanel(QtWidgets.QWidget):
         if self.submit(kind, job, area, feed, options):
             if kind == "dry":
                 self.orientation_trial_job = None
+                self.elapsed_timer.start()
             self.preview_button.setChecked(False)
             self.toggle_preview()
             self.resume_hint.hide()
@@ -2268,7 +2364,9 @@ class MachinePanel(QtWidgets.QWidget):
                 self.journal = timed_journal
                 self.outdated_progress = False
                 self.elapsed_timer.start()
+                self.page_history.begin(self)
                 self.completed_pages.discard(job.index)
+                self.update_page_states()
                 self.run_start = self.done = start
                 self.run_position = self.device.position
                 self.run_clock = None
@@ -2281,6 +2379,7 @@ class MachinePanel(QtWidgets.QWidget):
                                     else "%v / %m 笔 · %p%")
             self.progress.setValue(start)
             self.progress.show()
+            self.refresh_motion_metrics()
             return True
         return False
 
@@ -2304,13 +2403,16 @@ class MachinePanel(QtWidgets.QWidget):
     def on_phase(self, phase):
         if not self.closing and self.is_moving:
             self.motion_phase = phase
-            if self.busy == "write" and self.run_clock is not None:
-                self.run_clock.phase(phase, monotonic())
-            running = "设备正在执行…"
-            if self.busy == "page-return" or (self.worker.control and self.worker.control.returning_after_stop):
-                running = "正在抬笔回停靠点…"
-            self.message({"running": running, "pausing": "正在等待设备暂停…",
-                          "paused": "设备已暂停。"}[phase])
+            if self.busy == "write":
+                self.update_page_states()
+                if self.run_clock is not None:
+                    self.run_clock.phase(phase, monotonic())
+            motion = motion_view(self)
+            if motion and (motion.pending or motion.stage == "return" or getattr(self.worker, "page_failure", None)):
+                self.message(motion.title + "…")
+            else:
+                self.message({"running": "设备正在执行…", "pausing": "正在等待设备暂停…",
+                              "paused": "设备已暂停。"}[phase])
             if self.worker.control is not None:
                 self.refresh_buttons()
 
@@ -2321,12 +2423,18 @@ class MachinePanel(QtWidgets.QWidget):
     def on_progress(self, done, total):
         if self.closing or self.busy not in {"write", "dry"}:
             return
+        if not self.job or total != len(self.job.strokes) or not 0 <= done <= total:
+            return
+        if done < (self.done if self.busy == "write" else self.progress.value()):
+            return
         self.progress.setValue(done)
         if self.busy == "write":
             self.done, self.uncertain = done, False
             if self.run_clock is not None:
                 self.run_eta_elapsed = self.run_clock.elapsed(monotonic())
             self.display_remaining()
+        else:
+            self.refresh_motion_metrics()
         if done == total:
             self.message("指令已发送，正在等待设备抬笔和 Idle…")
 
@@ -2336,27 +2444,31 @@ class MachinePanel(QtWidgets.QWidget):
             self.update_estimate()
 
     def toggle_pause(self):
-        if not self.is_moving or self.worker.control.stop_requested.is_set():
+        motion = motion_view(self)
+        if not motion or not motion.primary_enabled:
             return
         control = self.worker.control
-        if control.pause_at_idle.is_set():
+        if motion.paused:
             control.resume_idle()
         else:
             control.request_idle_pause(self.profile.pen_drive.up)
         self.refresh_buttons()
 
     def interrupt_after_stroke(self):
-        if self.busy == "write":
+        motion = motion_view(self)
+        if motion and motion.stage == "write" and motion.primary_enabled:
             self.worker.control.finish_stroke.set()
             self.worker.control.resume_idle()
             self.worker.control.pause_requested.clear()
             self.message("正在写完当前笔，抬笔后将保留本页进度。")
+            self.refresh_buttons()
 
     def stop(self):
         self.communication.record("用户操作", "停止")
         if self.busy is not None:
             control = self.worker.control
-            control.park_on_stop = self.busy in {"write", "dry"} and not control.returning_after_stop
+            control.park_on_stop = (self.busy in {"write", "dry"} and not control.returning_after_stop
+                                    and not getattr(self.worker, "page_failure", None))
             control.stop_requested.set()
             self.refresh_buttons()
             self.message("正在停止设备…")
@@ -2398,8 +2510,9 @@ class MachinePanel(QtWidgets.QWidget):
             self.stop_write_clock()
         self.busy = None
         self.device = status
-        if kind == "dry" and self.page_orientation is not None:
+        if kind == "dry":
             self.orientation_trial_job = self.job
+            self.elapsed_timer.stop()
         if kind in {"connect", "disconnect", "pen", "setup-z", "pressure-z", "pressure-line"}:
             self.pen_height_uncertain = False
         message = {"disconnect": "已断开。", "dry": "抬笔试走完成，可以开始书写。",
@@ -2439,7 +2552,7 @@ class MachinePanel(QtWidgets.QWidget):
                 if self.startup_pending:
                     message = "请等待开机自检和移动全部结束，然后恢复停靠点。"
                 elif self.has_dock:
-                    message = "已连接。请确认原停靠点，或用已实测的纸面标记恢复位置。"
+                    message = "已连接。请确认笔尖在原停靠点，或使用已实测的纸面原点恢复。"
                 else:
                     message = "已连接。请完成写字机初始化。"
                 if self.pending_stepper_restore is not None:
@@ -2476,7 +2589,7 @@ class MachinePanel(QtWidgets.QWidget):
             if control.interrupted_cleanly:
                 message = "本笔已写完并抬笔，已保留本页进度。"
             else:
-                self.completed_pages.add(self.page_list.currentRow())
+                self.completed_pages.add(self.raw_page.index)
                 self.done, self.uncertain = len(self.raw_page.strokes), False
                 if self.journal and self.journal.skipped_prefix:
                     message = self.confirmed_stroke_text(self.done) + "。设备已抬笔。"
@@ -2486,6 +2599,8 @@ class MachinePanel(QtWidgets.QWidget):
             self.temporary = None
             # Queue the return before refreshing page markers and rebuilding its placement.
             returning = move is not None and self.submit("page-return", *move)
+            if returning:
+                self.update_page_states()
             self.reload_sheet()
             if returning:
                 self.show_position()
@@ -2509,6 +2624,9 @@ class MachinePanel(QtWidgets.QWidget):
             except (TypeError, ValueError):
                 self.invalidate_datum()
                 message = "未确认停靠。请恢复停靠点。"
+            else:
+                if kind == "page-return" and not self.interrupted_return:
+                    self.page_history.returned(self)
         self.show_position()
         self.update_estimate()
         self.update_page_states()
@@ -2523,6 +2641,8 @@ class MachinePanel(QtWidgets.QWidget):
             return
         if kind == "write":
             self.stop_write_clock()
+        if kind == "dry":
+            self.elapsed_timer.stop()
         if kind == "idle-delay":
             self.stepper_request = None
             if self.pending_stepper_restore is not None:

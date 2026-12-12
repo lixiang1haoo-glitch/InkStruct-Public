@@ -12,7 +12,7 @@ from .punctuation import capture_character
 from .recommended_capture import recording_stages, remaining_entries
 from .symbol_capture import parse_symbol_file
 from .symbol_reuse import capture_inventory
-from .symbol_task_dialog import SymbolTaskDialog
+from .symbol_task_dialog import SPECIMEN_GROUPS, SymbolTaskDialog, display_text
 from .symbol_tasks import TASK_GROUPS
 
 
@@ -376,6 +376,7 @@ class CaptureTaskDialog(QtWidgets.QDialog):
 
     def update_plan(self):
         self.entries = ()
+        groups = ()
         all_entries, existing, problem, status = (), 0, "", ""
         imported = self.sources.currentIndex() == 1
         ready = False
@@ -453,22 +454,26 @@ class CaptureTaskDialog(QtWidgets.QDialog):
                 text += f"\n待录 {sum(char in self.missing for char, _, _ in stage.entries)} 字"
             button.setText(text)
             button.setChecked(key == self.stage.key)
-        self.refresh_preview(all_entries if show_all else self.entries, ready)
+        self.refresh_preview(all_entries if show_all else self.entries, ready, groups)
 
-    def refresh_preview(self, displayed, ready):
+    def refresh_preview(self, displayed, ready, groups):
         remaining = frozenset((char, index) for char, _, index in self.entries)
-        key = tuple(displayed), ready, remaining
+        key = tuple(displayed), ready, remaining, tuple(groups)
         if key == getattr(self, "_preview_key", None):
             return
         self._preview_key = key
         self.preview.clear()
         for char, count, index in displayed:
-            label = char if count == 1 else f"{char}\n{count} 份"
+            group = groups[index] if groups else None
+            glyph = display_text(group, char)
+            label = glyph if count == 1 else f"{glyph}\n{count} 份"
             if count == 0:
-                label = f"{char}\n复用"
+                label = f"{glyph}\n复用"
             item = QtWidgets.QListWidgetItem(label)
             item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             font = item.font()
+            if group in SPECIMEN_GROUPS and self.selection.specimen_families:
+                font.setFamilies(self.selection.specimen_families)
             font.setPointSize(15)
             item.setFont(font)
             if ready and (char, index) not in remaining:

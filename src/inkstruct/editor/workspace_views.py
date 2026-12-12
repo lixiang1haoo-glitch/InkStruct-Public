@@ -12,15 +12,16 @@ class WorkspaceViews(QtCore.QObject):
         self.preview_pane = preview_pane
         self.settings = QtCore.QSettings(
             QtCore.QSettings.defaultFormat(), QtCore.QSettings.Scope.UserScope,
-            "InkStruct", "WorkspaceViews",
+            "InkStruct", "StudioViews",
         )
         self.mode = None
+        default_sizes = [380, 680]
         try:
-            self.split_sizes = [int(n) for n in self.settings.value("split_sizes", [480, 680])]
+            self.split_sizes = [int(n) for n in self.settings.value("split_sizes", default_sizes)]
             if len(self.split_sizes) != 2 or min(self.split_sizes) <= 0:
-                self.split_sizes = [480, 680]
+                self.split_sizes = default_sizes
         except (TypeError, ValueError, OverflowError):
-            self.split_sizes = [480, 680]
+            self.split_sizes = default_sizes
         self.group = QtGui.QActionGroup(self)
         self.actions = {}
         for key, title, description in (

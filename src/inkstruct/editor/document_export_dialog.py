@@ -2,6 +2,7 @@
 from PySide6 import QtWidgets
 
 from ..plotter.options import ExportOptions, parse_pages
+from ..studio_style import apply_studio_style
 from ..ui_behavior import protect_parameter_wheels
 from .export_check import check_export
 
@@ -25,6 +26,7 @@ class DocumentExportDialog(QtWidgets.QDialog):
         self.purpose.addItem('整篇 PDF', 'pdf')
         form.addRow('用途', self.purpose)
         self.description = QtWidgets.QLabel()
+        self.description.setProperty('inkRole', 'hint')
         self.description.setWordWrap(True)
         form.addRow(self.description)
         self.format = QtWidgets.QComboBox()
@@ -37,13 +39,22 @@ class DocumentExportDialog(QtWidgets.QDialog):
         self.range.addItem('指定页', 'selection')
         form.addRow('范围', self.range)
         self.pages = QtWidgets.QLineEdit()
-        self.pages.setPlaceholderText('例如 1-3,5')
+        self.pages.setAccessibleName('指定页码')
+        self.pages.setPlaceholderText('例如 1-3,5' if len(snapshot.pages) >= 5 else '例如 1')
         form.addRow('页码', self.pages)
+        self.page_error = QtWidgets.QLabel()
+        self.page_error.setProperty('inkTone', 'danger')
+        self.page_error.setWordWrap(True)
+        form.addRow('', self.page_error)
+        self.page_error.hide()
         self.form = form
         column.addLayout(form)
 
         self.advanced_panel = QtWidgets.QGroupBox('高级设置')
+        self.advanced_panel.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred,
+                                          QtWidgets.QSizePolicy.Policy.Minimum)
         choices = QtWidgets.QFormLayout(self.advanced_panel)
+        choices.setVerticalSpacing(8)
         self.tables = QtWidgets.QCheckBox('导出表格内内容（取消后保留表格线和表格外内容）')
         self.tables.setChecked(True)
         choices.addRow(self.tables)
@@ -62,6 +73,7 @@ class DocumentExportDialog(QtWidgets.QDialog):
         self.registration = QtWidgets.QCheckBox('添加定位点')
         choices.addRow(self.registration)
         note = QtWidgets.QLabel('比例校正以左上角为原点，同步缩放坐标和纸面，笔宽保持原值。')
+        note.setProperty('inkRole', 'hint')
         note.setWordWrap(True)
         choices.addRow(note)
         column.addWidget(self.advanced_panel)
@@ -77,6 +89,7 @@ class DocumentExportDialog(QtWidgets.QDialog):
         self.problems = buttons.addButton('查看问题', QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
         self.partial = buttons.addButton('仅导出可用笔迹…', QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
         self.save = buttons.addButton('导出…', QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
+        self.save.setProperty('inkRole', 'primary')
         self.problems.clicked.connect(self.open_problems)
         self.partial.clicked.connect(self.accept_partial)
         self.save.clicked.connect(self.accept)
@@ -90,6 +103,7 @@ class DocumentExportDialog(QtWidgets.QDialog):
         for control in self.scales:
             control.valueChanged.connect(self.reset_check)
         self.confirm_images.toggled.connect(self.update_save)
+        apply_studio_style(self)
         self.reset_check()
         self.save.setDefault(True)
 
@@ -102,7 +116,13 @@ class DocumentExportDialog(QtWidgets.QDialog):
         }[kind])
         self.form.setRowVisible(self.format, kind == 'page')
         self.form.setRowVisible(self.range, kind != 'pdf')
-        self.form.setRowVisible(self.pages, kind != 'pdf' and self.range.currentData() == 'selection')
+        selected = kind != 'pdf' and self.range.currentData() == 'selection'
+        self.form.setRowVisible(self.pages, selected)
+        if not self.page_error.isHidden():
+            if selected:
+                self.selected_pages()
+            else:
+                self.show_page_error('')
         self.advanced_panel.setVisible(kind == 'machine')
         self.checked = None
         self.report.clear()
@@ -113,16 +133,45 @@ class DocumentExportDialog(QtWidgets.QDialog):
         self.partial.hide()
         self.update_save()
 
+    def show_page_error(self, message):
+        if self.page_error.text() == message:
+            return
+        self.page_error.setText(message)
+        self.form.setRowVisible(self.page_error, bool(message))
+        self.pages.setAccessibleDescription(message)
+        self.pages.setProperty('inkInvalid', bool(message))
+        self.pages.style().unpolish(self.pages)
+        self.pages.style().polish(self.pages)
+        if message and self.height() < self.sizeHint().height():
+            self.resize(self.width(), self.sizeHint().height())
+        self.update_save()
+
+    def selected_pages(self):
+        count = len(self.snapshot.pages)
+        text = self.pages.text().strip()
+        try:
+            indices = parse_pages(text, count) if text else ()
+        except ValueError:
+            indices = ()
+        if not indices:
+            self.show_page_error(f'请输入 1–{count} 内的页码。范围从小到大填写，多段用逗号分隔。')
+        elif not self.page_error.isHidden():
+            self.show_page_error('')
+        return indices
+
     def run_check(self):
         kind = self.purpose.currentData()
+        range_kind = 'all' if kind == 'pdf' else self.range.currentData()
+        if range_kind == 'selection':
+            indices = self.selected_pages()
+            if not indices:
+                self.pages.setFocus()
+                self.pages.selectAll()
+                return
+        else:
+            indices = (self.current,) if range_kind == 'current' else tuple(range(len(self.snapshot.pages)))
         self.report.show()
         try:
-            range_kind = 'all' if kind == 'pdf' else self.range.currentData()
-            count = len(self.snapshot.pages)
-            if range_kind == 'selection' and not self.pages.text().strip():
-                raise ValueError('请输入指定页码，例如 1-3,5')
-            indices = ((self.current,) if range_kind == 'current'
-                       else parse_pages(self.pages.text() if range_kind == 'selection' else '', count))
             machine = kind == 'machine'
             options = (ExportOptions(indices, self.tables.isChecked(), self.scales[0].value() / 100,
                                      self.scales[1].value() / 100, self.registration.isChecked())
@@ -156,6 +205,9 @@ class DocumentExportDialog(QtWidgets.QDialog):
 
     def update_save(self, *_):
         checked = self.checked
+        if not self.page_error.isHidden():
+            self.save.setEnabled(False)
+            return
         self.save.setEnabled(checked is None or bool(not checked.errors and (
             not (checked.machine and checked.images) or self.confirm_images.isChecked())))
 

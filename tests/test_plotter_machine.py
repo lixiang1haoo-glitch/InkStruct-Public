@@ -1019,12 +1019,17 @@ try:
     wait_for(lambda: dialog.device is not None and dialog.busy is None)
     assert transport.commands == [b"?", b"$$\n", b"$I\n", b"?", b"?"]
     assert dialog.nudge.isEnabled() and dialog.confirmed_area is None
-    assert dialog.initialize_button.isVisible()
+    assert dialog.help_target is dialog.initialize_button and dialog.next_action.isVisible()
+    assert dialog.next_action.text() == dialog.initialize_button.text()
+    assert not dialog.manual_toggle.isChecked()
+    dialog.manual_toggle.click()
+    assert dialog.nudge.isVisible()
     dialog.apply_fixture()
     assert not dialog.job and not dialog.dry_button.isEnabled() and not dialog.write_button.isEnabled()
     assert not dialog.return_button.isEnabled()
     dialog._set_frame((20., 20.))
     assert dialog.nudge.isEnabled() and not dialog.initialize_button.isVisible()
+    assert dialog.help_target is not dialog.initialize_button
     assert dialog.confirmed_area == (profile.area if anchored_range else None)
     if anchored_range:
         dialog.nudge.step.setCurrentIndex(dialog.nudge.step.findData(100))
@@ -1161,6 +1166,8 @@ try:
     assert p.nudge.isEnabled() and p.confirmed_area is None and not p.write_button.isEnabled()
 
     p.confirm = lambda *_: True
+    assert p.manual_toggle.isVisible() and not p.manual_toggle.isChecked()
+    p.manual_toggle.click()
     assert p.pen_button.isVisible() and not p.pen_raised and p.link_button.isEnabled()
     p.pen_button.click()
     wait_for(lambda: p.pen_raised and p.busy is None)
@@ -1184,7 +1191,8 @@ try:
     assert p.snapshot is snap and p.busy == "write"
     w.machine_dock.raise_()
     app.processEvents()
-    assert p.busy == "write" and p.write_button.text() == "继续" and p.snapshot is snap
+    assert p.busy == "write" and p.write_button.text() == "继续书写"
+    assert p.snapshot is snap
     assert w.editor.toPlainText() == "test source"
     assert w.workspace_views.mode == "split" and w.workspace_views.splitter.sizes() == before
     p.set_document(snap, 0, True)

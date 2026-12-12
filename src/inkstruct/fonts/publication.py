@@ -102,7 +102,9 @@ def batch_info(run, writer):
     return {"path": root, "characters": tuple(completed), "target": target, "date": date,
             "method": method, "status": status, "protocol": protocol,
             "failed": data.get("failed", []), "pending": pending,
-            "has_pool": "candidate_pool" in data, "categories": data.get("categories")
+            "has_pool": "candidate_pool" in data,
+            "interpolation_parents": data.get("interpolation_parent_categories", {}),
+            "categories": data.get("categories")
             if data.get("schema") in {"inkstruct_634_run_v1", "inkstruct_636_run_v1", "inkstruct_637_run_v1", "inkstruct_638_run_v1"} else None}
 
 
@@ -306,7 +308,9 @@ def review_selection(writer, run, symbols, name, groups=None, *, rules=Publicati
         for char in counted(batch["characters"], "检查汉字候选", progress):
             count = 1
             if batch.get("categories") is not None:
-                count = sum(kind in rules.generation_categories for kind in batch["categories"][char])
+                count = sum(rules.allows_generated(kind) for kind in batch["categories"][char])
+                count += sum(rules.allows_generated("I", pair)
+                             for pair in batch["interpolation_parents"].get(char, ()))
                 if not count:
                     continue
             elif batch["has_pool"]:

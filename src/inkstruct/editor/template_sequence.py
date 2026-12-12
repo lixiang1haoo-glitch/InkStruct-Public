@@ -112,7 +112,7 @@ class PageList(W.QListWidget):
             elif self.count():
                 y = self.visualItemRect(self.item(self.count() - 1)).bottom()
             p = QtGui.QPainter(self.viewport())
-            p.setPen(QtGui.QPen(self.palette().highlight().color(), 2))
+            p.setPen(QtGui.QPen(self.palette().link().color(), 2))
             p.drawLine(1, max(1, y), self.viewport().width() - 2, max(1, y))
             p.end()
 

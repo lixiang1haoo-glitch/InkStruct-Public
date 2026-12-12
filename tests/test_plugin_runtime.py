@@ -24,6 +24,31 @@ from inkstruct.layout.blocks import body_blocks, layout_markdown
 from inkstruct.layout.flow_regions import body_regions
 
 
+def test_plotter_compute_proposal_rechecked_at_final_confirmation():
+    from inkstruct.editor.plugin_workbench import PluginWorkbench
+
+    calls = []
+    panel = SimpleNamespace(worker=None, candidate=object(), current_page_ready=lambda: True,
+                            write_blocker=lambda *_: ("", None), outdated_progress=False)
+    host = SimpleNamespace(library=SimpleNamespace(panel=panel), review=lambda *_args, **_kw: True)
+
+    def current():
+        calls.append("verify")
+        if len(calls) > 1:
+            raise ValueError("plugin disabled")
+
+    def submit(*, manual_start, proposal_blocker):
+        assert manual_start == 3856
+        proposal_blocker()
+        calls.append("write")
+
+    panel.start_writing = submit
+    with pytest.raises(ValueError, match="plugin disabled"):
+        PluginWorkbench.plotter(host, object(), "plotter.start_at", {"stroke_count": 5943},
+                                {"first_stroke": 3857}, current)
+    assert calls == ["verify", "verify"]
+
+
 def module(output, *, imports="", body=None):
     wasmtime = pytest.importorskip("wasmtime")
     data = json.dumps(output).encode()

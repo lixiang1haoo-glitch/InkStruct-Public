@@ -141,7 +141,7 @@ class MathPreview(QtWidgets.QWidget):
         self.dimension_tops = {}
         self.dimension_bottoms = {}
         self.pen_mm = 0.3
-        self.setMinimumSize(175, 135)
+        self.setMinimumSize(135, 135)
         self.reference = None
         self.show_actual = False
         self.measurement_tips = []
@@ -163,15 +163,24 @@ class MathPreview(QtWidgets.QWidget):
                   for _, y in (d.start, d.end)]
         return min(-self.box.ascent, -self.box.axis, *points), max(self.box.descent, 0, *points)
 
+    def required_width(self, percent):
+        if self.box is None:
+            return 135
+        # Leave room for the guide rails and their numbered endpoints. The
+        # handwriting pane also reserves the measured width of the readouts.
+        zoom = 96 / 25.4 * percent / 100
+        side = max(24 + 9 * max(0, len(self.annotation_keys) - 1), 2 * zoom)
+        return max(135, ceil(self.box.width * zoom + 2 * side + self.actual_label_width()))
+
     def update_geometry(self):
         if self.box is None:
-            self.setMinimumSize(175, 135)
+            self.setMinimumSize(self.required_width(self.zoom_percent), 135)
         else:
             top, bottom = self.vertical_bounds()
             height = bottom - top
             readout_height = 32 + len(self.annotation_keys) * (self.actual_row_height() + 4) if self.show_actual else 0
             self.setMinimumSize(
-                max(175, ceil(self.box.width * self.pixels_per_mm + 88 + self.actual_label_width())),
+                self.required_width(self.zoom_percent),
                 max(135, readout_height, ceil(height * self.pixels_per_mm + 72)),
             )
         self.updateGeometry()
@@ -216,7 +225,9 @@ class MathPreview(QtWidgets.QWidget):
         top, bottom = self.vertical_bounds()
         zoom = self.pixels_per_mm
         available = self.width() - (self.annotation_gutter or self.actual_label_width())
-        x = 30 if self.align == "left" else (available - self.box.width * zoom) / 2
+        x = (available - self.box.width * zoom) / 2
+        if self.align == "left":
+            x = min(30, x)
         y = (self.height() - max(1, bottom - top) * zoom) / 2 - top * zoom
         return x, y
 
@@ -650,8 +661,10 @@ class MathSettingsDialog(QtWidgets.QDialog):
         for percent in (50, 100, 150, 200, 300, 400):
             self.preview_zoom.addItem(f"{percent}%", percent)
         self.preview_zoom.setCurrentIndex(self.preview_zoom.findData(200))
+        self._initial_zoom_pending = True
         self.preview_zoom.setToolTip(
-            "固定预览倍率，修改参数不会自动缩放。超出范围可滚动查看或调低倍率；屏幕尺寸不作为纸面校准。"
+            "首次打开时按两栏宽度选择共同倍率。修改参数时保持倍率，超出范围可滚动查看或调低倍率。"
+            "屏幕尺寸不作为纸面校准。"
         )
         preview_heading.addWidget(QtWidgets.QLabel("倍率", content))
         preview_heading.addWidget(self.preview_zoom)
@@ -758,6 +771,7 @@ class MathSettingsDialog(QtWidgets.QDialog):
             pane.update()
 
     def zoom_changed(self):
+        self._initial_zoom_pending = False
         for pane in (self.print_preview, self.preview):
             pane.set_zoom(self.preview_zoom.currentData())
         self.annotation_timer.start(0)
@@ -773,6 +787,18 @@ class MathSettingsDialog(QtWidgets.QDialog):
 
     def position_annotation_controls(self):
         panes = self.print_preview, self.preview
+        # Embedded settings get their real widths only once the page is shown.
+        # Fit once, before the user starts comparing the effects of edits.
+        if self._initial_zoom_pending and self.isVisible() and any(pane.box for pane in panes):
+            self._initial_zoom_pending = False
+            index = self.preview_zoom.currentIndex()
+            while index > 0:
+                zoom = self.preview_zoom.itemData(index)
+                if all(pane.required_width(zoom) <= area.viewport().width()
+                       for pane, area in zip(panes, self.preview_areas, strict=True)):
+                    break
+                index -= 1
+            self.preview_zoom.setCurrentIndex(index)
         keys = self.print_preview.annotation_keys
         if not keys:
             return

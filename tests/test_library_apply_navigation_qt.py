@@ -12,7 +12,7 @@ def test_library_apply_navigation(tmp_path):
 
 
 def exercise(root):
-    from PySide6 import QtCore, QtWidgets
+    from PySide6 import QtCore, QtTest, QtWidgets
     from inkstruct.application import InkStructWindow
     from inkstruct.editor.resource_apply import ResourceApplyDialog
     from inkstruct.fonts.importer import build_font
@@ -30,30 +30,21 @@ def exercise(root):
     for tab, library in ((4, window.template_library), (2, window.library)):
         window.navigation_buttons[tab].click()
         library.list.setCurrentRow(0)
-        for accept in (False, True):
-            assert window.tabs.currentIndex() == tab and library.use_button.isEnabled()
-            clicked = []
-            timer = QtCore.QTimer()
-            def answer():
-                dialog = app.activeModalWidget()
-                if not isinstance(dialog, ResourceApplyDialog):
-                    return
-                if accept:
-                    if dialog.result is None:
-                        return
-                    dialog.acknowledge.setChecked(True)
-                role = QtWidgets.QDialogButtonBox.Ok if accept else QtWidgets.QDialogButtonBox.Cancel
-                button = dialog.buttons.button(role)
-                if button.isEnabled():
-                    clicked.append(role)
-                    timer.stop()
-                    button.click()
-            timer.timeout.connect(answer)
-            timer.start(10)
-            library.use_button.click()
-            assert len(clicked) == 1
-            expected = window.tabs.indexOf(window.editor) if accept else tab
-            assert window.tabs.currentIndex() == expected and window.navigation_buttons[expected].isChecked()
+        assert window.tabs.currentIndex() == tab
+        assert library.use_button.text() == '用于当前文档'
+        for _ in range(500):
+            if library.use_button.isEnabled():
+                break
+            QtTest.QTest.qWait(10)
+        assert library.use_button.isEnabled()
+        QtTest.QTest.mouseClick(library.use_button, QtCore.Qt.LeftButton)
+        for _ in range(500):
+            assert not isinstance(app.activeModalWidget(), ResourceApplyDialog)
+            if window.tabs.currentWidget() is window.editor:
+                break
+            QtTest.QTest.qWait(10)
+        assert window.tabs.currentWidget() is window.editor
+        assert window.navigation_buttons[window.tabs.currentIndex()].isChecked()
     assert window.editor.run_path == str(font)
     window.editor.dirty = False
     window.close()

@@ -19,8 +19,14 @@ class ContextGlyph:
         strokes = tuple(tuple((x0 + x * f.glyph_em_mm, top + y * f.glyph_em_mm)
                               for x, y in stroke) for stroke in g.strokes)
         if self.variation:
-            from ..layout.han_variation import varied_strokes
-            strokes = varied_strokes(strokes, f.occurrence_id, self.variation)
+            from ..layout.han_variation import blend_motion, varied_strokes
+            varied = varied_strokes(strokes, f.occurrence_id, self.variation)
+            fraction = f.variation_fraction
+            if fraction < 1:
+                # The final baseline already includes the fitted Y shift and the
+                # row curve. Only reconstruct the deformation about that baseline.
+                return blend_motion(strokes, varied, fraction)
+            strokes = varied
         return strokes
 
     def corrected(self, rule):

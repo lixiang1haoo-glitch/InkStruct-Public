@@ -28,6 +28,9 @@ NAMES = {
     "enabled": "启用自然书写",
     "strength": "笔画与倾斜变化", "size_strength": "字形大小变化",
     "spacing_strength": "字距变化", "baseline_strength": "基线上下变化", "seed": "随机种子",
+    "baseline_curve": "书写曲线", "preset": "曲线预设", "amplitude": "局部起伏幅度", "span": "局部起伏跨度",
+    "tilt": "空白纸整行首尾高差", "ruled_tilt": "横线与格子纸整行首尾高差", "direction": "整行倾向",
+    "points": "自定义控制点", "protect": "自动避让邻行和边界",
     "mode": "内容模式", "advance_mm": "固定字格宽度", "tab_columns": "制表位列数", "wrap_lines": "宽行换行",
 }
 OPTIONS = {
@@ -173,6 +176,18 @@ def display_value(key, value):
         return "自动"
     if isinstance(value, bool):
         return "开启" if value else "关闭"
+    if key == "points":
+        return f"{len(value)} 个控制点" if value else "预设曲线"
+    if key in {"amplitude", "tilt", "ruled_tilt"}:
+        return f"{value:.1%} 字高"
+    if key == "span":
+        return f"{value:g} 字"
+    if key == "preset":
+        from ..natural_curve_dialog import PRESETS
+
+        return PRESETS.get(value, value)
+    if key == "direction" and value in {"auto", "up", "down"}:
+        return {"auto": "自然变化", "up": "向右上扬", "down": "向右下沉"}[value]
     if key.startswith("grid_") and key.endswith("_indent"):
         return f"{value} 格"
     if isinstance(value, float) and key.endswith("_mm"):

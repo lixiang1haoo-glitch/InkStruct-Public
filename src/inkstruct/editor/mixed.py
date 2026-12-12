@@ -390,6 +390,7 @@ def read_project(path):
 
 class MixedWindow(ReviewWindow):
     project_save_finished = QtCore.Signal(bool)
+    project_status_changed = QtCore.Signal()
 
     def __init__(self, *, source="", run=None, symbols=None, mode="markdown", parent=None):
         self.integrated = False
@@ -399,6 +400,7 @@ class MixedWindow(ReviewWindow):
         self.export_preference_epoch = 0
         self.loaded_style = None
         self.project_save = None
+        self.project_save_failure = None
         self.project_save_pending = False
         self.project_save_dialog = False
         self.project_save_waiting = False
@@ -534,13 +536,8 @@ class MixedWindow(ReviewWindow):
         self.image_settings_button = self.button("图片设置…", self.image_settings, settings)
         self.centralWidget().layout().insertLayout(4, settings)
         navigation = WrappingLayout()
-        self.block_picker = QtWidgets.QComboBox()
-        self.block_picker.setMinimumWidth(200)
-        self.block_picker.setSizeAdjustPolicy(
-            QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.block_picker.setMinimumContentsLength(14)
-        self.block_picker.activated.connect(self.navigate_block)
+        from .outline import OutlineList
+        self.block_picker = OutlineList(self)
         self.diagnostic_picker = QtWidgets.QComboBox()
         self.diagnostic_picker.setMinimumWidth(260)
         self.diagnostic_picker.setSizeAdjustPolicy(
@@ -549,7 +546,6 @@ class MixedWindow(ReviewWindow):
         self.diagnostic_picker.setMinimumContentsLength(20)
         self.diagnostic_picker.activated.connect(self.navigate_diagnostic)
         self.diagnostic_picker.currentIndexChanged.connect(self.update_diagnostic_action)
-        navigation.add_group(QtWidgets.QLabel("正文块"), self.block_picker)
         self.table_settings_button = self.button("表格设置…", self.table_settings, navigation)
         navigation.add_group(QtWidgets.QLabel("诊断"), self.diagnostic_picker)
         self.repair_template_button = self.button(
@@ -584,7 +580,6 @@ class MixedWindow(ReviewWindow):
         self.editor.setPlaceholderText("输入或粘贴 Markdown" if markdown else "输入或粘贴文字")
         for control in (
             *self.flow_controls.values(),
-            self.block_picker,
             self.table_settings_button,
             self.math_settings_button,
             self.code_settings_button,
@@ -596,6 +591,7 @@ class MixedWindow(ReviewWindow):
             + ("Markdown 混排" if markdown else "纯文本")
             + (" *" if self.dirty else "")
         )
+        self.project_status_changed.emit()
 
     def mark_dirty(self, *_):
         if not self.integrated:
@@ -724,7 +720,7 @@ class MixedWindow(ReviewWindow):
             self.schedule_layout()
 
     def apply_flow_delta(self, before, after):
-        values = {name: getattr(after, name) for name in ("template", "template_bindings", "plugin_effects")
+        values = {name: getattr(after, name) for name in ("template", "template_bindings", "plugin_effects", "han_variation")
                   if getattr(before, name) != getattr(after, name)}
         for name in ("table_overrides", "image_overrides"):
             old, new = dict(getattr(before, name)), dict(getattr(after, name))
@@ -1151,15 +1147,7 @@ class MixedWindow(ReviewWindow):
             self.element_inspector.refresh()
             self.glyph_inspector.refresh()
         if accepted and "snapshot" in result:
-            with QtCore.QSignalBlocker(self.block_picker):
-                self.block_picker.clear()
-                for root in (self.markdown_document.nodes if self.mode=="markdown" and self.markdown_document else ()):
-                    for node in root.walk():
-                        if node.kind in {"heading", "paragraph", "table", "html_block", "fence"}:
-                            label = self.buffer.raw[node.span.start : node.span.end].replace(
-                                "\n", " "
-                            )[:45]
-                            self.block_picker.addItem(node.kind + " · " + label, node.span)
+            self.block_picker.refresh()
             differences = font_differences(self.snapshot, self.resolver)
             self.problems_panel.refresh(self.snapshot, self.buffer.raw, differences=differences,
                                         notice=getattr(self, "project_migration_notice", ""))
@@ -1187,6 +1175,8 @@ class MixedWindow(ReviewWindow):
 
     def set_ready(self, ready):
         super().set_ready(ready)
+        if not ready and hasattr(self, "source_links"):
+            self.source_links.clear()
         if hasattr(self, "glyph_inspector"):
             self.glyph_inspector.set_ready(ready)
         if hasattr(self, "element_inspector"):
@@ -1301,20 +1291,31 @@ class MixedWindow(ReviewWindow):
             return self.asset_lookup.get(fragment.asset_id)
         return super().asset_for_fragment(fragment)
 
+    def source_selected(self):
+        if hasattr(self, "source_links"):
+            return self.source_links.source_selected()
+        super().source_selected()
+
     def select_fragment(self, fragment, *, sync_source=True):
+        links = getattr(self, "source_links", None)
+        if links and (self.editor.composing or self.editor.ime_active):
+            return
         super().select_fragment(fragment, sync_source=sync_source)
         if hasattr(self, "glyph_inspector") and self.canvas.isEnabled():
             self.glyph_inspector.select(fragment)
-            is_image = fragment.status in {"image-vector", "image-reference", "image-missing"}
-            if sync_source and (fragment.asset_id or is_image):
-                self.properties_tabs.setCurrentIndex(0 if is_image else 1)
+            kind = links.fragment_selected(fragment) if links else None
+            element = kind in {"table", "image"} or fragment.status in {
+                "image-vector", "image-reference", "image-missing"
+            }
+            if sync_source and (fragment.asset_id or element):
+                self.properties_tabs.setCurrentIndex(0 if element else 1)
                 self.element_properties_dock.show()
                 self.element_properties_dock.raise_()
 
-    def navigate_span(self, span):
+    def navigate_span(self, span, *, focus=True):
         if not isinstance(span, SourceSpan):
             return
-        if hasattr(self, "workspace_views"):
+        if focus and hasattr(self, "workspace_views"):
             self.workspace_views.focus_source()
         cursor = self.editor.textCursor()
         cursor.setPosition(
@@ -1332,14 +1333,11 @@ class MixedWindow(ReviewWindow):
                     self.select_fragment(f, sync_source=False)
                     break
 
-    def navigate_block(self, *_):
-        self.navigate_span(self.block_picker.currentData())
-
-    def navigate_diagnostic(self, *_):
+    def navigate_diagnostic(self, *_, focus=True):
         diagnostic = self.diagnostic_picker.currentData()
         span = getattr(diagnostic, "span", diagnostic)
         if not getattr(diagnostic, "target", None) or (span and span.end > span.start):
-            self.navigate_span(span)
+            self.navigate_span(span, focus=focus)
 
     def update_diagnostic_action(self, *_):
         if not hasattr(self, "repair_template_button"):
@@ -1540,6 +1538,7 @@ class MixedWindow(ReviewWindow):
         self.recovery_path = self.recovery_hash = None
         self.recovery_pending = False
         self.recovery_epoch += 1
+        self.project_save_failure = None
         self.recovery_timer.stop()
         self.edit_generation += 1
         self.dirty = False
@@ -1654,6 +1653,18 @@ class MixedWindow(ReviewWindow):
             except (ValueError, OSError) as error:
                 self.message_error(error)
 
+    def retry_project_save(self):
+        if self.project_save_failure:
+            self.request_project_save(save_as=self.project_save_failure.save_as, force=True)
+
+    def save_failed(self, error, save_as):
+        self.project_save_failure = SimpleNamespace(error=str(error), save_as=save_as)
+        self.status.setText('项目未保存。')
+        self.project_status_changed.emit()
+        if self.dirty:
+            self.recovery_timer.start()
+        self.message_error(error)
+
     def request_project_save(self, *, save_as=False, force=False):
         if self.project_save_dialog or self.closed:
             return False
@@ -1667,7 +1678,7 @@ class MixedWindow(ReviewWindow):
         if not self.integrated or self.legacy_review:
             return super().save_project_as() if save_as else super().save_project()
         if self.source_error:
-            self.message_error(self.source_error)
+            self.save_failed(self.source_error, save_as)
             return False
         bound_path, expected = self.session_path, self.session_hash
         if bound_path and not self.dirty and not save_as and not force:
@@ -1696,43 +1707,51 @@ class MixedWindow(ReviewWindow):
             job = ProjectSaveWorker(path, expected, inspect_destination, args, self.optimize.isChecked(),
                                     [asdict(r) for r in self.book.records.values()])
         except (ValueError, OSError, KeyError, TypeError) as error:
-            self.message_error(error)
+            self.save_failed(error, save_as)
             return False
         job.signals.finished.connect(self.project_save_completed)
         self.project_save = SimpleNamespace(generation=self.edit_generation, path=path, bound_path=bound_path,
-                                            bound_hash=expected, epoch=self.recovery_epoch)
+                                            bound_hash=expected, epoch=self.recovery_epoch, save_as=save_as,
+                                            signals=job.signals)
+        self.project_save_failure = None
+        self.project_status_changed.emit()
         self.recovery_timer.stop()
-        self.status.setText(f'正在保存项目：{path}')
+        self.status.setText("正在保存项目…" if hasattr(self, "studio_workspace") else f"正在保存项目：{path}")
         self.pool.start(job)
         return True
 
     @QtCore.Slot(object)
     def project_save_completed(self, result):
+        if self.project_save is None or (self.sender() and self.sender() is not self.project_save.signals):
+            return
         request, self.project_save = self.project_save, None
         pending, self.project_save_pending = self.project_save_pending, False
-        if 'error' in result:
-            self.status.setText('项目未保存。')
-            if self.dirty:
-                self.recovery_timer.start()
-            self.message_error(result['error'])
-            self.project_save_finished.emit(False)
-            return
         same_document = (request.epoch == self.recovery_epoch and not self.legacy_review
                          and (self.session_path, self.session_hash) == (request.bound_path, request.bound_hash))
-        if same_document:
-            self.session_path, self.session_hash = request.path, result['hash']
-            self.project_migration_notice = ''
-            if request.generation == self.edit_generation:
-                self.resolver = result["resolver"]
-                self.dirty = False
-                self.recovery_timer.stop()
-                self.update_mode_controls()
-        self.status.setText(f"项目已保存：{request.path}"
+        if not same_document:
+            self.project_status_changed.emit()
+            self.project_save_finished.emit(False)
+            return
+        if 'error' in result:
+            self.save_failed(result['error'], request.save_as)
+            self.project_save_finished.emit(False)
+            return
+        self.session_path, self.session_hash = request.path, result['hash']
+        self.project_migration_notice = ''
+        if request.generation == self.edit_generation:
+            self.resolver = result["resolver"]
+            self.dirty = False
+            self.recovery_timer.stop()
+            self.update_mode_controls()
+        else:
+            self.project_status_changed.emit()
+        message = "项目已保存" if hasattr(self, "studio_workspace") else f"项目已保存：{request.path}"
+        self.status.setText(message
                             + ("；排版超限草稿，需拆分或简化后重排" if result.get('limited') else "")
                             + ("；保存期间的新修改尚未保存" if self.dirty else ""))
         if self.dirty:
             self.recovery_timer.start()
-        if pending and self.dirty and same_document:
+        if pending and self.dirty:
             if self.request_project_save() and self.project_save is not None:
                 return
             self.project_save_finished.emit(False)
@@ -1835,6 +1854,7 @@ class MixedWindow(ReviewWindow):
             self.session_hash = None
         self.recovery_path = self.recovery_hash = None
         self.recovery_epoch += 1
+        self.project_save_failure = None
         self.recovery_timer.stop()
         self.edit_generation += 1
         self.dirty = False

@@ -43,6 +43,7 @@ class Fragment:
     glyph_em_mm: float = 0
     image_label: tuple[str, str] | None = None
     plain_line_measure: tuple[float, float] | None = None  # Available width, ASCII-space advance (mm).
+    variation_fraction: float = 1.0  # Applied fraction of the proposed glyph deformation.
 
     @property
     def selection_bounds(self):

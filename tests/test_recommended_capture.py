@@ -75,6 +75,7 @@ han.choose_writer(writer_a)
 app.processEvents()
 assert han.capture_workspace.stack.currentIndex()==0 and not han.canvas.isVisible()
 assert han.new_task_button.isVisible()
+assert han.capture_workspace.empty_recent.isVisible()
 assert not han.findChild(QtWidgets.QPushButton,"capture_recommended_starter32")
 
 def pump(predicate):
@@ -108,6 +109,7 @@ han.open_managed_task(next(e for e in catalog.tasks() if e["task"].task_id==old.
 assert len(han.task.items)==68 and han.progress_bar.maximum()==68
 han.pause_task()
 assert old_path.read_bytes()==old_bytes and han.capture_workspace.recent.topLevelItemCount()==1
+assert han.capture_workspace.recent.isVisible() and not han.capture_workspace.empty_recent.isVisible()
 item=han.capture_workspace.recent.topLevelItem(0)
 han.capture_workspace.resume(item.data(0,QtCore.Qt.ItemDataRole.UserRole))
 pump(lambda:han.task is not None)
@@ -228,6 +230,8 @@ def rename_old():
         if entry["task"].task_id==old.task_id:
             modal.tree.setCurrentItem(item)
             modal.choose("rename")
+            assert modal.isVisible() and item.text(0)=="重命名的旧任务"
+            modal.reject()
             return
     raise AssertionError("Old task was absent from task management")
 
@@ -244,7 +248,8 @@ QtWidgets.QFileDialog.getExistingDirectory=lambda *args,**kwargs:str(root/"new-c
 window.choose_output_root()
 QtWidgets.QFileDialog.getExistingDirectory=original_directory
 assert han.capture_workspace.recent.topLevelItemCount()==0
-assert not han.writer_edit.text() and han.capture_workspace.begin.isEnabled()
+assert not han.writer_edit.text() and han.new_task_button.isEnabled()
+assert not han.capture_workspace.empty_recent.isVisible()
 assert legacy_sample.read_bytes()==original_sample
 window.close()
 app.processEvents()

@@ -117,6 +117,10 @@ class MachinePage:
         machine_point(start)
         if area is not None:
             area.require(start, "当前笔尖位置")
+        self.check_strokes(area, dry_run=dry_run, start_index=start_index)
+
+    def check_strokes(self, area: WorkArea | None, *, dry_run=False, start_index=0):
+        """Validate ink independently of the live start position for page preparation."""
         if not self.strokes:
             raise ValueError("当前页没有可发送的笔迹。")
         if type(start_index) is not int or not 0 <= start_index <= len(self.strokes):

@@ -31,7 +31,7 @@ def ready():
  raise AssertionError(w.status.text())
 ready()
 assert not w.snapshot.exportable and w.export_button.isEnabled()
-i=next(i for i in range(w.diagnostic_picker.count()) if w.diagnostic_picker.itemText(i).startswith('table-group-height-overflow'))
+i=next(i for i in range(w.diagnostic_picker.count()) if getattr(w.diagnostic_picker.itemData(i), 'code', None) == 'table-group-height-overflow')
 w.diagnostic_picker.setCurrentIndex(i);w.navigate_diagnostic();app.processEvents()
 selected=w.editor.textCursor().selectedText()
 assert selected.startswith('<td rowspan="2">1') and selected.endswith('<td>5</td>')

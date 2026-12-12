@@ -6,7 +6,6 @@ from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import json
 import math
-import os
 from pathlib import Path
 import re
 import tempfile
@@ -15,6 +14,7 @@ from uuid import UUID
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 
+from .atomic_publish import publish_staged
 from . import capacity
 
 MIB = 1024**2
@@ -226,6 +226,11 @@ def verify_extension(kind, data, checked, shapes):
             number(entry["math_axis_em"])
         else:
             require(entry["source_kind"] in SOURCE_KINDS, "来源类型无效")
+            if "interpolation" in entry:
+                from .core import validate_interpolation
+
+                require(entry["source_kind"] == "generated", "插值字形需标为生成来源")
+                validate_interpolation(entry["interpolation"])
             if "letter_style" in entry:
                 require(entry["letter_style"] in STYLES, "字形风格无效")
 
@@ -384,6 +389,8 @@ def provenance(record, summary):
             result[key] = summary[key]
     if "generator_version" not in result and summary.get("generation_version") is not None:
         result["generator_version"] = summary["generation_version"]
+    if summary.get("generation_mode") == "interpolation":
+        result["interpolation"] = summary["interpolation"]
     return result
 
 
@@ -506,9 +513,10 @@ def convert(src, dst, *, full_precision=False, extensions=(), legacy_context=Fal
                     name = "extensions/inkstruct-release-v1.json"
                     out.writestr(name, raw)
                     out_members[name] = {"bytes": len(raw), "sha256": digest(raw)}
-                # The legacy index was sorted by priority within each style.
+                # Preserve the established deterministic order within the original
+                # writings, then list derived interpolations.
                 for candidates in index.values():
-                    candidates.sort()
+                    candidates.sort(key=lambda cid: (sources[cid].get("generation_mode") == "interpolation", cid))
                 raw_index = encode(index)
                 out.writestr("index.json", raw_index)
                 out_members["index.json"] = {"bytes": len(raw_index), "sha256": digest(raw_index)}
@@ -525,7 +533,7 @@ def convert(src, dst, *, full_precision=False, extensions=(), legacy_context=Fal
         after = src.stat()
         require((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
                 "源字体在转换期间发生变化")
-        os.link(staged, dst)
+        publish_staged(staged, dst)
     stats.update(checked_output)
     stats["skipped"] = dict(skipped)
     stats["source_extension_coverage"] = dict(available)
