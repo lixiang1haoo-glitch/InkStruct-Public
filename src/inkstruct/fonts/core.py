@@ -18,6 +18,7 @@ import zipfile
 import re
 from pathlib import Path, PurePosixPath
 
+from .atomic_publish import publish_staged
 from ..assets.glyph_provider import GlyphMetrics
 from ..assets.symbol_provider import ResolvedGlyph
 
@@ -253,10 +254,26 @@ def core_digest(manifest):
     )
 
 
+def validate_interpolation(info):
+    if not isinstance(info, dict) or type(info.get("ratio")) not in (float, int) or not 0 < info["ratio"] < 1:
+        raise ValueError("无效的笔迹插值比例")
+    parents = info.get("parents")
+    if (not isinstance(parents, list) or len(parents) != 2
+            or not all(isinstance(p, dict) and p.get("category") in ("R", "P", "A", "M", "S")
+                       and isinstance(p.get("candidate_id"), str)
+                       and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", p["candidate_id"])
+                       and isinstance(p.get("id"), str) and re.fullmatch(r"[0-9a-f]{64}", p["id"])
+                       for p in parents)
+            or parents[0]["candidate_id"] == parents[1]["candidate_id"] or parents[0]["id"] == parents[1]["id"]):
+        raise ValueError("无效的笔迹插值来源")
+
+
 def validate_candidate(record, trajectory, metrics, summary, *, coordinate_space="em-y-down-baseline-0.88"):
     """The same checks for import verification and resolved layout glyphs."""
     points = validate_trajectory(trajectory, coordinate_space=coordinate_space)
     validate_summary(summary, len(trajectory["strokes"]))
+    if "interpolation" in summary:
+        validate_interpolation(summary["interpolation"])
     if record["character"] != trajectory["character"]:
         raise ValueError("候选字符不一致")
     if any(record[k] != v for k, v in trajectory_hashes(trajectory).items()):
@@ -563,7 +580,7 @@ def write_archive(path, members, manifest):
                 raise ValueError("字体展开大小超限")
             z.writestr("manifest.json", raw_manifest)
         # Never overwrite an existing publication, even if another process won the race.
-        os.link(tmp, path)
+        publish_staged(tmp, path)
         return m
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -577,7 +594,7 @@ def to_user(source, output):
             staged = Path(folder) / "exchange.inkfont"
             shutil.copyfile(source, staged)
             FontPackage(staged)
-            os.link(staged, output)
+            publish_staged(staged, output)
         return font.manifest
     font.verify()
     m = {

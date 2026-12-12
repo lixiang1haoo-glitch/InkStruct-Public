@@ -53,7 +53,7 @@ def test_report_units_through_connection_pen_travel_limits_and_recovery(source, 
     area = WorkArea(0, 0, 30, 60)
     final = link.jog((1., 0.), area, control)
     assert final.position == pytest.approx((26.4, 50.8, 0), abs=.001)
-    assert b"G1 X26.4000 Y50.8000 F2500\n" in serial.commands
+    assert b"G1 X26.4000 Y50.8000 F5000\n" in serial.commands
     assert b"G21 G90 G94\n" in serial.commands
     start = len(serial.commands)
     with pytest.raises(ValueError, match="工作范围"):

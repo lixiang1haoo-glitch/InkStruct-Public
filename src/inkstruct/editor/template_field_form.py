@@ -7,7 +7,7 @@ from .review import SourceBuffer
 
 
 class FieldFormDialog(QtWidgets.QDialog):
-    def __init__(self, template, source, parent=None):
+    def __init__(self, template, source, parent=None, *, only=None):
         super().__init__(parent)
         self.template, self.original = template, source
         self.setWindowTitle("填写当前文档字段")
@@ -42,6 +42,8 @@ class FieldFormDialog(QtWidgets.QDialog):
         form = QtWidgets.QFormLayout(content)
         form.setFormAlignment(QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft)
         for field in template.fields:
+            if only is not None and field.field_id != only:
+                continue
             n = definitions.get(field.field_id)
             text = ""
             if n:

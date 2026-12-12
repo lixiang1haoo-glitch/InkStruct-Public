@@ -134,6 +134,19 @@ wait(lambda:w.snapshot and not w.timer.isActive() and not w.worker)
 assert w.snapshot.exportable,w.status.text()
 assert w.canvas.page_rect(0).top()>=20  # Source-layout label is fully visible above page one.
 before_source=w.source_session.source
+from inkstruct.document.schema import SourceSpan
+w.navigate_span(SourceSpan(before_source.index('123'), before_source.index('123')+3))
+w.source_toolbar.refresh()
+field_right=w.source_toolbar.align_buttons['right']
+assert field_right.isEnabled()
+field_right.click()
+wait(lambda:not w.timer.isActive() and not w.worker)
+assert w.source_session.source.startswith(':::field name\n\\begin{paragraphalign}{right}\n123')
+three=next(f for f in w.snapshot.fragments if f.text=='3')
+assert abs(three.logical_bounds[2] - 55) < .001
+w.source_history('undo')
+wait(lambda:not w.timer.isActive() and not w.worker)
+assert w.source_session.source==before_source
 body_before={o.text+str(o.span.start):o.occurrence_id for n in w.parse_current_source().nodes if n.kind!='named_field' for c in n.walk() for o in c.occurrences}
 before_choices=w.resolver.selection_records()
 previous_flow=w.flow

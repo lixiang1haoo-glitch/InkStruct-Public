@@ -6,7 +6,6 @@ from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import json
 import math
-import os
 from pathlib import Path
 import re
 import tempfile
@@ -15,6 +14,7 @@ from uuid import UUID
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 
+from .atomic_publish import publish_staged
 from . import capacity
 
 MIB = 1024**2
@@ -192,6 +192,13 @@ def verify_extension(kind, data, checked, shapes):
                     re.fullmatch(r"extensions/snapshots/[a-z0-9][a-z0-9_-]{0,63}\.json", path),
                     "原轨迹快照引用无效")
             shape = trajectory_shape(checked.json(path))
+        if shape is None and kind in ("pressure", "timing"):
+            # Index opening validates the channel schema. The glyph loader
+            # checks point counts against the actual trajectory before use.
+            rows = entry["values" if kind == "pressure" else "t_ms"]
+            require(isinstance(rows, list) and all(isinstance(row, list) for row in rows),
+                    "动态扩展数组无效")
+            shape = list(map(len, rows))
         require(entry["trajectory_digest"] == checked.members[path]["sha256"],
                 "扩展和轨迹摘要不匹配")
         if kind == "pressure":
@@ -219,6 +226,11 @@ def verify_extension(kind, data, checked, shapes):
             number(entry["math_axis_em"])
         else:
             require(entry["source_kind"] in SOURCE_KINDS, "来源类型无效")
+            if "interpolation" in entry:
+                from .core import validate_interpolation
+
+                require(entry["source_kind"] == "generated", "插值字形需标为生成来源")
+                validate_interpolation(entry["interpolation"])
             if "letter_style" in entry:
                 require(entry["letter_style"] in STYLES, "字形风格无效")
 
@@ -377,6 +389,8 @@ def provenance(record, summary):
             result[key] = summary[key]
     if "generator_version" not in result and summary.get("generation_version") is not None:
         result["generator_version"] = summary["generation_version"]
+    if summary.get("generation_mode") == "interpolation":
+        result["interpolation"] = summary["interpolation"]
     return result
 
 
@@ -499,9 +513,10 @@ def convert(src, dst, *, full_precision=False, extensions=(), legacy_context=Fal
                     name = "extensions/inkstruct-release-v1.json"
                     out.writestr(name, raw)
                     out_members[name] = {"bytes": len(raw), "sha256": digest(raw)}
-                # The legacy index was sorted by priority within each style.
+                # Preserve the established deterministic order within the original
+                # writings, then list derived interpolations.
                 for candidates in index.values():
-                    candidates.sort()
+                    candidates.sort(key=lambda cid: (sources[cid].get("generation_mode") == "interpolation", cid))
                 raw_index = encode(index)
                 out.writestr("index.json", raw_index)
                 out_members["index.json"] = {"bytes": len(raw_index), "sha256": digest(raw_index)}
@@ -518,7 +533,7 @@ def convert(src, dst, *, full_precision=False, extensions=(), legacy_context=Fal
         after = src.stat()
         require((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
                 "源字体在转换期间发生变化")
-        os.link(staged, dst)
+        publish_staged(staged, dst)
     stats.update(checked_output)
     stats["skipped"] = dict(skipped)
     stats["source_extension_coverage"] = dict(available)

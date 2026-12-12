@@ -94,7 +94,8 @@ class InkStructWindow(QtWidgets.QMainWindow):
     def __init__(self, *, workspace=None, database=None):
         app = QtWidgets.QApplication.instance()
         install_zh_cn(app)
-        use_platform_theme(app, windows11_accents=True, mode=theme_preference(GlobalDefaultsStore.make_settings()))
+        settings = GlobalDefaultsStore.make_settings()
+        use_platform_theme(app, windows11_accents=True, mode=theme_preference(settings))
         super().__init__()
         from .collector import main as collector
         from .desktop import main as generator
@@ -133,9 +134,24 @@ class InkStructWindow(QtWidgets.QMainWindow):
         self.editor.settings_host = self
         from .editor.template_library import TemplateLibrary
         self.template_library = TemplateLibrary(self.editor)
+        from .editor.plugin_library import PluginLibrary
+        self.plugin_library = PluginLibrary(self.workspace, getattr(self.editor, "machine_panel", None))
         self.sample_library = SampleLibraryPage(self.collector.single_widget._capture_catalog)
+        self.sample_library.replacement_requested.connect(self.rerecord_library_sample)
         from .drawing.page import DrawingPage
         self.drawing = DrawingPage(self)
+        panel = self.drawing.panel
+
+        def refresh_drawing_plugins():
+            self.drawing.reload_plugin_commands(panel.mounted_plugins if panel else self.plugin_library.catalog.active())
+
+        if panel:
+            panel.machine_state.connect(refresh_drawing_plugins)
+        else:
+            self.plugin_library.plugins_changed.connect(refresh_drawing_plugins)
+        refresh_drawing_plugins()
+        from .editor.plugin_workbench import PluginWorkbench
+        self.plugin_workbench = PluginWorkbench(self)
         self.sample_library_writer = None
         self.collector.open_sample_library = self.open_sample_library
         for title, widget in [
@@ -146,11 +162,12 @@ class InkStructWindow(QtWidgets.QMainWindow):
             ("模板库", self.template_library),
             ("样本库", self.sample_library),
             ("绘图", self.drawing),
+            ("插件库", self.plugin_library),
         ]:
             if isinstance(widget, QtWidgets.QMainWindow):
                 widget.setWindowFlags(QtCore.Qt.WindowType.Widget)
                 widget.menuBar().setNativeMenuBar(False)
-            if widget in (self.editor, self.template_library, self.sample_library, self.drawing):
+            if widget in (self.editor, self.template_library, self.sample_library, self.drawing, self.plugin_library):
                 self.tabs.addTab(widget, title)
             else:
                 # Large native control/font hints must not enlarge every tab or the window.
@@ -181,9 +198,13 @@ class InkStructWindow(QtWidgets.QMainWindow):
         self.template_library.applied_to_document.connect(self.show_document)
         self.generator.centralWidget().publish_requested.connect(self.use_generated)
         self.generator.centralWidget().history_publish_requested.connect(self.publish_generated_batch)
-        self.statusBar().showMessage(
-            f"InkStruct {APP_VERSION} · 采集、生成、字体与排版 · 工作区：" + str(self.workspace)
+        status = self.statusBar()
+        status.setToolTip(str(self.workspace))
+        status.addPermanentWidget(QtWidgets.QLabel(f"InkStruct  {APP_VERSION}   "))
+        self.tabs.currentChanged.connect(
+            lambda index: status.showMessage(f"{self.tabs.tabText(index)}    ·    Ctrl+, 设置    ·    F1 关于")
         )
+        status.showMessage("排版    ·    Ctrl+, 设置    ·    F1 关于")
         about = QtGui.QAction("关于 InkStruct", self)
         about.triggered.connect(lambda: self.open_settings(category="about"))
         self.menuBar().addAction(about)
@@ -194,6 +215,22 @@ class InkStructWindow(QtWidgets.QMainWindow):
         available = self.screen().availableGeometry()
         self.resize(min(1360, available.width() - 32), min(900, available.height() - 64))
         self.move(available.center() - self.rect().center())
+
+    def open_file(self, path):
+        path = Path(path)
+        suffix = path.suffix.lower()
+        if suffix == ".inkdraw":
+            if self.tabs.currentWidget() is not self.drawing and self.drawing.panel and self.drawing.panel.close_blocker():
+                return False
+            started = self.drawing.request_open_path(path)
+            if started:
+                self.tabs.setCurrentWidget(self.drawing)
+            return started
+        if suffix in {".inkdoc", ".inkreview", ".inktable"}:
+            self.show_document()
+            return self.editor.request_open_project(path)
+        QtWidgets.QMessageBox.warning(self, "无法打开文件", f"无法打开此格式：{path.name}")
+        return False
 
     def open_settings(self, *, category=None):
         from .settings_dialog import open_settings
@@ -206,6 +243,27 @@ class InkStructWindow(QtWidgets.QMainWindow):
         if self.tabs.widget(index) is self.sample_library:
             writer, self.sample_library_writer = self.sample_library_writer, None
             self.sample_library.open_catalog(self.collector.single_widget._capture_catalog, writer)
+
+    def rerecord_library_sample(self, row, item_id):
+        target = self.collector.single_widget if row.kind == "han" else self.collector.symbol_widget
+        catalog = self.sample_library.library.catalog
+        try:
+            if catalog.root != target._capture_catalog.root:
+                raise ValueError("请先切换到此样本所属的采集目录")
+            entry = next((e for e in catalog.tasks() if e["kind"] == row.kind and e["task"]
+                          and e["task"].task_id == row.task and e["task"].writer_id == row.writer), None)
+            if not entry:
+                raise ValueError("此样本的原任务不在库中，可删除后另行采集")
+            if entry["state"] in ("cancelled", "archived"):
+                raise ValueError("请先在采集任务管理中恢复原任务")
+            if not target._can_switch():
+                return
+            target.open_managed_task(entry, check_switch=False)
+            target.start_replacement({item_id})
+            self.tabs.setCurrentIndex(0)
+            self.collector.tabs.setCurrentWidget(target)
+        except (OSError, ValueError) as error:
+            QtWidgets.QMessageBox.warning(self, "重录样本", str(error))
 
     def open_sample_library(self, writer):
         self.sample_library_writer = writer
@@ -223,8 +281,7 @@ class InkStructWindow(QtWidgets.QMainWindow):
 
     def choose_font_for_document(self, path):
         from .resources_ui import use_document_font
-        if use_document_font(self.editor, path, self):
-            self.show_document()
+        use_document_font(self.editor, path, self, applied=self.show_document)
 
     def show_document(self):
         self.tabs.setCurrentWidget(self.editor)
@@ -275,6 +332,7 @@ class InkStructWindow(QtWidgets.QMainWindow):
                 self.tabs.setCurrentWidget(self.drawing if self.drawing.owns_panel else self.editor)
             event.ignore()
             return
+        self.drawing.project_open.cancel()
         event.accept()
 
 
@@ -282,6 +340,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--font", type=Path)
+    parser.add_argument("file", nargs="?", type=Path)
     args = parser.parse_args(argv)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["InkStruct"])
     install_zh_cn(app)
@@ -297,7 +356,12 @@ def main(argv=None):
     window = InkStructWindow(workspace=args.workspace)
     if args.font:
         window.use_font(args.font)
-    show_startup_window(window, splash, icon)
+    if args.file is not None:
+        window.show()
+        splash.close()
+        QtCore.QTimer.singleShot(0, window, lambda: window.open_file(args.file))
+    else:
+        show_startup_window(window, splash, icon)
     return app.exec()
 
 

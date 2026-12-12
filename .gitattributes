@@ -7,6 +7,8 @@
 *.cmd text eol=crlf
 *.png binary
 *.zip binary
+*.ttf binary
+/src/inkstruct/editor/resources/STIX-OFL.txt -text -whitespace
 
 # Hash-pinned charset resources preserve exact bytes.
 configs/character_sets/** -text

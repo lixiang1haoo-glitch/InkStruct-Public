@@ -51,7 +51,7 @@ def test_writer_checks_scope_omissions_and_partial(tmp_path, snapshot):
     assert not normal.errors and normal.images[0]['page_number'] == 2
     assert [s.occurrence_id for s in normal.machine.plan.pages[1].strokes] == ['caption', 'table']
     checked = check_export(damaged, None, None, ExportOptions((1,)), machine=True)
-    assert checked.errors == ('越界示例',) and checked.machine is None
+    assert len(checked.errors) == 1 and '内容超出可用区域' in checked.errors[0] and checked.machine is None
     export_plan(checked.partial.plan, tmp_path / 'partial', export_scope=checked.partial.scope,
                 page_indices=checked.partial.pages)
     names = {p.name for p in (tmp_path / 'partial').iterdir()}

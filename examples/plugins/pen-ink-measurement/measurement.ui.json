@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "permissions": ["ui.contribute", "drawing.document.create"],
+  "commands": [
+    {
+      "id": "pen-ink-measurement",
+      "label": "笔墨测量",
+      "placements": [
+        {"surface": "drawing.file", "anchor": "drawing.new", "position": "after", "overflow": "more"}
+      ],
+      "enabled_when": ["drawing.editable"],
+      "open_view": "measurement-sheet"
+    }
+  ],
+  "views": [
+    {
+      "id": "measurement-sheet",
+      "kind": "drawing.line_grid",
+      "context": "drawing.new_document",
+      "title": "笔墨测量",
+      "parameters": {
+        "width_mm": 210,
+        "height_mm": 297,
+        "margin_mm": 10,
+        "line_length_mm": 150,
+        "lines_per_group": 10,
+        "line_spacing_mm": 1.5,
+        "group_gap_mm": 3
+      }
+    }
+  ]
+}

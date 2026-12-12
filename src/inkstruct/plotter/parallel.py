@@ -122,7 +122,7 @@ def apply_order(page, order, start):
         domains.append(group)
     if [domains[i] for i in order.indices] != domains:
         raise ValueError('Routing worker crossed execution domains')
-    strokes = tuple(replace(page.strokes[i], points=page.strokes[i].points[::-1]) if reverse
+    strokes = tuple(page.strokes[i].reversed() if reverse
                     else page.strokes[i] for i, reverse in zip(order.indices, order.reversed_paths, strict=True))
     before = travel_distance(tuple(s.points for s in page.strokes), start)
     after = travel_distance(tuple(s.points for s in strokes), start)

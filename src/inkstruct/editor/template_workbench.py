@@ -108,6 +108,26 @@ def interactive_canvas(owner):
             self.preview_frame = None
             self.resize_drag = False
 
+        @property
+        def template(self):
+            return owner.template
+
+        def paper_rect(self):
+            scale = self.paper_scale()
+            return QtCore.QRectF(10, 10, self.template.width_mm * scale, self.template.height_mm * scale)
+
+        def to_widget(self, point):
+            scale = self.paper_scale()
+            return QtCore.QPointF(10 + point.x() * scale, 10 + point.y() * scale)
+
+        def to_mm(self, point):
+            return self.millimeters(point)
+
+        def cancel_gesture(self):
+            self.start = self.original = self.ghost = self.preview_frame = None
+            self.resize_drag = False
+            self.update()
+
         def millimeters(self, pos):
             scale = self.paper_scale()
             return QtCore.QPointF((pos.x() - 10) / scale, (pos.y() - 10) / scale)
@@ -300,9 +320,10 @@ class WorkbenchUI:
             if document_mode
             else "保存修改会更新当前模板。另存为新模板会创建独立副本。"
             if save_revision is not None
-            else "保存模板后，可在模板库中找到它。" if create_mode
+            else "保存到模板库即可使用。需要单独的 JSON 文件时，请选择「另存文件并入库…」。" if create_mode
             else "编辑模板副本，另存新文件；不改变当前文档和全局默认。"
         )
+        self.scope_label.setProperty("inkRole", "hint")
         self.scope_label.setWordWrap(True)
         if self.template.migration:
             self.scope_label.setText(
@@ -371,7 +392,27 @@ class WorkbenchUI:
             tools.addWidget(b)
         center_col.addLayout(tools)
         self.interactive = interactive_canvas(self)
-        center_col.addWidget(self.interactive, 1)
+        self.interactive.setMinimumSize(20, 20)
+        from .template_viewport import TemplateViewport
+        self.canvas_view = TemplateViewport(self.interactive)
+        center_col.addWidget(self.canvas_view, 1)
+        zoom_bar = QtWidgets.QHBoxLayout()
+        zoom_bar.addStretch()
+        self.canvas_zoom = QtWidgets.QLabel("100%")
+        self.canvas_view.zoom_changed.connect(lambda value: self.canvas_zoom.setText(f"{value:.0%}"))
+        for label, name, fn in (
+            ("−", "缩小", lambda: self.canvas_view.set_zoom(self.canvas_view.zoom / 1.2)),
+            ("＋", "放大", lambda: self.canvas_view.set_zoom(self.canvas_view.zoom * 1.2)),
+            ("适合页面", "适合页面", self.canvas_view.fit_page),
+        ):
+            if name == "放大":
+                zoom_bar.addWidget(self.canvas_zoom)
+            control = QtWidgets.QPushButton(label)
+            control.setAccessibleName(name)
+            control.setToolTip(name + ("（Ctrl＋滚轮）" if label != "适合页面" else ""))
+            control.clicked.connect(fn)
+            zoom_bar.addWidget(control)
+        center_col.addLayout(zoom_bar)
         self.canvas = self.interactive
         self.hint = QtWidgets.QLabel("点击选择；拖动移动；右下角拖动调整尺寸。正文按编号连接。")
         self.hint.setWordWrap(True)
@@ -431,7 +472,7 @@ class WorkbenchUI:
         self.frame_name.editingFinished.connect(self.flush)
         frame_form.addRow("框名称", self.frame_name)
         self.frame_order = QtWidgets.QSpinBox()
-        self.frame_order.setRange(1, 10000)
+        self.frame_order.setRange(1, 1000)
         self.frame_order.editingFinished.connect(self.flush)
         frame_form.addRow("正文顺序", self.frame_order)
         self.frame_flow = QtWidgets.QComboBox()
@@ -459,15 +500,8 @@ class WorkbenchUI:
         frame_form.addRow("每行格数", self.grid_columns)
         self.grid_pitch = QtWidgets.QLabel()
         frame_form.addRow("行格间距", self.grid_pitch)
-        self.field_choice = QtWidgets.QComboBox()
-        self.field_choice.setSizeAdjustPolicy(
-            QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.field_choice.setMinimumContentsLength(10)
-        self.field_choice.currentIndexChanged.connect(self.field_selected)
-        frame_form.addRow("引用字段", self.field_choice)
-        self.new_field_button = QtWidgets.QPushButton("为所选框新建并绑定字段…")
-        self.new_field_button.clicked.connect(lambda: self.declare_field(True, bind=True))
+        self.new_field_button = QtWidgets.QPushButton("复用已有字段…")
+        self.new_field_button.clicked.connect(self.reuse_field)
         frame_form.addRow(self.new_field_button)
         self.geometry_controls = {}
         for key, title in [
@@ -494,7 +528,11 @@ class WorkbenchUI:
         delete = QtWidgets.QPushButton("删除所选框")
         self.delete_frame_button = delete
         delete.clicked.connect(lambda: self.guard(self.delete_selected_frame))
-        self.property_form.addWidget(delete)
+        tools.addWidget(delete)
+        for widget in (self.frame_list, self.canvas):
+            remove = QtGui.QShortcut(QtGui.QKeySequence.StandardKey.Delete, widget)
+            remove.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+            remove.activated.connect(delete.click)
         self.property_form.addStretch()
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -530,13 +568,14 @@ class WorkbenchUI:
         cancel.clicked.connect(self.reject)
         bottom.addWidget(cancel)
         if save_revision is not None or create_mode:
-            save_as = QtWidgets.QPushButton("另存为新模板…")
+            save_as = QtWidgets.QPushButton("另存文件并入库…" if create_mode else "另存为新模板…")
             save_as.clicked.connect(self.save)
             bottom.addWidget(save_as)
         self.confirm = QtWidgets.QPushButton(
             "应用到当前文档" if document_mode else "保存修改" if save_revision is not None
-            else "保存模板" if create_mode else "另存为新模板…"
+            else "保存到模板库" if create_mode else "另存为新模板…"
         )
+        self.confirm.setProperty("inkRole", "primary")
         self.confirm.clicked.connect(self.accept)
         bottom.addWidget(self.confirm)
         col.addLayout(bottom)
@@ -738,9 +777,6 @@ class WorkbenchUI:
         self.field_list.clear()
         for f in t.fields:
             self.field_list.addItem(f.label + (" *" if f.required else "") + f" · {f.field_id}")
-        self.field_choice.clear()
-        for f in t.fields:
-            self.field_choice.addItem(f.label, f.field_id)
         self.update_frame_controls()
         self.template_status.setText("页面版式结构有效。实际内容、字形与越框问题可通过试排检查。")
         self.hint.setText(
@@ -749,6 +785,7 @@ class WorkbenchUI:
             else "点击选择；拖动移动；右下角拖动调整尺寸。正文按编号连接。"
         )
         self.ui_loading = False
+        self.canvas.view_changed.emit()
         self.canvas.update()
 
     def selected_frame(self):
@@ -764,15 +801,16 @@ class WorkbenchUI:
         self.frame_box.setVisible(frame is not None and self.template.kind == "custom")
         self.paper_box.setVisible(frame is None)
         self.layout_box.setVisible(frame is None and self.template.kind == "custom")
-        self.delete_frame_button.setVisible(frame is not None and self.template.kind == "custom")
+        self.delete_frame_button.setEnabled(frame is not None and self.template.kind == "custom")
         for control in self.margin_rows:
             control.setVisible(self.template.kind == "simple")
             self.paper_form.labelForField(control).setVisible(self.template.kind == "simple")
         if frame:
             self.frame_box.setTitle("内容框" if frame.role == "body" else "所选文本框")
-            self.frame_name.setText(frame.label)
+            field = next((f for f in self.template.fields if f.field_id == frame.field_id), None)
+            self.frame_form.labelForField(self.frame_name).setText("字段名称" if field else "框名称")
+            self.frame_name.setText(field.label if field else frame.label)
             self.frame_order.setValue(frame.order)
-            self.field_choice.setCurrentIndex(self.field_choice.findData(frame.field_id))
             for key, c in self.geometry_controls.items():
                 c.setValue(getattr(frame.region, key))
             self.geometry_initial = {k: c.value() for k, c in self.geometry_controls.items()}
@@ -799,7 +837,6 @@ class WorkbenchUI:
             self.grid_columns.setValue(grid.columns if grid and grid.columns else 20)
             self.grid_initial = self.grid_values()
             self.update_grid_rows()
-            self.field_choice.setEnabled(frame.role == "field")
             self.new_field_button.setVisible(frame.role == "field")
 
     def grid_values(self):
@@ -864,17 +901,33 @@ class WorkbenchUI:
                         grid_values = self.grid_values()
                         paper_grid = (frame.paper_grid if frame.paper_grid and grid_values == self.grid_initial
                                       else PaperGrid(*grid_values))
+                    name = self.frame_name.text().strip()
+                    frame_label = name
+                    if frame.role == "field":
+                        old_field = next(f for f in t.fields if f.field_id == frame.field_id)
+                        if name == old_field.label:
+                            frame_label = frame.label  # Preserve legacy drafts until explicitly renamed.
+                        else:
+                            changes["fields"] = tuple(
+                                replace(f, label=name) if f.field_id == frame.field_id else f
+                                for f in t.fields
+                            )
                     updated = replace(
                         frame,
-                        label=self.frame_name.text(),
+                        label=frame_label,
                         order=self.frame_order.value() if frame.role == "body" else frame.order,
-                        field_id=self.field_choice.currentData()
-                        if frame.role == "field"
-                        else frame.field_id,
                         region=replace(frame.region, **values),
                         paper_grid=paper_grid,
                     )
-                    frames = tuple(updated if f.frame_id == frame.frame_id else f for f in frames)
+                    # A claimed body number swaps with its previous occupant.
+                    # Update both in the same draft so the uniqueness invariant holds.
+                    frames = tuple(
+                        updated if f.frame_id == frame.frame_id else
+                        replace(f, order=frame.order) if (
+                            frame.role == f.role == "body" and updated.order != frame.order
+                            and f.order == updated.order
+                        ) else f for f in frames
+                    )
                 updated_layout = replace(p, label=self.layout_label.text(), frames=frames)
                 changes["layouts"] = tuple(
                     updated_layout if q.layout_id == p.layout_id else q for q in t.layouts
@@ -911,10 +964,6 @@ class WorkbenchUI:
     def frame_list_selected(self, index):
         if not self.ui_loading and 0 <= index < len(self.current_layout().frames):
             self.select_frame(self.current_layout().frames[index].frame_id)
-
-    def field_selected(self):
-        if not self.ui_loading:
-            self.flush()
 
     def tree_selected(self, item, previous=None):
         if self.ui_loading or item is None or item.parent() is None:
@@ -1063,30 +1112,38 @@ class WorkbenchUI:
                 else "点击选框，拖动移动或调整右下角尺寸。"
             )
 
+    def reuse_field(self):
+        if not self.flush():
+            return
+        frame = self.selected_frame()
+        if not frame or frame.role != "field":
+            return
+        fields = tuple(f for f in self.template.fields if f.field_id != frame.field_id)
+        if not fields:
+            self.error.setText("这个模板还没有其他字段可复用。")
+            return
+        names = [f"{f.label} · {f.field_id}" for f in fields]
+        value, ok = QtWidgets.QInputDialog.getItem(self, "复用已有字段", "选择要共享的字段", names, 0, False)
+        if ok:
+            field = fields[names.index(value)]
+            self.guard(lambda: self.replace_frame(replace(frame, field_id=field.field_id, label=field.label)))
+
     def create_frame(self, role, values):
         fid = ""
         fields = self.template.fields
+        label = "正文框" if role == "body" else "页码框"
         if role == "field":
-            labels = [f.label + " · " + f.field_id for f in fields] + ["新建字段…"]
-            value, ok = QtWidgets.QInputDialog.getItem(
-                self, "引用字段", "选择字段声明", labels, 0, False
-            )
-            if not ok:
-                return
-            if value == labels[-1]:
-                field = self.ask_field(NamedField("field_" + uuid4().hex[:8], "新字段"))
-                if not field:
-                    return
-                fid = field.field_id
-                fields = (*fields, field)
-            else:
-                fid = fields[labels.index(value)].field_id
+            taken = {f.label for f in fields}
+            number = next(i for i in range(1, len(taken) + 2) if f"字段 {i}" not in taken)
+            label = f"字段 {number}"
+            fid = "field_" + uuid4().hex[:12]
+            fields = (*fields, NamedField(fid, label))
         p = self.current_layout()
         key = "frame-" + uuid4().hex[:12]
         order = max((f.order for f in p.body_frames), default=0) + 1
         frame = TextFrame(
             key,
-            "正文框" if role == "body" else "字段框" if role == "field" else "页码框",
+            label,
             Region(key, *values),
             role,
             order,
@@ -1108,11 +1165,11 @@ class WorkbenchUI:
 
     def delete_selected_frame(self):
         if self.flush() and self.selected_frame():
-            self.update_layout(
-                frames=tuple(
-                    f for f in self.current_layout().frames if f.frame_id != self.selected_frame_id
-                )
-            )
+            selected = self.selected_frame_id
+            self.selected_frame_id = None
+            self.update_layout(frames=tuple(
+                f for f in self.current_layout().frames if f.frame_id != selected
+            ))
 
     def ask_field(self, field):
         dialog = FieldDeclarationDialog(field, self)

@@ -406,7 +406,9 @@ class ReviewWindow(QtWidgets.QMainWindow):
         self.scroll.setObjectName("page_scroll")
         self.scroll.setWidget(self.canvas)
         self.scroll.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
-        self.scroll.setStyleSheet("QScrollArea {background: #e7ebf0; border: 1px solid #d7dde5;}")
+        self.scroll.setProperty("inkRole", "previewSurface")
+        self.scroll.viewport().setProperty("inkRole", "previewSurface")
+        self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.scroll.verticalScrollBar().valueChanged.connect(self.preview_scrolled)
         self.scroll.horizontalScrollBar().valueChanged.connect(self.preview_scrolled)
         right_layout.addWidget(self.scroll, 1)
@@ -1028,16 +1030,13 @@ def main(argv=None):
     from .mixed import MixedWindow
 
     window = MixedWindow(source=source, run=args.run, symbols=args.symbols, mode=args.mode)
-    if args.project:
-        try:
-            window.load_project_path(args.project)
-        except (ValueError, OSError) as error:
-            parser.error(str(error))
     window.show()
+    if args.project:
+        QtCore.QTimer.singleShot(0, window, lambda: window.request_open_project(args.project))
     if args.smoke_screenshot:
 
         def capture():
-            if window.worker or window.timer.isActive():
+            if window.project_open.worker or window.worker or window.timer.isActive():
                 QtCore.QTimer.singleShot(100, capture)
                 return
             args.smoke_screenshot.parent.mkdir(parents=True, exist_ok=True)

@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import copy
-import os
 import tempfile
 import uuid
 import zipfile
 from pathlib import Path
 
+from .atomic_publish import publish_staged
 from .core import (
     FontPackage,
     encoded,
@@ -92,6 +92,6 @@ def replace_generated(source, run, output, *, writer, characters, name, font_ver
         revised = FontPackage(staged, verify_all=False)
         stats = verify_font(revised, progress=progress)
         # Atomic no-overwrite publication, after complete verification.
-        os.link(staged, output)
+        publish_staged(staged, output)
     return {'font': str(output), 'statistics': stats, 'changed': changed,
             'source_identity': font.identity, 'identity': revised.identity}

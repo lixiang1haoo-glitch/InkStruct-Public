@@ -116,6 +116,31 @@ def delimiter_sample_paths(glyph, *, width, top, bottom, em, radius):
     return tuple(result)
 
 
+class MissingRadicalOverbar(ValueError):
+    pass
+
+
+def radical_overbar_paths(glyph, *, left, right, underside, em):
+    candidates = []
+    for stroke in glyph.strokes:
+        x_min, x_max = min(x for x, _ in stroke), max(x for x, _ in stroke)
+        y_min, y_max = min(y for _, y in stroke), max(y for _, y in stroke)
+        if x_max - x_min > 1e-8 and y_max - y_min <= .3 * (x_max - x_min):
+            candidates.append((y_min, -(x_max - x_min), stroke, x_min, x_max, y_max))
+    if not candidates:
+        raise ValueError("找不到可用于根号上方的横笔。")
+    _, _, stroke, x_min, x_max, y_max = min(candidates, key=lambda item: item[:2])
+    return (tuple((left + (x - x_min) * (right - left) / (x_max - x_min),
+                   underside + (y - y_max) * em) for x, y in stroke),)
+
+
+def radical_hook_paths(glyph, *, start, joint, top, bottom):
+    left, high, right, low = _bounds(glyph)
+    return tuple(tuple((start + (x - left) * (joint - start) / (right - left),
+                        top + (y - high) * (bottom - top) / (low - high)) for x, y in stroke)
+                 for stroke in glyph.strokes)
+
+
 def radical_sample_paths(glyph, *, start, hook_width, width, bar_bottom, bottom, radius):
     left, top, right, low = _bounds(glyph)
     height = low - top
@@ -146,6 +171,8 @@ def radical_sample_paths(glyph, *, start, hook_width, width, bar_bottom, bottom,
             b += 1
         run = stroke[a : b + 1]
         dx, dy = run[-1][0] - run[0][0], run[-1][1] - run[0][1]
+        if abs(dx) < .2 * (right - left) or abs(dy) > .35 * abs(dx):
+            raise MissingRadicalOverbar("根号样本中未识别到顶横。")
         length = (dx * dx + dy * dy) ** 0.5
         if length > 1e-8:
             distances = [abs(dx * (y - run[0][1]) - dy * (x - run[0][0])) / length for x, y in run]
@@ -162,9 +189,7 @@ def radical_sample_paths(glyph, *, start, hook_width, width, bar_bottom, bottom,
         or not cap
         or max(cap) > top + 0.25 * height
     ):
-        raise ValueError(
-            "Cannot identify the sampled radical overbar; use a reviewed sample or geometric construction"
-        )
+        raise MissingRadicalOverbar("根号样本中未识别到顶横。")
     sy = (bottom - bar_bottom) / (low - max(cap))
     cap_scale = (width - radius - start - radius - hook_width) / (right - split)
     if cap_scale <= 0 or sy <= 0:

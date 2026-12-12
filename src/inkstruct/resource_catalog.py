@@ -72,7 +72,7 @@ class TemplateStore:
         self.origins_dir = self.root / 'paper-origins'
         self.lock_path = self.root / '.catalog.lock'
 
-    def entries(self):
+    def entries(self, *, include_missing=False):
         if not self.index.exists():
             return []
         raw = self.index.read_bytes()
@@ -102,7 +102,10 @@ class TemplateStore:
                     or type(item['archived']) is not bool):
                 raise ValueError('模板目录条目无效')
             ids.add(item['id'])
-        return entries
+        # Keep lightweight catalogue metadata for resources restored by Explorer.
+        return entries if include_missing else [
+            dict(item, archived=False) for item in entries if self.path(item["id"]).is_file()
+        ]
 
     def path(self, identity):
         if not isinstance(identity, str) or len(identity) != 64 or any(c not in '0123456789abcdef' for c in identity):
@@ -211,7 +214,7 @@ class TemplateStore:
 
     @catalog_write
     def save_revision(self, parent_id, candidate, *, original=None):
-        entries = self.entries()
+        entries = self.entries(include_missing=True)
         parent = next((entry for entry in entries if entry['id'] == parent_id), None)
         if parent is None or parent['archived']:
             raise ValueError('原修订已移出模板库，请恢复后重试。')
@@ -279,7 +282,7 @@ class TemplateStore:
     def update(self, identity, **changes):
         if not set(changes) <= {'name', 'archived'}:
             raise ValueError('不可改变模板内容或来源身份')
-        entries = self.entries()
+        entries = self.entries(include_missing=True)
         item = next(item for item in entries if item['id'] == identity)
         if 'name' in changes and (not isinstance(changes['name'], str) or not changes['name'].strip()):
             raise ValueError('请输入显示名称')
@@ -287,6 +290,19 @@ class TemplateStore:
             raise ValueError('无效移出状态')
         item.update(changes)
         self._write(entries)
+
+
+    @catalog_write
+    def delete(self, identity, choice):
+        from .resource_delete import delete_resource
+
+        rows = self.entries(include_missing=True)
+        if not any(row["id"] == identity for row in rows):
+            raise ValueError("模板已不在库中，请刷新后再试")
+        delete_resource(self.path(identity), self.root, choice)
+        # Removing the catalogue record for a permanent deletion is best left
+        # to compaction: children still use it for revision lineage, and the
+        # paper-origin sidecar remains isolated by this content identity.
 
 
 class FontMetadata:

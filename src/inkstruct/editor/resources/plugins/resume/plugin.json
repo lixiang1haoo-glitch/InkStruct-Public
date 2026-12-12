@@ -1,0 +1,12 @@
+{
+  "manifest_version": 1,
+  "id": "org.inkstruct.resume",
+  "name": "断墨续写",
+  "version": "1.1.0",
+  "author": "InkStruct",
+  "description": "对照纸面选择断墨的一笔，写字机从这一笔继续书写。",
+  "icon": "resume.png",
+  "host": {"min": "0.2.8", "max_exclusive": "0.3.0"},
+  "options_schema": "resume.options.json",
+  "ui": "resume.ui.json"
+}

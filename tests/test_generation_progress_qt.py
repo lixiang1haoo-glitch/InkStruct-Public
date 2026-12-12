@@ -117,6 +117,13 @@ assert panel.heading.text() == "生成结束，部分字失败 · 已处理 100%
 assert panel.graph.fraction == 1
 assert not panel.timer.isActive()
 
+assert page.result_title.text() == "本次结果"
+assert page.publish_button.text() == "制作字体…"
+page.writer.setText("另一个书写者")
+assert page.result_title.text() == "上次结果" and panel.isHidden()
+assert page.publish_button.text() == "制作上次批次…"
+assert page.last_generated_writer == "test"
+page.writer.setText("示例书写者")
 previous_run = page.last_generated_run
 def zero(*args, **kwargs):
     return dict(requested_count=10, completed_count=0, failed_count=0, status="cancelled",
@@ -143,6 +150,32 @@ for _ in range(100):
         break
 assert panel.heading.text() == "生成未完成"
 assert "测试读取失败" in page.status.text()
+assert not panel.timer.isActive()
+# Explicit scoring phase must replace the completed generation graph immediately,
+# including the wait for the scoring denominator and the cancellation path.
+panel.start()
+panel.record(dict(requested_count=10, completed_count=9, failed_count=1, character="孔"))
+panel.preparation("计算生成指标", "按本次目标字和可选字形统计")
+assert panel.heading.text() == "计算生成指标"
+assert panel.graph.isHidden() and not panel.score_progress.isHidden()
+assert panel.score_progress.maximum() == 0 and "正在准备" in panel.detail.text()
+panel.record(dict(scored_count=0, score_total=9))
+assert panel.score_progress.maximum() == 9 and panel.score_progress.value() == 0
+panel.record(dict(scored_count=4, score_total=9))
+assert panel.score_progress.value() == 4 and "4 / 9" in panel.detail.text()
+panel.cancelling()
+panel.finish(dict(requested_count=10, completed_count=9, failed_count=1, scoring_status="cancelled"))
+assert panel.heading.text() == "评分未完成，已保留生成结果"
+assert panel.score_progress.value() == 4 and "失败 1 字" in panel.detail.text()
+assert not panel.timer.isActive()
+
+panel.start()
+assert not panel.graph.isHidden() and panel.score_progress.isHidden()
+panel.preparation("计算生成指标", "")
+panel.record(dict(scored_count=9, score_total=9))
+panel.finish(dict(requested_count=10, completed_count=9, failed_count=1))
+assert panel.score_progress.value() == panel.score_progress.maximum() == 9
+assert panel.heading.text() == "生成结束，部分字失败"
 assert not panel.timer.isActive()
 window.close()
 """

@@ -72,12 +72,24 @@ class PaperRegistration:
         u, v = self.vector(x, y)
         return machine_point((self.origin[0] + u, self.origin[1] + v))
 
+    def unplace(self, point: Point) -> Point:
+        """Project a device position back onto the source paper coordinates."""
+        a, b = self.vector(1, 0)
+        c, d = self.vector(0, 1)
+        determinant = a * d - b * c
+        if not math.isfinite(determinant) or abs(determinant) < 1e-12:
+            raise ValueError("纸面对位坐标不可逆。")
+        x, y = point[0] - self.origin[0], point[1] - self.origin[1]
+        return machine_point((self.anchor[0] + (d * x - c * y) / determinant,
+                              self.anchor[1] + (a * y - b * x) / determinant))
+
 
 @dataclass(frozen=True)
 class MachineStroke:
     name: str
     points: PathPoints
     width_mm: float
+    pressures: tuple[float | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -86,12 +98,13 @@ class MachinePage:
     strokes: tuple[MachineStroke, ...]
     registration: PaperRegistration
 
-    def clearance_box(self, start: Point, margin: float, *, return_target: Point | None = None) -> WorkArea:
+    def clearance_box(self, start: Point, margin: float, *, return_target: Point | None = None,
+                      start_index=0) -> WorkArea:
         """Propose an outward-rounded rectangle for the operator to inspect."""
         end = return_target if return_target is not None else start
         left, right = sorted((start[0], end[0]))
         top, bottom = sorted((start[1], end[1]))
-        for stroke in self.strokes:
+        for stroke in self.strokes[start_index:]:
             for x, y in stroke.points:
                 left, right = min(left, x), max(right, x)
                 top, bottom = min(top, y), max(bottom, y)
@@ -100,19 +113,27 @@ class MachinePage:
         return WorkArea(x + math.floor(left - x - margin), y + math.floor(top - y - margin),
                         x + math.ceil(right - x + margin), y + math.ceil(bottom - y + margin))
 
-    def check(self, area: WorkArea | None, start: Point, *, dry_run=False):
+    def check(self, area: WorkArea | None, start: Point, *, dry_run=False, start_index=0):
         machine_point(start)
         if area is not None:
             area.require(start, "当前笔尖位置")
+        self.check_strokes(area, dry_run=dry_run, start_index=start_index)
+
+    def check_strokes(self, area: WorkArea | None, *, dry_run=False, start_index=0):
+        """Validate ink independently of the live start position for page preparation."""
         if not self.strokes:
             raise ValueError("当前页没有可发送的笔迹。")
-        for number, stroke in enumerate(self.strokes, 1):
-            if len(stroke.points) < 2:
-                raise ValueError(f"第 {number} 笔没有完整的笔段。")
+        if type(start_index) is not int or not 0 <= start_index <= len(self.strokes):
+            raise ValueError("续写笔序无效。")
+        for number, stroke in enumerate(self.strokes[start_index:], start_index + 1):
+            if not stroke.points:
+                raise ValueError(f"第 {number} 笔没有坐标。")
             for index, point in enumerate(stroke.points):
                 machine_point(point)
                 if area is not None:
-                    kind = "空走终点" if not index else ("抬笔试走坐标" if dry_run else "落笔坐标")
+                    kind = "抬笔试走坐标" if dry_run else "落笔坐标"
+                    if not index and len(stroke.points) > 1:
+                        kind = "空走终点"
                     area.require(point, f"第 {number} 笔的{kind}")
 
 
@@ -122,15 +143,15 @@ def position_page(page: PlotPage, registration: PaperRegistration) -> MachinePag
     strokes = []
     for stroke in page.strokes:
         points = tuple(map(registration.place, stroke.points))
-        if len(set(points)) < 2:
+        if len(points) > 1 and len(set(points)) < 2:
             raise ValueError(f"第 {len(strokes) + 1} 笔在设备坐标精度下没有长度。")
-        strokes.append(MachineStroke(stroke.stroke_id, points, stroke.width_mm))
+        strokes.append(MachineStroke(stroke.stroke_id, points, stroke.width_mm, stroke.pressures))
     return MachinePage(page.index, tuple(strokes), registration)
 
 
 def axis_trial(registration):
     paths = (
-        ((0, 0), (50, 0)), ((0, 0), (0, 50)),
+        ((50, 0), (0, 0), (0, 50)),
         ((34, 5), (44, 15)), ((44, 5), (34, 15)),
         ((5, 34), (10, 39), (15, 34)), ((10, 39), (10, 45)),
     )

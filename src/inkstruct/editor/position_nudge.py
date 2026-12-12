@@ -4,7 +4,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 
 STEP_PRESETS = (.1, .5, 1, 2, 5, 10, 20, 50, 100)
-FEED_PRESETS = (200, 500, 1000, 2000, 2500, 3500, 5000)
+FEED_PRESETS = (200, 500, 1000, 2000, 2500, 3500, 5000, 7500, 10000)
 
 
 class ZFeedSpinBox(QtWidgets.QSpinBox):
@@ -47,10 +47,21 @@ class DirectionButton(QtWidgets.QToolButton):
         ]))
 
 
+class DockFeedPicker(QtWidgets.QComboBox):
+    """The dock keeps the speed annotation in its caption and in the popup."""
+
+    def initStyleOption(self, option):
+        super().initStyleOption(option)
+        if self.currentData() is not None:
+            option.currentText = f"{self.currentData()} mm/min"
+
+
 class PositionNudge(QtWidgets.QWidget):
     moved = QtCore.Signal(float, float)
+    feed_changed = QtCore.Signal(int)
 
-    def __init__(self, title, *, unit, minimum, maximum, step=1., decimals=3, plotter=False, z_feed=None):
+    def __init__(self, title, *, unit, minimum, maximum, step=1., decimals=3, plotter=False, z_feed=None,
+                 dock=False):
         super().__init__()
         self.setObjectName("position_nudge")
         self.setAccessibleName(title)
@@ -60,7 +71,8 @@ class PositionNudge(QtWidgets.QWidget):
         group.setContentsMargins(0, 0, 0, 0)
         group.setSpacing(4)
         group.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-        group.addWidget(QtWidgets.QLabel(title))
+        if not dock:
+            group.addWidget(QtWidgets.QLabel(title))
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(12)
         group.addLayout(row)
@@ -85,17 +97,26 @@ class PositionNudge(QtWidgets.QWidget):
         settings = QtWidgets.QVBoxLayout()
         settings.setSpacing(4)
         settings.addStretch()
+        self.speed_title = None
         if plotter:
             self.step = QtWidgets.QComboBox()
             for value in STEP_PRESETS:
                 self.step.addItem(f"{value:g} mm", value)
             self.step.setCurrentIndex(STEP_PRESETS.index(step))
-            self.feed = QtWidgets.QComboBox()
+            self.feed = DockFeedPicker() if dock else QtWidgets.QComboBox()
             self.feed.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
-            for value in FEED_PRESETS:
-                self.feed.addItem(f"{value} mm/min", value)
+            self.feed_key = None
+            self.feed.currentIndexChanged.connect(self.choose_feed)
             self.feed.setToolTip("保存到当前设备，点动、空走和书写共用此速度。")
-            if z_feed is None:
+            if dock:
+                # A device's maximum-speed label must not widen the manual-control viewport.
+                self.add_setting(settings, "点动步长", self.step)
+                self.speed_title = self.setting_label("XY 运动速度", self.feed)
+                group.addWidget(self.speed_title)
+                group.addWidget(self.feed)
+                for control in (self.step, self.feed):
+                    control.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+            elif z_feed is None:
                 self.add_setting(settings, "点动步长", self.step)
                 self.add_setting(settings, "运动速度", self.feed)
             else:
@@ -118,8 +139,9 @@ class PositionNudge(QtWidgets.QWidget):
             self.add_setting(settings, "步长", self.step)
             self.step.setAccessibleName(title + "步长")
         settings.addStretch()
-        row.addLayout(settings)
-        row.addStretch()
+        row.addLayout(settings, 1 if dock else 0)
+        if z_feed is None and not dock:
+            row.addStretch()
 
     @staticmethod
     def setting_label(title, control):
@@ -136,17 +158,46 @@ class PositionNudge(QtWidgets.QWidget):
         distance = self.step.currentData() if isinstance(self.step, QtWidgets.QComboBox) else self.step.value()
         self.moved.emit(direction[0] * distance, direction[1] * distance)
 
-    def show_motion_settings(self, feed, *, can_move, can_edit):
+    def show_motion_settings(self, feed, *, can_move, can_edit, maximum=None):
         self.setEnabled(can_move or can_edit)
         for button in self.buttons.values():
             button.setEnabled(can_move)
         self.step.setEnabled(can_move)
         self.feed.setEnabled(can_edit)
+        self.display_feed(feed, maximum)
+
+    def display_feed(self, feed, maximum):
+        from ..plotter.grbl import DEFAULT_WRITE_FEED
+
+        cap = maximum or DEFAULT_WRITE_FEED
+        feed = min(feed, cap)
         with QtCore.QSignalBlocker(self.feed):
-            if self.feed.count() > len(FEED_PRESETS) and self.feed.itemData(len(FEED_PRESETS)) != feed:
-                self.feed.removeItem(len(FEED_PRESETS))
-            index = self.feed.findData(feed)
-            if index < 0:
-                self.feed.addItem(f"{feed} mm/min（当前值）", feed)
-                index = self.feed.count() - 1
-            self.feed.setCurrentIndex(index)
+            if self.feed_key != (feed, maximum):
+                self.feed_key = feed, maximum
+                self.feed.clear()
+                presets = {value for value in FEED_PRESETS if value <= cap and value != maximum}
+                for value in sorted(presets | ({feed} if feed != maximum else set())):
+                    suffix = "" if value in FEED_PRESETS else "（当前值）"
+                    self.feed.addItem(f"{value} mm/min{suffix}", value)
+                self.feed.addItem("自定义速度…", None)
+                if maximum is not None:
+                    self.feed.addItem(f"{maximum} mm/min（设备最高）", maximum)
+            self.feed.setCurrentIndex(self.feed.findData(feed))
+            if self.speed_title is not None:
+                annotation = " · 设备最高" if feed == maximum else " · 当前值" if feed not in FEED_PRESETS else ""
+                self.speed_title.setText("XY 运动速度" + annotation)
+
+    def choose_feed(self, index):
+        if index < 0 or self.feed_key is None:
+            return
+        value = self.feed.itemData(index)
+        if value is None:
+            from ..plotter.grbl import DEFAULT_WRITE_FEED
+            current, maximum = self.feed_key
+            value, accepted = QtWidgets.QInputDialog.getInt(
+                self, "自定义 XY 速度", "速度（mm/min）", current, 60, maximum or DEFAULT_WRITE_FEED
+            )
+            self.display_feed(current, maximum)
+            if not accepted:
+                return
+        self.feed_changed.emit(value)

@@ -220,6 +220,29 @@ def test_selected_page_dock_reconnect_and_abort(tmp_path, monkeypatch):
         panel.recovery_options(sheet=True)
         assert offered and offered[-1] == "重新初始化…"
         assert not panel.datum_located and panel.job is None
+        # Use the settings button and the real recovery canvas. Choosing a
+        # measured layout is independent of the page selected for writing.
+        from PySide6 import QtCore
+        from inkstruct.editor.machine_alignment import AlignmentDialog
+        before_page = panel.page_list.currentRow()
+        observed = []
+        def inspect_preview():
+            view = app.activeModalWidget()
+            if isinstance(view, AlignmentDialog):
+                observed.append((view.parentWidget() is dialog, view.key, view.canvas.points,
+                                 not view.canvas.plan.isEmpty(), not view.canvas.grab().isNull()))
+            if view:
+                view.reject()
+        with monkeypatch.context() as m:
+            m.setattr(QtWidgets.QInputDialog, "getItem", lambda parent, title, prompt, choices, *_: (choices[0], True))
+            dialog.open()
+            app.processEvents()
+            assert dialog.sheet_restore.isEnabled()
+            QtCore.QTimer.singleShot(0, inspect_preview)
+            dialog.sheet_restore.click()
+            assert observed == [(True, key, [("纸面原点", mark.a)], True, True)]
+            dialog.reject()
+        assert panel.page_list.currentRow() == before_page and not panel.datum_located
         panel.jog(1, 0)
         wait()
         assert panel.capture_position(lambda st: panel.measure_sheet(key, mark, st, recovery=True), datum=True)

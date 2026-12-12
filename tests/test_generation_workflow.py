@@ -40,7 +40,7 @@ def test_missing_index_and_method_specific_state_do_not_enable_generation(tmp_pa
     db = tmp_path / 'structure'
     db.write_bytes(b'db')
     flow = GenerationWorkflow(tmp_path/'work', db)
-    assert list(METHODS) == ['v637', 'v637-strict', 'v636', 'v636-strict', 'v634']
+    assert list(METHODS) == ['v638', 'v638-strict', 'v637', 'v637-strict', 'v636', 'v636-strict', 'v634']
     ready = flow.readiness('alice', str(source), 'v634')
     assert ready['import'] and ready['start'] and not ready['profile'] and not ready['generate']
     with pytest.raises(ValueError, match='导入'):
@@ -223,11 +223,11 @@ from inkstruct.generation_targets import target_manifest
 app=QtWidgets.QApplication([])
 w=main(['check'], create_only=True, workspace=Path(sys.argv[1]), database=Path(sys.argv[1])/'no-db')
 f=w.centralWidget()
-assert [f.method.itemData(i) for i in range(f.method.count())] == ['v637','v637-strict']
-assert f.method.currentData()=='v637'
-assert '6.3.7 生成方式' in ''.join(x.text() for x in f.findChildren(QtWidgets.QLabel))
+assert [f.method.itemData(i) for i in range(f.method.count())] == ['v638','v638-strict']
+assert f.method.currentData()=='v638'
+assert f.options_panel.isHidden() and '生成选项' in f.options_toggle.text()
 assert f.candidate_limit.isEnabled()
-assert f.same_character.isChecked()
+assert not hasattr(f, 'same_character')
 assert not f.source_score.isChecked() and not f.diversity_score.isChecked()
 f.source_score.setChecked(True)
 assert not f.diversity_score.isChecked()
@@ -244,7 +244,7 @@ while f.busy and time.monotonic()<end:
     app.processEvents();time.sleep(.01)
 assert not f.busy
 assert 'Traceback' not in f.log.toPlainText()
-assert '目录' in f.log.toPlainText()
+assert '目录' in f.status.text() and not hasattr(f, 'worker')
 assert not f.generate_button.isEnabled()
 done={'message':'完成','output':'test-run','completed_count':0}
 f.completed({**done,'scores':{'source_score':100,'replayed_count':1}})
@@ -262,7 +262,7 @@ panel.finish({'completed_count':80,'requested_count':80,'failed_count':0,'scorin
 assert '评分未完成' in panel.heading.text()
 assert not f.method.isHidden()
 fresh=main(['check'], create_only=True, workspace=Path(sys.argv[1]))
-assert fresh.centralWidget().method.currentData()=='v637'
+assert fresh.centralWidget().method.currentData()=='v638'
 QtCore.QThreadPool.globalInstance().waitForDone()
 '''
     result = subprocess.run([sys.executable, '-c', code, str(tmp_path)], env={**os.environ,'QT_QPA_PLATFORM':'offscreen'}, capture_output=True, text=True, timeout=15, check=False)

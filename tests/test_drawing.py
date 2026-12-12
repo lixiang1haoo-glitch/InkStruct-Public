@@ -41,6 +41,20 @@ def test_output_roundtrip(tmp_path):
         replace(doc, layers=(replace(layer, x=19),)).snapshot()
 
 
+def test_output_requires_visible_writable_vector_layers(tmp_path):
+    layer = make_layer(tmp_path)
+    hidden = replace(layer, id="hidden", x=3, visible=False)
+    preview_only = replace(layer, id="ignored", x=6, writable=False)
+    raster = replace(layer, id="bitmap", x=9, vector=False)
+    doc = Drawing(layer.id, (hidden, preview_only, layer, raster), 20, 20)
+    assert doc.output_layers() == (layer,)
+    reference = replace(doc, layers=(layer,))
+    assert doc.snapshot() == reference.snapshot()
+    assert doc.scene_snapshot() == reference.scene_snapshot()
+    with pytest.raises(ValueError, match="请选择参与书写"):
+        replace(doc, layers=(hidden,)).snapshot()
+
+
 def test_placement_simulated_n1(tmp_path):
     import sys
 
@@ -54,9 +68,12 @@ def test_placement_simulated_n1(tmp_path):
     from inkstruct.plotter.write_session import ProgressFile
 
     layer = make_layer(tmp_path)
-    layer = replace(layer, angle=90, visible=False, locked=True)
-    drawing = Drawing(layer.id, (layer, replace(layer, id="ignored", writable=False)), 20, 20)
+    layer = replace(layer, angle=90, locked=True)
+    hidden = replace(layer, id="hidden", visible=False, angle=0)
+    drawing = Drawing(layer.id, (layer, hidden, replace(layer, id="ignored", writable=False)), 20, 20)
     page = plan_from_snapshot(drawing.snapshot()).pages[0]
+    assert len(page.strokes) == 1
+    assert page_svg(page) == page_svg(plan_from_snapshot(replace(drawing, layers=(layer,)).snapshot()).pages[0])
     job = position_page(page, PaperRegistration((10, 9)))
     serial = SimulatedGrbl()
     serial.position[:] = (10.0, 10.0, 0.0)
@@ -158,7 +175,9 @@ def test_rotate_group_and_open_legacy(tmp_path):
     doc = Drawing(a.id, (replace(a, visible=False, locked=True, angle=90), b))
     path = tmp_path / "rows.inkdraw"
     doc.save(path)
-    assert Drawing.load(path) == doc
+    restored = Drawing.load(path)
+    assert restored == doc
+    assert restored.output_layers() == (b,)
     old = json.loads(path.read_bytes())
     for row in old["layers"]:
         for key in ("writable", "locked", "angle"):

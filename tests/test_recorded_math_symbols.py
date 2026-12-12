@@ -144,7 +144,7 @@ def test_ineligible_fullwidth_colon_falls_back_without_unicode_replacement():
     assert [r['character'] for r in records] == ['：', ':']
 
 
-def test_ratio_single_point_strokes_still_require_explicit_machine_adapter():
+def test_ratio_single_point_strokes_can_be_plotted():
     from inkstruct.assets.resolver import AssetResolver
     from inkstruct.fonts.core import resolved_candidate
     from inkstruct.math.handwritten import measure_math
@@ -166,10 +166,9 @@ def test_ratio_single_point_strokes_still_require_explicit_machine_adapter():
               **trajectory_hashes(t), 'metrics_id': semantic_hash(m), 'source_summary_hash': semantic_hash(s)}
     glyph = resolved_candidate(record, t, m, s, {'writer_alias': 'fixture'})
     assert [len(stroke) for stroke in glyph.strokes] == [1, 1]
-    assert glyph.machine_capability == 'point-adaptation-required'
+    assert glyph.machine_capability == 'stationary-dot'
     box = measure_math(parse_math('∶').root, AssetResolver(embedded=[glyph]), owner='math')
-    assert not box.ready
-    assert any(d.code == 'point-adaptation-required' for d in box.diagnostics)
+    assert box.ready
 
 
 def test_only_missing_star_identity_is_added_and_formula_star_semantics_unchanged():

@@ -54,7 +54,15 @@ def test_template_sections_actions_and_preview_order(tmp_path, monkeypatch):
         assert library.selected()["builtin"] and library.layout_name.isVisible()
         assert not library.layouts.isVisible() and library.preview.isVisible()
         assert not library.kind.isVisible() and not library.info.isVisible()
-        assert not library.default_button.isVisible()
+        assert not library.more_button.menu().isVisible()
+        key(library.filters_toggle)
+        library.kind.setCurrentIndex(2)
+        key(library.filters_toggle)
+        assert "自定义模板" in library.filters_toggle.text() and "自定义模板" in library.page_meta.text()
+        assert library.clear_filters_button.isVisible() and not library.use_button.isEnabled()
+        key(library.clear_filters_button)
+        assert library.filters_toggle.text() == "筛选" and library.selected()["builtin"]
+        assert library.use_button.isEnabled() and not library.clear_filters_button.isVisible()
         key(library.filters_toggle)
         key(library.recent)
         select_path(external)
@@ -67,10 +75,15 @@ def test_template_sections_actions_and_preview_order(tmp_path, monkeypatch):
         assert library.add_recent.isVisible() and library.use_button.isEnabled()
         key(library.info_toggle)
         assert str(external) in library.info.toPlainText()
+        menu = library.more_button.menu()
+        shown = []
+        def dismiss_menu():
+            shown.append([action.text() for action in menu.actions()])
+            menu.hide()
+        menu.aboutToShow.connect(lambda: QtCore.QTimer.singleShot(0, dismiss_menu))
         key(library.more_button)
-        assert library.detail_scroll.verticalScrollBar().maximum() > 0
-        library.detail_scroll.ensureWidgetVisible(library.export_button)
-        assert library.export_button.isVisible() and library.default_button.isEnabled()
+        assert shown and library.export_button.text() in shown[0]
+        assert library.default_button.isEnabled()
         assert all(not action.isEnabled() for action in library.managed_actions)
         assert not library.migrate_action.isEnabled()
         library.add_recent.click()
@@ -78,14 +91,18 @@ def test_template_sections_actions_and_preview_order(tmp_path, monkeypatch):
         assert library.selected()["managed"] and all(a.isEnabled() for a in library.managed_actions)
         assert not library.add_recent.isVisible()
 
-        library.archived.setChecked(True)
-        library.managed_actions[-1].click()
+        from inkstruct import resource_delete
+        prompted = []
+        def keep(parent, name, impact):
+            prompted.append(name)
+            return None
+        monkeypatch.setattr(resource_delete, "delete_choice", keep)
+        library.activateWindow()
+        library.list.setFocus()
+        app.processEvents()
+        QtTest.QTest.keyClick(library.list, QtCore.Qt.Key_Delete)
         settled()
-        assert library.selected()["managed"]["archived"] and not library.use_button.isEnabled()
-        assert library.managed_actions[-1].isEnabled()
-        library.managed_actions[-1].click()
-        settled()
-        assert library.use_button.isEnabled()
+        assert prompted and library.selected()["managed"] and library.use_button.isEnabled()
 
         select_path(lost)
         settled()
@@ -94,7 +111,7 @@ def test_template_sections_actions_and_preview_order(tmp_path, monkeypatch):
         assert not library.copy_button.isEnabled() and not library.add_recent.isEnabled()
         library.search.setText("没有这样的模板")
         assert library.selected() is None and "没有匹配" in library.summary.text()
-        assert not library.more_button.isVisible() and not library.add_recent.isVisible()
+        assert not library.more_button.isEnabled() and not library.add_recent.isVisible()
         library.search.clear()
         assert library.selected()["builtin"] and library.use_button.isEnabled()
         monkeypatch.setattr(QtWidgets.QInputDialog, "getItem", lambda *args: ("简单模板", True))

@@ -44,10 +44,7 @@ class CaptureWorkspace(QtCore.QObject):
 
         heading = QtWidgets.QHBoxLayout()
         title = QtWidgets.QLabel("采集样本")
-        font = title.font()
-        font.setPointSize(font.pointSize() + 4)
-        font.setBold(True)
-        title.setFont(font)
+        title.setProperty("inkRole", "title")
         self.heading_title = title
         self.heading = heading
         heading.addWidget(title, 1)
@@ -85,20 +82,15 @@ class CaptureWorkspace(QtCore.QObject):
         idle_layout = QtWidgets.QVBoxLayout(self.idle)
         idle_layout.setContentsMargins(16, 20, 16, 16)
         self.idle_title = QtWidgets.QLabel("开始一份采集任务")
-        font = self.idle_title.font()
-        font.setPointSize(font.pointSize() + 3)
-        self.idle_title.setFont(font)
+        self.idle_title.setProperty("inkRole", "panelTitle")
         idle_layout.addWidget(self.idle_title)
         self.idle_hint = QtWidgets.QLabel()
+        self.idle_hint.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.idle_hint.setProperty("inkRole", "hint")
         self.idle_hint.setWordWrap(True)
         idle_layout.addWidget(self.idle_hint)
-        begin = self.begin = QtWidgets.QPushButton("新建任务…")
-        begin.setProperty("inkRole", "primary")
-        begin.setMaximumWidth(150)
-        begin.clicked.connect(widget.new_capture_task)
-        idle_layout.addWidget(begin)
-        idle_layout.addSpacing(20)
         self.recent_label = QtWidgets.QLabel("最近未完成")
+        self.recent_label.setProperty("inkRole", "sectionTitle")
         idle_layout.addWidget(self.recent_label)
         self.recent = QtWidgets.QTreeWidget()
         self.recent.setObjectName("capture_recent_tasks")
@@ -179,17 +171,22 @@ class CaptureWorkspace(QtCore.QObject):
         self.complete.setVisible(bool(widget.task and not has_item))
         widget.task_help.setVisible(bool(widget.task_help.text()))
         widget.new_task_button.setEnabled(not widget.canvas.pen_down)
-        self.begin.setEnabled(widget.new_task_button.isEnabled())
         key = (widget.writer_edit.text(), widget.task.task_id if widget.task else None,
                str(widget._capture_catalog.root))
         if key == self.recent_key:
             return
         self.recent_key = key
         self.recent.clear()
+        self.recent.hide()
+        self.recent_label.hide()
+        self.empty_recent.hide()
+        self.idle_hint.setText("点击右上角的「新建任务」，选择或新建书写者。")
+        if not key[0]:
+            return
         try:
             catalog = widget._capture_catalog
             name = catalog.writers().get(key[0], {}).get("name", key[0])
-            self.idle_hint.setText(f"为{name}创建任务，或继续已有任务。" if name else "新建任务时可选择或新建书写者。")
+            self.idle_hint.setText(f"点击右上角的「新建任务」，为{name}创建采集任务。")
             tasks = [entry for entry in catalog.tasks() if entry["task"]
                      and entry["kind"] == widget._capture_kind and entry["task"].writer_id == key[0]
                      and entry["task"].items and not entry["task"].is_complete
@@ -214,6 +211,7 @@ class CaptureWorkspace(QtCore.QObject):
             self.recent.setFixedHeight(self.recent.header().sizeHint().height() + 2 * self.recent.frameWidth()
                                        + 40 * self.recent.topLevelItemCount())
             if tasks:
+                self.idle_hint.setText(f"为{name}新建任务，或继续下方的录制。")
                 self.recent.setCurrentItem(self.recent.topLevelItem(0))
             self.recent.setVisible(bool(tasks))
             self.recent_label.setVisible(bool(tasks))

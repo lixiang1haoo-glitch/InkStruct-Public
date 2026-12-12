@@ -59,6 +59,23 @@ class ResolvedGlyph:
     def font_core(self):
         return json.loads(self.original_json) if self.provider_version == "inkfont-core-v1" else None
 
+    @cached_property
+    def stroke_pressures(self):
+        core = self.font_core
+        if core is None:
+            return ((),) * len(self.strokes)
+        rows = []
+        for stroke in core["trajectory"]["strokes"]:
+            if stroke["dynamic_origin"]["pressure"] not in {"measured", "inherited", "inherited_retimed", "unknown"}:
+                rows.append(())
+                continue
+            # A tablet can report a zero pressure when the pen has already
+            # lifted. The geometric endpoint stays part of this stroke.
+            values = [p.get("pressure") if p.get("pen_state") not in {"up", "end"}
+                      or (p.get("pressure") or 0) > 0 else None for p in stroke["points"]]
+            rows.append(tuple(values) if any(p is not None for p in values) else ())
+        return tuple(rows)
+
     @property
     def font_metadata(self):
         if "_font_metadata" in self.__dict__:
@@ -82,7 +99,7 @@ class ResolvedGlyph:
         return (
             "centerline"
             if all(len(set(stroke)) >= 2 for stroke in self.strokes)
-            else "point-adaptation-required"
+            else "stationary-dot"
         )
 
     @property

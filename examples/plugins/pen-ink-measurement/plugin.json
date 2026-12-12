@@ -1,0 +1,11 @@
+{
+  "manifest_version": 1,
+  "id": "org.inkstruct.pen-ink-measurement",
+  "name": "笔墨测量",
+  "version": "1.0.0",
+  "author": "InkStruct",
+  "description": "生成用于测量单根笔芯书写距离的分组横线绘图。",
+  "icon": "measurement.png",
+  "host": {"min": "0.2.7", "max_exclusive": "0.3.0"},
+  "ui": "measurement.ui.json"
+}

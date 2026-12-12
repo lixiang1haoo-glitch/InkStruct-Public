@@ -130,9 +130,8 @@ def test_library_retries_permission_errors_without_a_file_change(bundled, tmp_pa
         QtTest.QTest.qWait(50)
         assert len(attempts) == 1
         unavailable = False
-        window.more_button.click()
-        assert window.refresh_button.isVisible()
-        window.refresh_button.click()
+        assert window.refresh_button in window.more_button.menu().actions()
+        window.refresh_button.trigger()
         wait(lambda: window.metadata_job is None and window.metadata_for(path))
         assert len(attempts) == 2 and window.use_button.isEnabled()
         assert fingerprint(path) == stamp

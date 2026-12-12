@@ -175,6 +175,20 @@ def test_editor_input_paste_import_switch_font_save_and_recover(tmp_path, monkey
         ready(updated)
         assert window.snapshot.plotter_exportable and len(window.snapshot.pages) == 2
         assert window.buffer.raw == source.read_bytes().decode()
+        toolbar = window.source_toolbar.align_buttons["right"]
+        assert toolbar.isEnabled()
+        raw = window.buffer.raw
+        window.editor.selectAll()
+        toolbar.click()
+        changed = window.buffer.raw.splitlines()
+        assert changed[0].startswith("     ") and changed[1] == ""
+        assert changed[2].lstrip(" ") == "姓名    日期"
+        assert changed[3].lstrip(" ") == TEXT.splitlines()[-1]
+        assert window.buffer.raw.count("\r\n") == raw.count("\r\n")
+        ready(updated)
+        window.editor.undo()
+        ready(updated)
+        assert window.buffer.raw == raw
         path = tmp_path / "current.inkdoc"
         monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *_: (str(path), ""))
         window.save_project_as()
@@ -208,3 +222,28 @@ def test_editor_input_paste_import_switch_font_save_and_recover(tmp_path, monkey
         window.dirty = False
         window.close()
         app.processEvents()
+
+
+def test_plain_alignment_uses_each_visible_frame_and_skips_wrapping():
+    from inkstruct.document.plain_alignment import align_plain_lines
+
+    source = "　12  3\r\n\r\n\t45\r\n" + "6" * 60
+    session = SourceSession(source)
+    flow = FlowStyle(content_mode="plain-text")
+    settings = dict(flow=flow, page=PageProfile(48, 150, 5))
+    resolver = AssetResolver(builtin_numbers=True)
+
+    def layout():
+        return layout_markdown(parse_markdown(session, dialect="plain-text"), resolver, **settings)
+
+    _, skipped = align_plain_lines(session, layout(), 0, len(source), "right")
+    result = layout()
+    assert skipped == 1
+    assert session.source.splitlines()[1] == ""
+    assert session.source.splitlines()[-1] == "6" * 60
+    assert "12  3" in session.source
+    first_line = [f for f in result.fragments if f.text in "123"]
+    assert 40 <= first_line[-1].logical_bounds[2] <= 43
+    assert session.undo() and session.source == source
+    _, skipped = align_plain_lines(session, layout(), 0, source.index("\r"), "left")
+    assert skipped == 0 and session.source.startswith("12  3\r\n\r\n\t45")

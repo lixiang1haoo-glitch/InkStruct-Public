@@ -7,7 +7,7 @@ from datetime import datetime
 from importlib.util import find_spec
 from pathlib import Path
 
-from .generation_workflow import CONNECTED_METHODS, MULTI_CANDIDATE_METHODS, GenerationWorkflow, identity, resources
+from .generation_workflow import GenerationWorkflow, identity, resources
 
 
 def _qt():
@@ -21,6 +21,7 @@ def _qt():
 def main(argv=None, *, create_only=False, workspace=None, database=None):
     QtCore, QtWidgets = _qt()
     from .generation_progress_ui import GenerationProgress
+    from .studio_style import DisclosureButton
     from .theme import set_tone
     from .ui_behavior import AdaptiveActions, compact_field
 
@@ -76,6 +77,10 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.last_generated_run = None
             self.last_generated_writer = None
             self.last_generated_batch = None
+            self.last_generated_configuration = None
+            self.generated_failures = ()
+            self.generation_configuration = None
+            self.previous_batch = False
             self.history_dialog = None
             self.generation_active = False
             self.generation_error = ""
@@ -89,94 +94,127 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.sample_request = None
             self.sample_revision = 0
             self.pending_capture_writer = None
-            layout = QtWidgets.QVBoxLayout(self)
+
+            outer = QtWidgets.QHBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            surface = QtWidgets.QWidget()
+            surface.setMaximumWidth(940)
+            outer.addWidget(surface, 1)
+            layout = QtWidgets.QVBoxLayout(surface)
+            heading = QtWidgets.QHBoxLayout()
             title = QtWidgets.QLabel("生成字形")
             title.setProperty("inkRole", "title")
-            layout.addWidget(title)
-            source_group = QtWidgets.QGroupBox("1 · 准备作者样本")
-            source_layout = QtWidgets.QVBoxLayout(source_group)
+            heading.addWidget(title, 1)
+            self.history_button = QtWidgets.QPushButton("历史结果…")
+            self.history_button.setObjectName("generation_history")
+            self.history_button.clicked.connect(self.open_generation_history)
+            heading.addWidget(self.history_button)
+            layout.addLayout(heading)
             form = QtWidgets.QFormLayout()
-            source_layout.addLayout(form)
-            layout.addWidget(source_group)
+            form.setRowWrapPolicy(QtWidgets.QFormLayout.RowWrapPolicy.WrapLongRows)
+            form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            layout.addLayout(form)
             from .capture_management import CaptureCatalog
             from .capture_workflow_ui import WriterPicker
 
             self.writer = WriterPicker(lambda: CaptureCatalog(self.capture_root_provider()
                 if self.capture_root_provider else root / "capture"), "demo_writer", allow_external=True)
             self.writer.setObjectName("writer")
-            self.samples = QtWidgets.QLineEdit()
-            self.samples.setObjectName("sample_directory")
-            self.samples.setPlaceholderText("选择该作者的汉字采集目录")
-            self.browse = QtWidgets.QPushButton("选择…")
-            self.browse.clicked.connect(self.choose_samples)
-            row = QtWidgets.QHBoxLayout()
-            row.addWidget(self.samples)
-            row.addWidget(self.browse)
-            self.follow_samples = QtWidgets.QPushButton("跟随采集目录")
-            self.follow_samples.clicked.connect(self.use_capture_samples)
-            row.addWidget(self.follow_samples)
+            self.writer.setAccessibleName("书写者")
+            self.sample_details = QtWidgets.QPushButton("样本来源…")
+            self.sample_details.setObjectName("generation_sample_details")
+            self.sample_details.setCheckable(True)
+            writer_row = QtWidgets.QHBoxLayout()
+            writer_row.addWidget(compact_field(self.writer, maximum=340))
+            writer_row.addWidget(self.sample_details)
+            writer_row.addStretch(1)
+            form.addRow("书写者", writer_row)
             self.sample_summary = QtWidgets.QLabel()
             self.sample_summary.setWordWrap(True)
             self.sample_summary.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-            self.sample_summary.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+            form.addRow("", self.sample_summary)
+            self.source_panel = QtWidgets.QWidget()
+            source_layout = QtWidgets.QVBoxLayout(self.source_panel)
+            source_layout.setContentsMargins(0, 0, 0, 0)
+            self.samples = QtWidgets.QLineEdit()
+            self.samples.setObjectName("sample_directory")
+            self.samples.setAccessibleName("样本目录")
+            self.samples.setPlaceholderText("选择该作者的汉字采集目录")
+            source_layout.addWidget(self.samples)
+            self.browse = QtWidgets.QPushButton("选择目录…")
+            self.browse.clicked.connect(self.choose_samples)
+            self.follow_samples = QtWidgets.QPushButton("跟随采集目录")
+            self.follow_samples.clicked.connect(self.use_capture_samples)
+            source_layout.addWidget(AdaptiveActions((self.browse, self.follow_samples)))
+            self.sample_detail = QtWidgets.QLabel()
+            self.sample_detail.setWordWrap(True)
+            self.sample_detail.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            self.sample_detail.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+            source_layout.addWidget(self.sample_detail)
+            self.source_panel.hide()
+            self.sample_details.toggled.connect(self.source_panel.setVisible)
+            form.addRow("", self.source_panel)
             self.sample_notice = QtWidgets.QLabel()
             self.sample_notice.setWordWrap(True)
             self.sample_notice.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-            self.sample_notice.setStyleSheet("font-weight: bold;")
             self.sample_notice.hide()
-            self.method = QtWidgets.QComboBox()
-            self.method.setObjectName("generation_method")
-            self.method.addItem("原录优先（宽松）", "v637")
-            self.method.addItem("严格判定", "v637-strict")
-            self.method.setToolTip("严格判定只使用证据较充分的部件和单笔，可能增加参考笔画。")
-            form.addRow("作者", compact_field(self.writer, maximum=340))
-            form.addRow("样本目录", row)
-            form.addRow("样本与档案", self.sample_summary)
             form.addRow("", self.sample_notice)
-            form.addRow("6.3.7 生成方式", self.method)
-            self.same_character = QtWidgets.QCheckBox("优先使用已录同字")
-            self.same_character.setObjectName("sameCharacterConnected")
-            self.same_character.setChecked(True)
-            self.same_character.setToolTip("使用通过整字校验的同作者分笔或连笔原稿。取消勾选可评估跨字生成。")
-            form.addRow("", self.same_character)
-            generation_group = QtWidgets.QGroupBox("2 · 生成汉字")
-            generation_layout = QtWidgets.QVBoxLayout(generation_group)
-            generation_form = QtWidgets.QFormLayout()
+
+            self.target_builtin_button = QtWidgets.QPushButton("内置字表…")
+            self.target_builtin_button.clicked.connect(self.choose_builtin_targets)
+            self.target_current_button = QtWidgets.QPushButton("从当前排版提取")
+            self.target_current_button.clicked.connect(self.choose_current_document)
+            self.target_other = QtWidgets.QPushButton("其他来源…")
+            self.target_actions = AdaptiveActions((self.target_current_button, self.target_builtin_button,
+                                                   self.target_other))
             target_area = QtWidgets.QWidget()
             target_layout = QtWidgets.QVBoxLayout(target_area)
             target_layout.setContentsMargins(0, 0, 0, 0)
-            target_layout.setSpacing(6)
-            target_layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-            self.target_builtin_button = QtWidgets.QPushButton('内置字表…')
-            self.target_builtin_button.clicked.connect(self.choose_builtin_targets)
-            self.target_file_button = QtWidgets.QPushButton('导入字表…')
-            self.target_document_button = QtWidgets.QPushButton('从文档提取汉字…')
-            self.target_current_button = QtWidgets.QPushButton('从当前排版提取')
-            self.target_current_button.setEnabled(False)
-            self.target_file_button.clicked.connect(self.choose_target_file)
-            self.target_document_button.clicked.connect(self.choose_target_document)
-            self.target_current_button.clicked.connect(self.choose_current_document)
-            self.target_actions = AdaptiveActions((self.target_builtin_button, self.target_file_button,
-                                                   self.target_document_button, self.target_current_button))
+            target_layout.setSpacing(4)
             target_layout.addWidget(self.target_actions)
-            self.target_summary = QtWidgets.QLabel('尚未选择生成内容。自定义字表可导入 UTF-8 TXT 或 CSV。')
+            form.addRow("生成字表", target_area)
+            self.target_summary = QtWidgets.QLabel("选择要生成的汉字范围。")
             self.target_summary.setWordWrap(True)
             self.target_summary.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-            summary_row = QtWidgets.QHBoxLayout()
-            summary_row.addWidget(self.target_summary, 1)
+            target_layout.addWidget(self.target_summary)
             self.target_details_button = QtWidgets.QPushButton("查看清单…")
             self.target_details_button.clicked.connect(self.show_target_details)
-            summary_row.addWidget(self.target_details_button)
-            target_layout.addLayout(summary_row)
-            target_label = QtWidgets.QLabel('生成内容')
-            target_label.setBuddy(self.target_builtin_button)
-            target_container = QtWidgets.QWidget()
-            target_row = QtWidgets.QHBoxLayout(target_container)
-            target_row.setContentsMargins(0, 0, 0, 0)
-            target_row.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-            target_row.addWidget(target_label, 0, QtCore.Qt.AlignmentFlag.AlignTop)
-            target_row.addWidget(target_area, 1)
-            generation_layout.addWidget(target_container)
+            self.target_change = QtWidgets.QPushButton("更换字表…")
+            selection_menu = QtWidgets.QMenu(self)
+            self.current_action = selection_menu.addAction(self.target_current_button.text(), self.choose_current_document)
+            selection_menu.addAction(self.target_builtin_button.text(), self.choose_builtin_targets)
+            self.target_file_action = selection_menu.addAction("导入字表…", self.choose_target_file)
+            selection_menu.addAction("从文档提取汉字…", self.choose_target_document)
+            self.target_other.setMenu(selection_menu)
+            self.target_change.setMenu(selection_menu)
+            self.target_selection_actions = AdaptiveActions((self.target_details_button, self.target_change))
+            target_layout.addWidget(self.target_selection_actions)
+
+            options_header = QtWidgets.QHBoxLayout()
+            self.options_toggle = DisclosureButton("生成选项")
+            self.options_toggle.setProperty("inkRole", "compact")
+            self.options_toggle.setObjectName("generation_options")
+            self.options_toggle.setAccessibleName("生成选项")
+            options_header.addWidget(self.options_toggle)
+            self.options_summary = QtWidgets.QLabel()
+            self.options_summary.setProperty("inkRole", "hint")
+            self.options_summary.setWordWrap(True)
+            options_header.addWidget(self.options_summary, 1)
+            options_header.addStretch()
+            layout.addLayout(options_header)
+            self.options_panel = QtWidgets.QWidget()
+            generation_form = QtWidgets.QFormLayout(self.options_panel)
+            generation_form.setRowWrapPolicy(QtWidgets.QFormLayout.RowWrapPolicy.WrapLongRows)
+            self.options_toggle.toggled.connect(self.toggle_options)
+            self.options_panel.hide()
+            layout.addWidget(self.options_panel)
+
+            self.method = QtWidgets.QComboBox()
+            self.method.setObjectName("generation_method")
+            self.method.addItem("原录优先（宽松）", "v638")
+            self.method.addItem("严格判定", "v638-strict")
+            self.method.setToolTip("严格判定只使用证据较充分的部件和单笔，可能增加参考笔画。")
+            generation_form.addRow("生成方式", compact_field(self.method))
             self.parallelism = QtWidgets.QComboBox()
             self.parallelism.setObjectName('generation_parallelism')
             from .generation_parallel import MAX_WORKERS, WORKER_PRESETS
@@ -194,83 +232,85 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.candidate_default = DEFAULT_CANDIDATES
             self.candidate_limit = QtWidgets.QSpinBox()
             self.candidate_limit.setObjectName("generation_candidate_limit")
-            self.candidate_limit.setAccessibleName("每字成品上限")
+            self.candidate_limit.setAccessibleName("期望生成写法数量")
             self.candidate_limit.setRange(1, MAX_CANDIDATES)
-            self.candidate_limit.setSuffix(" 份")
+            self.candidate_limit.setSuffix(" 种")
             self.candidate_limit.setValue(self.preferred_candidate_limit())
             self.candidate_limit.setToolTip(
-                "优先保留作者原录和完整部件候选。实际份数取决于真实来源和完整检查；"
-                "增加上限会增加尝试次数、生成时间和包体。"
+                "尽量为每个字生成指定数量的写法。可用写法较少时，保留实际生成的数量。"
             )
-            generation_form.addRow("每字成品上限", compact_field(self.candidate_limit))
-            target_label.setMinimumWidth(generation_form.labelForField(self.candidate_limit).sizeHint().width())
-            self.candidate_hint = QtWidgets.QLabel()
-            self.candidate_hint.setWordWrap(True)
-            generation_form.addRow("", self.candidate_hint)
-            score_options = QtWidgets.QHBoxLayout()
+
+            generation_form.addRow("期望生成写法数量", compact_field(self.candidate_limit))
             self.source_score = QtWidgets.QCheckBox("计算来源分")
             self.source_score.setObjectName("generation_source_score")
             self.source_score.setToolTip("按候选的笔迹来源计分。")
             self.diversity_score = QtWidgets.QCheckBox("计算多样性分")
             self.diversity_score.setObjectName("generation_diversity_score")
             self.diversity_score.setToolTip("按默认排版实际可轮换的不同字形数计分。")
-            score_options.addWidget(self.source_score)
-            score_options.addWidget(self.diversity_score)
-            score_options.addStretch()
-            generation_form.addRow("生成指标", score_options)
-            generation_layout.addLayout(generation_form)
-            layout.addWidget(generation_group)
+            generation_form.addRow("生成指标", self.source_score)
+            generation_form.addRow("", self.diversity_score)
+
+            run_panel = QtWidgets.QFrame()
+            run_panel.setFrameShape(QtWidgets.QFrame.Shape.StyledPanel)
+            run_layout = QtWidgets.QVBoxLayout(run_panel)
+            run_row = QtWidgets.QHBoxLayout()
             self.status = QtWidgets.QLabel()
             self.status.setWordWrap(True)
+            self.status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
             self.status.setProperty("inkRole", "status")
-            generation_layout.addWidget(self.status)
-            actions = QtWidgets.QHBoxLayout()
+            run_row.addWidget(self.status, 1)
             self.generate_button = QtWidgets.QPushButton("开始生成")
             self.generate_button.setObjectName("generate_button")
             self.generate_button.setProperty("inkRole", "primary")
             self.generate_button.clicked.connect(self.do_generate)
-            actions.addWidget(self.generate_button)
+            run_row.addWidget(self.generate_button)
             self.cancel_button = QtWidgets.QPushButton("取消生成")
             self.cancel_button.clicked.connect(self.cancel_generation)
-            self.cancel_button.setEnabled(False)
-            actions.addWidget(self.cancel_button)
-            actions.addStretch()
-            generation_layout.addLayout(actions)
+            run_row.addWidget(self.cancel_button, alignment=QtCore.Qt.AlignmentFlag.AlignRight)
+            self.cancel_button.hide()
+            run_layout.addLayout(run_row)
             self.progress_panel = GenerationProgress(self)
-            generation_layout.addWidget(self.progress_panel)
-            result_group = QtWidgets.QGroupBox("3 · 生成结果")
-            result_layout = QtWidgets.QHBoxLayout(result_group)
-            self.result_summary = QtWidgets.QLabel("尚无生成结果")
+            run_layout.addWidget(self.progress_panel)
+            layout.addWidget(run_panel)
+
+            divider = QtWidgets.QFrame()
+            divider.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+            layout.addWidget(divider)
+            result_head = QtWidgets.QHBoxLayout()
+            self.result_title = QtWidgets.QLabel("生成结果")
+            self.result_title.setProperty("inkRole", "heading")
+            result_head.addWidget(self.result_title, 1)
+            layout.addLayout(result_head)
+            self.result_summary = QtWidgets.QLabel("生成完成后可查看字形并制作字体。")
             self.result_summary.setWordWrap(True)
-            summary_layout = QtWidgets.QVBoxLayout()
-            summary_layout.addWidget(self.result_summary)
+            self.result_summary.setTextFormat(QtCore.Qt.TextFormat.PlainText)
             self.score_summary = QtWidgets.QLabel()
             self.score_summary.setObjectName("generation_score_summary")
             self.score_summary.setWordWrap(True)
             self.score_summary.hide()
-            summary_layout.addWidget(self.score_summary)
             self.publish_batch_summary = QtWidgets.QLabel()
             self.publish_batch_summary.setWordWrap(True)
+            self.publish_batch_summary.setTextFormat(QtCore.Qt.TextFormat.PlainText)
             self.publish_batch_summary.hide()
-            summary_layout.addWidget(self.publish_batch_summary)
-            result_layout.addLayout(summary_layout, 1)
-            self.history_button = QtWidgets.QPushButton("历史生成结果…")
-            self.history_button.setObjectName("generation_history")
-            self.history_button.clicked.connect(self.open_generation_history)
-            result_layout.addWidget(self.history_button)
+            layout.addWidget(self.publish_batch_summary)
+            layout.addWidget(self.result_summary)
+            layout.addWidget(self.score_summary)
+            self.inspect_button = QtWidgets.QPushButton("查看字形…")
+            self.inspect_button.setObjectName("generation_current_batch")
+            self.inspect_button.clicked.connect(lambda: self.open_generation_history(batch=self.last_generated_run))
+            self.failure_details = QtWidgets.QPushButton("查看未完成的字…")
+            self.failure_details.clicked.connect(self.show_failed_characters)
             self.publish_button = QtWidgets.QPushButton("制作字体…")
             self.publish_button.setObjectName("generation_to_font_library")
-            self.publish_button.setProperty("inkRole", "primary")
-            self.publish_button.setToolTip("将最近完成的生成批次带入字体库，命名并制作字体包")
+            self.publish_button.setToolTip("使用旁边所列的生成批次制作字体包")
             self.publish_button.clicked.connect(self.publish_requested.emit)
-            self.publish_button.setVisible(create_only)
-            result_layout.addWidget(self.publish_button)
-            layout.addWidget(result_group)
-            details = QtWidgets.QToolButton()
-            details.setText("运行记录")
-            details.setCheckable(True)
-            details.setArrowType(QtCore.Qt.ArrowType.RightArrow)
-            details.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self.result_actions = QtWidgets.QHBoxLayout()
+            self.result_actions.addWidget(self.publish_button)
+            self.result_actions.addWidget(self.inspect_button)
+            self.result_actions.addWidget(self.failure_details)
+            self.result_actions.addStretch()
+            layout.addLayout(self.result_actions)
+            details = DisclosureButton("运行记录")
             layout.addWidget(details)
             self.log = QtWidgets.QPlainTextEdit()
             self.log.setReadOnly(True)
@@ -278,8 +318,6 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             layout.addWidget(self.log, 1)
             self.log.hide()
             details.toggled.connect(self.log.setVisible)
-            details.toggled.connect(lambda checked: details.setArrowType(
-                QtCore.Qt.ArrowType.DownArrow if checked else QtCore.Qt.ArrowType.RightArrow))
             layout.addStretch()
             self.generation_progress.connect(self.show_generation_progress)
             self.generation_preparation.connect(self.show_generation_preparation)
@@ -287,10 +325,17 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.samples.textChanged.connect(self.manual_sample_source)
             self.method.currentIndexChanged.connect(self.refresh_sample_source)
             self.candidate_limit.valueChanged.connect(self.remember_candidate_limit)
+            self.parallelism.currentIndexChanged.connect(self.refresh)
+            self.source_score.toggled.connect(self.refresh)
+            self.diversity_score.toggled.connect(self.refresh)
             self.sample_timer = QtCore.QTimer(self, interval=3500)
             self.sample_timer.timeout.connect(self.poll_samples)
             self.sample_timer.start()
             self.refresh()
+
+        def toggle_options(self, checked):
+            self.options_panel.setVisible(checked)
+            self.options_summary.setVisible(not checked)
 
         def use_capture_samples(self):
             self.manual_samples = False
@@ -375,7 +420,8 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             origin = "手选目录" if self.manual_samples else "自动跟随采集目录"
             status = self.sample_status or {}
             path = status.get("path") or (str(Path(source).resolve()) if source else "未选择")
-            line = f"书写者 {writer or '未选择'} · {origin} · {path}"
+            line = f"书写者 {writer} · {origin}" if writer else "选择书写者后会查找对应的采集样本。"
+            detail = [path] if source else []
             notices = []
             if "error" in status:
                 line += "\n核对失败：" + status["error"]
@@ -383,10 +429,11 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
                 at = status["imported_at"]
                 at = datetime.fromisoformat(at).astimezone().strftime("%Y-%m-%d %H:%M:%S") if at else "尚未导入"
                 donors = status["donors"]
-                line += f"\n上次导入 {at} · 成功导入 {status['imported']} 份 · 有效供体 {donors if donors is not None else '—'}"
+                line += f" · 已导入 {status['imported']} 份"
+                detail.append(f"上次导入 {at} · 有效供体 {donors if donors is not None else '—'}")
                 if status.get("connected"):
                     groups = status["connected"]
-                    line += f" · 连笔整字 {groups['whole']} 个、部件 {groups['parts']} 个"
+                    detail.append(f"连笔整字 {groups['whole']} 个 · 部件 {groups['parts']} 个")
                 if status["foreign"]:
                     notices.append("作者归属不符：目录包含 " + "、".join(status["foreign"]))
                 if status["changed"]:
@@ -394,6 +441,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             elif source:
                 line += "\n" + ("正在核对样本归属与导入记录…" if Path(source).is_dir() else "样本目录不存在")
             self.sample_summary.setText(line)
+            self.sample_detail.setText("\n".join(detail))
             self.sample_summary.setToolTip("\n".join(status.get("records", ())))
             self.sample_notice.setText("\n".join(notices))
             self.sample_notice.setVisible(bool(notices))
@@ -407,7 +455,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
         def values(self):
             return self.writer.text().strip(), self.samples.text().strip(), self.method.currentData()
 
-        def open_generation_history(self):
+        def open_generation_history(self, _checked=False, *, batch=None):
             from .generation_history_ui import GenerationHistoryDialog
 
             dialog = self.history_dialog
@@ -419,6 +467,9 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
                 dialog.destroyed.connect(self.clear_history_dialog)
                 dialog.publish_requested.connect(self.history_publish_requested)
                 self.history_dialog = dialog
+            if batch:
+                dialog.focus_batch(Path(batch))
+                dialog.reload("")
             dialog.show()
             dialog.raise_()
             dialog.activateWindow()
@@ -436,46 +487,88 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             return value
 
         def remember_candidate_limit(self, value):
-            if self.method.currentData() in MULTI_CANDIDATE_METHODS:
-                self.candidate_preferences.setValue("candidate_limit", value)
-            self.update_candidate_hint()
+            self.candidate_preferences.setValue("candidate_limit", value)
+            self.refresh()
 
-        def update_candidate_hint(self):
-            from .generation_variants import candidate_attempt_limit
+        def configuration(self):
+            return (self.values(), self.target_manifest, self.parallelism.currentData(),
+                    self.candidate_limit.value(), self.source_score.isChecked(),
+                    self.diversity_score.isChecked())
 
-            self.candidate_hint.setText("制作字体包时可分别选择整字回放、纯部件、含作者单笔的零参考字形、混合和仅参考字形。")
+        def availability(self):
+            ready = service.readiness(*self.values())
+            targets = self.target_manifest
+            if not self.writer.text().strip():
+                return False, "请选择书写者。"
+            if self.sample_status and self.sample_status.get("foreign"):
+                return False, "请选择属于当前书写者的样本目录。"
+            if not ready["start"]:
+                return False, ready["message"]
+            if not targets or not targets["requested"]:
+                return False, "请选择生成字表。"
+            if targets["unsupported"]:
+                return False, f"字表有 {len(targets['unsupported'])} 个字不受支持，请查看清单。"
+            if self.sample_status and self.sample_status.get("changed"):
+                return True, "开始后先更新样本并建档，再生成字形。"
+            return True, ready["message"]
 
         def refresh(self):
-            self.publish_button.setEnabled(bool(self.last_generated_run) and not self.busy)
-            ready = service.readiness(*self.values())
+            has_batch = bool(self.last_generated_run)
+            configuration = self.configuration()
+            current = has_batch and not self.generation_active and not self.previous_batch and (
+                self.last_generated_configuration == configuration)
+            self.progress_panel.setVisible(
+                self.generation_active or self.generation_configuration == configuration)
             self.refresh_sample_summary()
-            foreign = self.sample_status and self.sample_status.get("foreign")
-            status = ("请选择书写者。" if not self.writer.text().strip() else
-                      "请选择属于当前书写者的样本目录。" if foreign else ready["message"])
-            if ready["start"] and self.sample_status and self.sample_status.get("changed") and not foreign:
-                status = "开始生成时会先更新样本并建档。"
+            can_start, status = self.availability()
+            if can_start and current and not self.generation_error:
+                status = "当前配置已有结果，可重新生成。"
             self.status.setText("正在处理，请稍候…" if self.busy else self.generation_error or status)
+            self.status.setVisible(not self.generation_active)
             set_tone(self.status, "danger" if self.generation_error and not self.busy else "")
-            targets = self.target_manifest or {}
-            self.generate_button.setEnabled(ready["start"] and not foreign and not self.busy
-                and bool(targets.get("requested")) and not targets["unsupported"])
-            self.target_details_button.setEnabled(bool(targets) and not self.busy)
-            for widget in (self.writer, self.samples, self.browse, self.follow_samples, self.method):
-                widget.setEnabled(not self.busy)
-            for widget in (self.target_builtin_button, self.target_file_button, self.target_document_button):
-                widget.setEnabled(not self.busy)
+            self.generate_button.setEnabled(can_start and not self.busy)
+            self.generate_button.setVisible(not self.generation_active)
+            self.generate_button.setText("重新生成" if current else "开始生成")
+            self.cancel_button.setVisible(self.generation_active)
+            self.target_details_button.setEnabled(bool(self.target_manifest) and not self.busy)
+            self.target_actions.setVisible(self.target_manifest is None)
+            self.target_selection_actions.setVisible(self.target_manifest is not None)
             self.target_actions.setEnabled(not self.busy)
+            self.target_selection_actions.setEnabled(not self.busy)
             self.target_current_button.setEnabled(bool(self.current_document_provider) and not self.busy)
-            self.parallelism.setEnabled(not self.busy and self.method.currentData() != 'v4')
-            self.same_character.setVisible(self.method.currentData() in CONNECTED_METHODS)
-            self.same_character.setEnabled(not self.busy)
-            self.source_score.setEnabled(not self.busy and self.method.currentData() != 'v4')
-            self.diversity_score.setEnabled(not self.busy)
-            multiple = self.method.currentData() in MULTI_CANDIDATE_METHODS
-            with QtCore.QSignalBlocker(self.candidate_limit):
-                self.candidate_limit.setValue(self.preferred_candidate_limit() if multiple else 1)
-            self.candidate_limit.setEnabled(multiple and not self.busy)
-            self.update_candidate_hint()
+            self.current_action.setEnabled(self.target_current_button.isEnabled())
+            for widget in (self.writer, self.samples, self.browse, self.follow_samples, self.options_panel):
+                widget.setEnabled(not self.busy)
+            self.options_summary.setText(f"{self.method.currentText()} · 每字期望 {self.candidate_limit.value()} 种写法")
+            self.result_title.setText("本次结果" if current else "上次结果" if has_batch else "生成结果")
+            self.inspect_button.setVisible(has_batch)
+            self.failure_details.setVisible(has_batch and bool(self.generated_failures))
+            self.publish_button.setVisible(create_only and has_batch)
+            self.publish_button.setEnabled(has_batch and not self.busy)
+            self.publish_button.setText("制作字体…" if current else "制作上次批次…")
+            for button, primary in ((self.generate_button, not current), (self.publish_button, current)):
+                role = "primary" if primary else ""
+                if button.property("inkRole") != role:
+                    button.setProperty("inkRole", role)
+                    button.style().unpolish(button)
+                    button.style().polish(button)
+
+        def show_failed_characters(self):
+            dialog = QtWidgets.QDialog(self)
+            dialog.setWindowTitle("未完成的字")
+            dialog.resize(650, 430)
+            layout = QtWidgets.QVBoxLayout(dialog)
+            label = QtWidgets.QLabel(self.last_generated_batch)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            detail = QtWidgets.QPlainTextEdit()
+            detail.setReadOnly(True)
+            detail.setPlainText("\n".join(f"{item['character']} · {item['reason']}" for item in self.generated_failures))
+            layout.addWidget(detail)
+            close = QtWidgets.QPushButton("关闭")
+            close.clicked.connect(dialog.accept)
+            layout.addWidget(close)
+            dialog.exec()
 
         def show_target_details(self):
             manifest = self.target_manifest
@@ -498,10 +591,26 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
                 + ("\n\n结构库不支持\n" + " ".join(f"{c} (U+{ord(c):04X})" if len(c) == 1 else c for c in missing) if missing else "")
                 + ("\n\n原字表完整范围\n" + "".join(requested) if requested != manifest["requested"] else ""))
             layout.addWidget(details)
+            if manifest["unsupported"] and manifest["supported"]:
+                exclude = QtWidgets.QPushButton(f"排除这 {len(manifest['unsupported'])} 个字")
+                exclude.clicked.connect(lambda: self.exclude_unsupported(dialog))
+                layout.addWidget(exclude)
             close = QtWidgets.QPushButton("关闭")
             close.clicked.connect(dialog.accept)
             layout.addWidget(close)
             dialog.exec()
+
+        def exclude_unsupported(self, dialog):
+            from .generation_targets import target_manifest
+
+            manifest = self.target_manifest
+            supported = manifest["supported"]
+            source = {**manifest["source"], "complete_requested": manifest["requested"],
+                      "unsupported_in_structure_library": manifest["unsupported"]}
+            filtered = target_manifest("".join(supported), supported, source=source,
+                                       ranges=manifest["source_ranges"], diagnostics=manifest["diagnostics"])
+            self.completed({"message": "已按用户选择排除结构库不支持的字。", "target_manifest": filtered})
+            dialog.accept()
 
         def load_targets(self, function):
             def run():
@@ -594,7 +703,7 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
                 title = {"all-supported": "结构库全部汉字",
                          "custom-file": Path(origin.get("path", "")).name or "导入字表",
                          "document": Path(identity["path"]).name if identity.get("path") else "从当前排版提取"}.get(kind, "所选字表")
-                missing = manifest["unsupported"]
+                missing = origin.get("unsupported_in_structure_library", manifest["unsupported"])
                 if kind == "builtin-character-sets":
                     title = "、".join(e["title"] for e in origin["sets"])
                     missing = origin["unsupported_in_structure_library"]
@@ -609,6 +718,10 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
                 counts = value.get("categories", {})
                 lines = [" · ".join(f"{label} {counts.get(code, 0)} 字" for code, label in
                          (("R","整字回放"),("P","纯部件"),("A","原录含单笔"),("M","混合"),("S","仅参考")))] if counts else []
+                interpolation = value.get("interpolation", {})
+                if interpolation.get("supplemented_characters"):
+                    lines.append(f"插值补写 {interpolation['supplemented_characters']} 字"
+                                 f" · 其中 {interpolation['filled_characters']} 字达到期望数量")
                 if "source_score" in scores:
                     lines.append(f"来源分 {scores['source_score']:.2f} · 整字回放 {scores['replayed_count']} 字")
                 if "diversity_score" in scores:
@@ -620,13 +733,23 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
                 if value["completed_count"]:
                     self.last_generated_run = value["output"]
                     self.last_generated_writer = value["writer"]
-                    self.result_summary.setText(value["message"])
+                    outcome = f"已完成 {value['completed_count']} / {value['requested_count']} 字"
+                    if value["failed_count"]:
+                        outcome += f" · {value['failed_count']} 字失败"
+                    if value.get("status") == "cancelled":
+                        outcome = "已取消 · " + outcome + "（已保留）"
+                    if value.get("scoring_status") == "cancelled":
+                        outcome += " · 评分已取消"
+                    self.result_summary.setText(outcome)
                     self.result_summary.setToolTip("结果目录：" + value["output"])
-                    self.publish_button.setText("制作字体…")
+                    self.last_generated_configuration = self.generation_configuration
+                    self.previous_batch = False
+                    self.generated_failures = tuple(value.get("failed", ()))
                     when = (datetime.fromisoformat(value["started_at"]).astimezone()
                             if "started_at" in value else datetime.now())
                     when = when.strftime("%Y-%m-%d %H:%M")
-                    self.last_generated_batch = f"{value['writer']} · {when} · 完成 {value['completed_count']} 字"
+                    self.last_generated_batch = (f"{value['writer']} · {self.target_summary.text()} · "
+                                                 f"{when} · 已完成 {value['completed_count']} 字")
                     preview = value.get("completed_preview", "")
                     partial = value["completed_count"] < value["requested_count"]
                     if partial and preview:
@@ -682,8 +805,8 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.result_summary.setText(message)
             self.result_summary.setToolTip("")
             if self.last_generated_batch:
-                self.publish_button.setText("制作上次批次…")
-                self.publish_batch_summary.setText("上次批次 · " + self.last_generated_batch)
+                self.previous_batch = True
+                self.publish_batch_summary.setText(self.last_generated_batch)
                 self.publish_batch_summary.show()
 
         def show_generation_progress(self, value):
@@ -701,26 +824,19 @@ def main(argv=None, *, create_only=False, workspace=None, database=None):
             self.log.appendPlainText("已请求取消；停止投递任务，保留已校验完成结果。串行计算将在当前字结束后停止。")
 
         def do_generate(self):
-            if self.busy:
+            if self.busy or not self.availability()[0]:
                 return
-            targets = self.target_manifest
-            if not targets or not targets["requested"] or targets["unsupported"]:
-                return
-            values, text = self.values(), "".join(targets["requested"])
-            workers = self.parallelism.currentData()
-            candidate_limit = self.candidate_limit.value() if values[2] in MULTI_CANDIDATE_METHODS else 1
-            same_character = values[2] in CONNECTED_METHODS and self.same_character.isChecked()
-            source_score = values[2] != "v4" and self.source_score.isChecked()
-            diversity_score = self.diversity_score.isChecked()
+            self.generation_configuration = self.configuration()
+            values, targets, workers, candidate_limit, source_score, diversity_score = self.generation_configuration
+            text = "".join(targets["requested"])
             self.score_summary.hide()
             self.cancel_event.clear()
             self.generation_active = True
             self.generation_error = ""
             self.generation_stage = "核对目标"
             self.progress_panel.start()
-            self.status.hide()
             self.submit(lambda: service.generate(*values, text,
-                workers=workers, targets=targets, candidate_limit=candidate_limit, same_character=same_character,
+                workers=workers, targets=targets, candidate_limit=candidate_limit, same_character=True,
                 source_score=source_score, diversity_score=diversity_score,
                 progress=self.generation_progress.emit, preparation=self.generation_preparation.emit,
                 cancelled=self.cancel_event.is_set), cancellable=True)

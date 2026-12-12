@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "follow": {
+      "type": "boolean",
+      "title": "打开预览时追踪当前笔",
+      "description": "将选中的笔画保持在预览中央；可在续写窗口临时切换。",
+      "default": false
+    }
+  }
+}

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 Point = tuple[float, float]
 PathPoints = tuple[Point, ...]
@@ -22,6 +22,7 @@ class PlotStroke:
     source_stroke_id: str | None = None
     execution_domain: str = "page"
     independent: bool = False
+    pressures: tuple[float | None, ...] = ()
 
     def __post_init__(self):
         if not self.stroke_id or not self.execution_domain:
@@ -29,12 +30,21 @@ class PlotStroke:
         if not math.isfinite(self.width_mm) or round(self.width_mm, 6) <= 0:
             raise ValueError("Plot stroke width must be finite and positive")
         points = tuple(tuple(p) for p in self.points)
-        if len(points) < 2:
-            raise ValueError(f"{self.stroke_id}: single-point strokes require explicit adaptation")
+        if not points:
+            raise ValueError(f"{self.stroke_id}: empty stroke")
         if any(len(p) != 2 or not all(math.isfinite(v) for v in p) for p in points):
             raise ValueError(f"{self.stroke_id}: invalid plot coordinates")
+        pressures = tuple(self.pressures)
+        if pressures and (len(pressures) != len(points) or any(
+            p is not None and (type(p) not in (int, float) or not 0 <= p <= 1) for p in pressures
+        )):
+            raise ValueError(f"{self.stroke_id}: invalid plot pressure")
         # Precision is part of the SVG contract: reject paths that collapse on export.
-        if len({(round(x, 6), round(y, 6)) for x, y in points}) < 2:
+        if len(set(points)) == 1:
+            points = points[:1]
+            known = [p for p in pressures if p is not None]
+            pressures = (max(known),) if known else ()
+        elif len({(round(x, 6), round(y, 6)) for x, y in points}) < 2:
             raise ValueError(f"{self.stroke_id}: zero-length stroke at SVG precision")
         if self.execution_domain == 'registration' and (
             not self.stroke_id.startswith('registration:') or len(points) != 2
@@ -43,6 +53,10 @@ class PlotStroke:
         ):
             raise ValueError('Invalid explicit registration mark')
         object.__setattr__(self, "points", points)
+        object.__setattr__(self, "pressures", pressures)
+
+    def reversed(self):
+        return replace(self, points=self.points[::-1], pressures=self.pressures[::-1])
 
 
 @dataclass(frozen=True)

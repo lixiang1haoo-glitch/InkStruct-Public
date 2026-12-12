@@ -21,6 +21,8 @@ def button(layout, text, callback):
 
 
 class FlowCanvas(QtWidgets.QWidget):
+    view_changed = QtCore.Signal()
+
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
@@ -29,7 +31,7 @@ class FlowCanvas(QtWidgets.QWidget):
 
     def paper_scale(self):
         t = self.owner.template
-        return min((self.width() - 20) / t.width_mm, (self.height() - 20) / t.height_mm)
+        return min(max(1, self.width() - 20) / t.width_mm, max(1, self.height() - 20) / t.height_mm)
 
     def display_frame(self, frame):
         return frame

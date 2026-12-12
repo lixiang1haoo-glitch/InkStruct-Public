@@ -104,7 +104,11 @@ from inkstruct.document.template_authoring import read_template
 app=QtWidgets.QApplication([])
 QtCore.QSettings.setDefaultFormat(QtCore.QSettings.IniFormat)
 QtCore.QSettings.setPath(QtCore.QSettings.IniFormat,QtCore.QSettings.UserScope,str(Path(sys.argv[1])/'settings'))
-w=MixedWindow(source='12\n\n34');w.show()
+w=MixedWindow(source='12\n\n34')
+# New documents now include the ordinary paper template. Exercise the
+# no-template guard explicitly before loading a template with required slots.
+w.flow=replace(w.flow,template=None)
+w.schedule_layout();w.show()
 def ready():
     end=time.monotonic()+10
     while time.monotonic()<end:

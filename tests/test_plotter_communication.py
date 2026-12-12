@@ -188,7 +188,10 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
         assert len({rect.left() for rect in bounds}) == len({rect.width() for rect in bounds}) == 1
         assert all(upper.bottom() < lower.top() for upper, lower in zip(bounds, bounds[1:]))
         assert "保存设备设置" not in labels
-        assert dialog.datum_register.width() == dialog.nudge.width() < dialog.editor.width()
+        calibration_row = dialog.datum_register.parentWidget()
+        assert calibration_row.width() == dialog.nudge.width() < dialog.editor.width()
+        assert dialog.adjust_height.isVisible() and dialog.check_directions.isVisible()
+        assert dialog.check_directions.x() < dialog.adjust_height.x() < dialog.datum_register.x()
         init_edge = dialog.datum_register.mapTo(dialog, dialog.datum_register.rect().topRight()).x()
         assert init_edge == dialog.z_feed.mapTo(dialog, dialog.z_feed.rect().topRight()).x()
         from PySide6.QtTest import QTest
@@ -258,7 +261,10 @@ def test_qt_device_setup_click_both_pens_and_export_after_disconnect(tmp_path):
         chooser.accept()
         wait(lambda: path.is_file() and "已保存到" in dialog.error.text())
         log = path.read_text(encoding="utf-8-sig")
-        for term in ("0.1.", "G1 G90 Z4 F2340", "G1 G90 Z0 F2340", "正向", "点击被拦截", "请先连接", "已断开"):
+        from inkstruct.fonts import APP_VERSION
+
+        assert log.startswith(f"InkStruct {APP_VERSION} ")
+        for term in ("G1 G90 Z4 F2340", "G1 G90 Z0 F2340", "正向", "点击被拦截", "请先连接", "已断开"):
             assert term in log
         assert serial.commands == before
         dialog.save_log(str(tmp_path / "absent" / "failed.txt"))

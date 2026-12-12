@@ -182,7 +182,7 @@ def compile_svg(raw, width_mm, height_mm, tolerance_mm=0.05):
                 value = numbers(style["stroke-miterlimit"])
                 if len(value) != 1 or value[0] < 1:
                     raise ValueError("Invalid SVG miter limit")
-            flat.path(_shape_path(tag, node.attrib), matrix)
+            flat.path(_shape_path(tag, node.attrib), matrix, allow_dot=style.get("stroke-linecap") == "round")
         for child in node:
             walk(child, matrix, style, depth + 1)
 

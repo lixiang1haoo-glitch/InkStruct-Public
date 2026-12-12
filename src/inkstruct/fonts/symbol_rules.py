@@ -1,13 +1,13 @@
 """Explicit recorded-stroke derivations; original candidates remain authoritative."""
 import copy
 import math
-import os
 import tempfile
 import uuid
 import zipfile
 from itertools import pairwise
 from pathlib import Path
 
+from .atomic_publish import publish_staged
 from .core import (
     FontPackage,
     decode,
@@ -461,6 +461,6 @@ def extend_font(source, output, *, name, font_version='0.3', progress=lambda _: 
         revised = FontPackage(staged, verify_all=False);stats = verify_font(revised, progress=progress)
         if font.fingerprint != (font.path.stat().st_size, font.path.stat().st_mtime_ns):
             raise ValueError('源字体在扩展期间发生变化')
-        os.link(staged, output)
+        publish_staged(staged, output)
     return {'font': str(output), 'statistics': stats, 'added': added, 'construction_diagnostics': diagnostics,
             'source_identity': font.identity, 'identity': revised.identity}

@@ -110,7 +110,19 @@ class Canvas(W.QGraphicsView):
 
     def update_backdrop(self):
         dark = self.palette().color(G.QPalette.Window).lightness() < 120
-        self.setBackgroundBrush(G.QColor("#39414b" if dark else "#e7ebf0"))
+        self.backdrop = G.QPixmap(16, 16)
+        self.backdrop.fill(G.QColor("#283342" if dark else "#e9eef5"))
+        painter = G.QPainter(self.backdrop)
+        painter.setPen(G.QColor("#485668" if dark else "#c5d0df"))
+        painter.drawPoint(8, 8)
+        painter.end()
+
+    def drawBackground(self, painter, rect):
+        # Screen-space texture, independent of paper scale or print coordinates.
+        painter.save()
+        painter.resetTransform()
+        painter.drawTiledPixmap(self.viewport().rect(), self.backdrop)
+        painter.restore()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -215,7 +227,7 @@ class Canvas(W.QGraphicsView):
 
     def sync_items(self, doc):
         scene = self.scene()
-        visible = [i for i in doc.layers if (i.writable and i.vector if self.preview else i.visible)]
+        visible = doc.output_layers() if self.preview else [i for i in doc.layers if i.visible]
         live = {i.id for i in doc.layers}
         for layer_id in self._scene_items.keys() - live:
             scene.removeItem(self._scene_items.pop(layer_id))

@@ -5,6 +5,7 @@ import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .studio_style import DisclosureButton
 from .fonts import APP_VERSION
 from .theme import THEME_KEY, theme_preference, use_platform_theme
 from .ui_behavior import compact_field
@@ -46,6 +47,10 @@ def label(text):
 
 def scroll_page(page):
     scroll = QtWidgets.QScrollArea()
+    scroll.setObjectName("settingsPage")
+    if not page.property("studioRole"):
+        page.setProperty("studioRole", "settingsBody")
+    page.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
     scroll.setWidget(page)
@@ -115,8 +120,15 @@ class AppearancePage(QtWidgets.QWidget):
         for text, mode in (("跟随系统", "system"), ("浅色", "light"), ("深色", "dark")):
             self.theme.addItem(text, mode)
         self.theme.setCurrentIndex(self.theme.findData(self.original))
-        form = QtWidgets.QFormLayout(self)
+        column = QtWidgets.QVBoxLayout(self)
+        group = QtWidgets.QGroupBox("界面配色")
+        form = QtWidgets.QFormLayout(group)
         form.addRow("应用主题", compact_field(self.theme))
+        note = label("保存后立即生效。选择「跟随系统」可随系统切换深浅色。")
+        note.setProperty("studioRole", "note")
+        form.addRow(note)
+        column.addWidget(group)
+        column.addStretch()
 
     @property
     def changed(self):
@@ -224,22 +236,11 @@ class ProfileForm(QtWidgets.QWidget):
 
 
 def section(layout, title, widget, *, expanded=False):
-    toggle = QtWidgets.QToolButton()
-    toggle.setText(title)
-    toggle.setCheckable(True)
-    toggle.setChecked(expanded)
-    toggle.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-
-    def show(checked):
-        toggle.setArrowType(
-            QtCore.Qt.ArrowType.DownArrow if checked else QtCore.Qt.ArrowType.RightArrow
-        )
-        widget.setVisible(checked)
-
-    toggle.toggled.connect(show)
+    toggle = DisclosureButton(title, expanded=expanded)
+    toggle.toggled.connect(widget.setVisible)
     layout.addWidget(toggle)
     layout.addWidget(widget)
-    show(expanded)
+    widget.setVisible(expanded)
     return toggle
 
 
@@ -253,21 +254,11 @@ def fold_form(form, controls, title="更多设置"):
             nested.addRow(row.labelItem.widget(), control)
         else:
             nested.addRow(control)
-    toggle = QtWidgets.QToolButton()
-    toggle.setText(title)
-    toggle.setCheckable(True)
-    toggle.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-
-    def show(checked):
-        toggle.setArrowType(
-            QtCore.Qt.ArrowType.DownArrow if checked else QtCore.Qt.ArrowType.RightArrow
-        )
-        content.setVisible(checked)
-
-    toggle.toggled.connect(show)
+    toggle = DisclosureButton(title)
+    toggle.toggled.connect(content.setVisible)
     form.addRow(toggle)
     form.addRow(content)
-    show(False)
+    content.hide()
     return toggle
 
 

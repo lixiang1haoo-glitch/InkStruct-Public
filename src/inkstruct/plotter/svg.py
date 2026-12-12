@@ -17,8 +17,10 @@ def page_svg(page: PlotPage) -> str:
         },
     )
     for stroke in page.strokes:
+        # A round cap on a zero-length segment draws the dot at its original XY.
+        points = stroke.points * 2 if len(stroke.points) == 1 else stroke.points
         d = " ".join(
-            f"{'M' if i == 0 else 'L'} {x:.6f} {y:.6f}" for i, (x, y) in enumerate(stroke.points)
+            f"{'M' if i == 0 else 'L'} {x:.6f} {y:.6f}" for i, (x, y) in enumerate(points)
         )
         ET.SubElement(
             svg,

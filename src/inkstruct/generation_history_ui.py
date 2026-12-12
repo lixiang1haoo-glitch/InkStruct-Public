@@ -229,6 +229,25 @@ class GenerationHistoryDialog(QtWidgets.QDialog):
         self.view.reset()
 
         layout = QtWidgets.QVBoxLayout(self)
+        from .resource_commands import ResourceCommandBar, bind_resource_menu
+
+        commands = ResourceCommandBar('生成批次操作')
+        self.batch_list = QtWidgets.QListWidget()
+        self.font_button = QtWidgets.QPushButton('制作字体…')
+        self.font_button.setProperty('inkRole', 'primary')
+        self.font_button.setVisible(can_publish)
+        self.font_button.setAutoDefault(False)
+        self.font_button.clicked.connect(self.publish_batch)
+        commands.add_widget(self.font_button)
+        self.delete_button = commands.add_icon('删除批次…', 'remove', self.delete_current_batch,
+                                                view=self.batch_list, shortcut='Delete')
+        self.folder_button = commands.menu_action('打开批次目录', self.open_folder)
+        commands.menu_action('刷新批次列表', lambda: self.reload(self.writers.currentData() or ''))
+        commands.add_more()
+        commands.add_stretch()
+        layout.addWidget(commands)
+        bind_resource_menu(self.batch_list, self.delete_button, self.folder_button)
+
         splitter = QtWidgets.QSplitter()
         splitter.setChildrenCollapsible(False)
         layout.addWidget(splitter, 1)
@@ -240,25 +259,12 @@ class GenerationHistoryDialog(QtWidgets.QDialog):
         self.writers.setAccessibleName("按书写者筛选批次")
         self.writers.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.writers.setMinimumContentsLength(10)
-        refresh = QtWidgets.QPushButton("刷新")
-        refresh.clicked.connect(lambda: self.reload(self.writers.currentData() or ""))
-        batch_title.addWidget(refresh)
         left_layout.addLayout(batch_title)
         left_layout.addWidget(self.writers)
-        self.batch_list = QtWidgets.QListWidget()
         self.batch_list.setAccessibleName("生成批次")
         self.batch_list.setUniformItemSizes(True)
         self.batch_list.setSpacing(2)
         left_layout.addWidget(self.batch_list)
-        actions = QtWidgets.QHBoxLayout()
-        self.folder_button = QtWidgets.QPushButton("打开目录")
-        self.folder_button.clicked.connect(self.open_folder)
-        self.font_button = QtWidgets.QPushButton("制作字体…")
-        self.font_button.setVisible(can_publish)
-        self.font_button.clicked.connect(self.publish_batch)
-        actions.addWidget(self.folder_button)
-        actions.addWidget(self.font_button)
-        left_layout.addLayout(actions)
         splitter.addWidget(left)
 
         middle = QtWidgets.QWidget()
@@ -401,10 +407,11 @@ class GenerationHistoryDialog(QtWidgets.QDialog):
 
     def filter_batches(self, *_):
         writer = self.writers.currentData()
-        selected = getattr(self,"requested_batch",None) or (self.batch["path"] if self.batch else None)
+        requested = getattr(self, "requested_batch", None)
+        selected = requested or (self.batch["path"] if self.batch else None)
         self.visible = [item for item in self.batches if not writer or item["writer"] == writer]
         row = next((i for i, batch in enumerate(self.visible) if batch["path"] == selected),
-                   0 if self.visible else -1)
+                   0 if self.visible and requested is None else -1)
         with QtCore.QSignalBlocker(self.batch_list):
             self.batch_list.clear()
             for batch in self.visible:
@@ -427,6 +434,7 @@ class GenerationHistoryDialog(QtWidgets.QDialog):
         self.batch = self.visible[row] if 0 <= row < len(self.visible) else None
         self.archive = None
         self.folder_button.setEnabled(self.batch is not None)
+        self.delete_button.setEnabled(bool(self.batch and self.batch["status"] not in {"running", "preparing"}))
         done = bool(self.batch and self.batch["characters"] and self.batch["status"] not in
                     {"running", "preparing", "failed"})
         self.font_button.setEnabled(done)
@@ -583,6 +591,21 @@ class GenerationHistoryDialog(QtWidgets.QDialog):
                         + (f" · 源标准笔位 {s.standard_id}" if s.standard_id else ""))
         QtWidgets.QApplication.clipboard().setText("\n".join(rows))
         self.message.setText("已复制当前候选的复查信息")
+
+    def delete_current_batch(self):
+        if not self.batch or not self.delete_button.isEnabled():
+            return
+        from .resource_delete import delete_choice, delete_resource
+
+        path = self.batch["path"]
+        choice = delete_choice(self, path.name, "删除所选生成批次。来源采集样本和已制字体保留。")
+        if choice:
+            try:
+                delete_resource(path, self.root / "outputs", choice)
+            except (OSError, ValueError) as error:
+                QtWidgets.QMessageBox.warning(self, "删除批次", str(error))
+            finally:
+                self.reload(self.writers.currentData() or "")
 
     def open_folder(self):
         if self.batch and not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(self.batch["path"]))):

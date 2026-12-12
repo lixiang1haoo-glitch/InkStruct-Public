@@ -41,6 +41,14 @@
       "url": "https://mirrors.ibiblio.org/CTAN/fonts/lm-math.zip",
       "sha256": "3d906317f27279af05eb095aa4db5e7f3f87312e69d672e8f8928b64adcd403c"
     },
+    "src/inkstruct/editor/resources/STIXTwoMath-Regular.ttf": {
+      "url": "https://raw.githubusercontent.com/google/fonts/823468bd7825152bce2b8fd2cf740432ad2fce8d/ofl/stixtwomath/STIXTwoMath-Regular.ttf",
+      "sha256": "562551b15b836e6e01d1b7350909baf3c8c8d83260c1190fbf4544333e6936de"
+    },
+    "src/inkstruct/editor/resources/STIX-OFL.txt": {
+      "url": "https://raw.githubusercontent.com/google/fonts/823468bd7825152bce2b8fd2cf740432ad2fce8d/ofl/stixtwomath/OFL.txt",
+      "sha256": "0c8825913b60d858aacdb33c4ca6660a7d64b0d6464702efbb19313f5765861a"
+    },
     "third_party/runtime-licenses/Qt-LGPL-3.0.txt": {
       "url": "https://raw.githubusercontent.com/qt/qtbase/v6.9.2/LICENSES/LGPL-3.0-only.txt",
       "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768"
@@ -67,5 +75,12 @@
     "snapshot_sha256": "a68a7accc535cb37b746943a771c21800e2aa5f09a3e170b00c4c4f75c461c76",
     "packed_sha256": "e58f4c3c366aadf063df4686b4860f0569294b08f2396e477c96b6280243a80f",
     "file_sha256": "f8dcc8568642e795e214fbabbeb7293a9191090d8cf3fa73cd9e47bacf805dfc"
+  },
+  "generation_structure_638": {
+    "version": "6.3.8",
+    "source": "InkStruct reviewed 6.3.8 component roles and ownership overlay on 6.3.7 structure v2",
+    "snapshot_sha256": "f8dcc8568642e795e214fbabbeb7293a9191090d8cf3fa73cd9e47bacf805dfc",
+    "packed_sha256": "618c240eb79b5d95fb822d7aecbaaf6fba5e19ebfb767187509ec846b2fbfb69",
+    "file_sha256": "69548c5282de1d74b8b3de442bcf2c09a4cbf76cc93c931065a3a9bbf62fd470"
   }
 }

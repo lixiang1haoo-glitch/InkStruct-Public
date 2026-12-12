@@ -4,8 +4,11 @@ import os
 import subprocess
 import sys
 
+import pytest
 
-def test_drawing_controls(tmp_path):
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "retired-preference"])
+def test_drawing_controls(tmp_path, legacy):
     script = r"""
 import sys
 from pathlib import Path
@@ -17,69 +20,60 @@ app = W.QApplication([])
 root = Path(sys.argv[1])
 C.QSettings.setDefaultFormat(C.QSettings.IniFormat)
 C.QSettings.setPath(C.QSettings.IniFormat,C.QSettings.UserScope,str(root))
+if sys.argv[2] == "legacy":
+    from inkstruct.global_defaults import GlobalDefaultsStore
+    settings = GlobalDefaultsStore.make_settings()
+    settings.setValue("appearance_layout_v1", "classic")
+    settings.sync()
+    app.setProperty("inkstructLayout", "classic")
 window=InkStructWindow(workspace=root)
 window.show()
 window.navigation_buttons[6].click()
 page=window.drawing
+assert "纸面…" not in page.buttons
+combo = page.paper_preset
+create = page.paper_dialog.findChild(W.QDialogButtonBox).button(W.QDialogButtonBox.Ok)
+assert page.paper_dialog.isVisible()
+page.paper_dialog.reject()
+assert window.tabs.currentWidget() is window.editor
+window.navigation_buttons[6].click()
+assert page.paper_dialog.isVisible()
+combo.setCurrentIndex(combo.findText("方形", C.Qt.MatchStartsWith))
+create.click()
+assert page.doc.paper.name == "方形" and not page.paper_dialog.isVisible()
 asset=root/'fragment.svg'
 asset.write_text('<svg width="20mm" height="20mm" viewBox="0 0 20 20"><path d="M1 2L10 12" fill="none" stroke="black"/></svg>')
 W.QFileDialog.getOpenFileNames=lambda *a:([str(asset),str(asset)],'')
 page.buttons["导入素材…"].click()
 assert len(page.selected)==len(page.doc.layers)==2
 original = page.doc
-combo = page.paper_preset
-def paper_open():
-    page.buttons["纸面…"].click()
-    app.processEvents()
-    assert page.paper_dialog.isVisible()
-def paper_apply():
-    page.paper_dialog.findChild(W.QDialogButtonBox).button(W.QDialogButtonBox.Ok).click()
-    app.processEvents()
-    assert not page.paper_dialog.isVisible()
-paper_open()
-def pick(label):
-    row = combo.findText(label,C.Qt.MatchStartsWith)
-    assert row>=0
-    combo.setFocus()
-    QtTest.QTest.keyClick(combo,C.Qt.Key_Home)
-    for _ in range(row):
-        QtTest.QTest.keyClick(combo,C.Qt.Key_Down)
-    assert combo.currentIndex()==row
-# Activate one entry as a single user operation from the popup.
-combo.showPopup()
-idx = combo.model().index(combo.findText("A4 横向",C.Qt.MatchStartsWith),0)
-QtTest.QTest.mouseClick(combo.view().viewport(),C.Qt.LeftButton,pos=combo.view().visualRect(idx).center())
-assert page.doc==original
-paper_apply()
-assert (page.doc.width,page.doc.height)==(297,210)
-assert page.doc.layers==original.layers
-assert (page.doc.snapshot().page_profile.width_mm,page.doc.snapshot().page_profile.height_mm)==(297,210)
-page.commands["撤销"].trigger()
-assert page.doc==original
-paper_open()
-assert combo.currentText().startswith("方形")
+assert (original.width,original.height)==(190,190)
+W.QMessageBox.question=lambda *_: W.QMessageBox.Discard
+new_action=next(a for a in page.file_menu.actions() if a.text()=="新建绘图")
+new_action.trigger()
+combo.setCurrentIndex(combo.findText("A4 横向", C.Qt.MatchStartsWith))
+assert page.fields["width"].isReadOnly() and page.doc is original
 page.paper_dialog.reject()
-page.commands["重做"].trigger()
-paper_open()
-assert combo.currentText().startswith("A4 横向")
-pick("A4 纵向")
-paper_apply()
-assert (page.doc.width,page.doc.height)==(210,297)
-paper_open()
+assert page.doc is original and window.tabs.currentWidget() is page
+new_action.trigger()
+combo.setCurrentIndex(combo.findText("A4 横向", C.Qt.MatchStartsWith))
+create.click()
+assert not page.doc.layers and (page.doc.width,page.doc.height)==(297,210) and not page.undo_stack
+new_action.trigger()
+combo.setCurrentIndex(combo.count()-1)
+page.paper_name.setText("实验本")
 page.fields["width"].setValue(211)
-assert page.doc.width==210
-page.paper_dialog.reject()
-assert page.doc.width==210
-paper_open()
-page.fields["width"].setValue(211)
-paper_apply()
-assert combo.currentText()=="自定义"
+page.fields["height"].setValue(298)
+create.click()
 file=root/"custom.inkdraw"
-page.doc.save(file)
-page.reset(type(page.doc).load(file),file)
-paper_open()
-assert page.doc.width==211 and combo.currentText()=="自定义"
-page.paper_dialog.reject()
+custom=page.doc
+custom.save(file)
+page.reset(type(custom).load(file),file)
+assert page.doc.paper == custom.paper
+new_action.trigger()
+assert combo.currentData()==custom.paper and page.fields["width"].value()==211
+create.click()
+assert page.doc.id!=custom.id and page.doc.paper==custom.paper
 page.reset(original,None)
 page.select({i.id for i in original.layers})
 page.buttons["编组"].click()
@@ -133,6 +127,15 @@ QtTest.QTest.mouseClick(page.list.viewport(), C.Qt.LeftButton, pos=vis)
 assert not page.doc.layers[0].visible
 assert set(canvas.items_by_id)=={page.doc.layers[1].id}
 page.buttons["只看书写内容"].click()
+assert page.layer_panel.isVisible() and page.right_tabs.tabText(0)=="图层与属性"
+assert not canvas.items_by_id and not page.export_action.isEnabled()
+assert not canvas.snapshot.pages[0].paint_ops
+assert window.editor.machine_panel.candidate[0] is canvas.snapshot
+assert "隐藏" in page.status.text()
+page.buttons["只看书写内容"].click()
+QtTest.QTest.mouseClick(page.list.viewport(), C.Qt.LeftButton, pos=vis)
+assert page.doc.layers[0].visible and page.doc.layers[0].writable
+page.buttons["只看书写内容"].click()
 assert set(canvas.items_by_id)=={page.doc.layers[0].id}
 panel=window.editor.machine_panel
 assert panel.candidate[0] is canvas.snapshot
@@ -154,13 +157,20 @@ pos=markers.geometry(canvas.page_rect(0),"origin",marker)[0]
 assert (pos-tx.map(C.QPointF(18,35))).manhattanLength()<1e-6
 assert markers.actions["tip"] is window.editor.canvas.position_markers.actions["tip"]
 assert canvas.viewport().grab().width()>0
+page.prepare.click()
+assert page.right_tabs.currentIndex()==1 and canvas.preview
+assert not canvas.box.isVisible() and not canvas.grip.isVisible()
+page.prepare.click()
+assert page.right_tabs.currentIndex()==0 and canvas.preview
 page.right_tabs.setCurrentIndex(1)
 app.processEvents()
-assert page.machine_scroll.widget() is panel and panel.isVisible()
+assert panel.parentWidget() is page.machine_tab and panel.isVisible()
 assert len(panel.raw_page.strokes)==1
 W.QFileDialog.getSaveFileName=lambda *a:(str(root/'scene.svg'),'')
 page.buttons["导出单线 SVG…"].click()
-assert (root/'scene.svg').is_file()
+from inkstruct.plotter.adapters import plan_from_snapshot
+from inkstruct.plotter.svg import page_svg
+assert (root/'scene.svg').read_text(encoding='utf-8') == page_svg(plan_from_snapshot(before).pages[0])
 old_state=panel.busy
 panel.busy="connect"
 window.navigation_buttons[3].click()
@@ -169,7 +179,7 @@ panel.busy=old_state
 window.navigation_buttons[3].click()
 assert window.editor.machine_dock.widget() is panel and not page.owns_panel
 window.navigation_buttons[6].click()
-assert page.machine_scroll.widget() is panel and panel.snapshot==before
+assert panel.parentWidget() is page.machine_tab and panel.snapshot==before
 # Use the production controller and a simulated port to verify all three drawing overlays.
 from dataclasses import replace
 from time import monotonic, sleep
@@ -234,9 +244,24 @@ page.zoom.activated.emit(0)
 assert canvas.angle==90 and canvas.fitted
 page.buttons["选择"].click()
 assert (screen-canvas.viewportTransform().map(C.QPointF(20,30))).manhattanLength()<1e-6
+assert panel.select_page_orientation(180)
+assert panel.job is None and set(markers.items) == {"origin"}
+panel.measure_sheet(key, PageAlignment((page.doc.width, page.doc.height)), panel.device, orientation=180)
+wait(lambda: panel.job is not None)
+assert panel.job.registration.cosine == -1 and panel.orientation_trial_needed()
+for placed, stroke in zip(panel.job.strokes, panel.paper_page.strokes, strict=True):
+    assert placed.points == tuple(panel.job.registration.place(point) for point in stroke.points)
+assert before == page.doc.snapshot()
+panel.jog(4, 6)
+wait(lambda: not panel.busy)
+marker_pose=panel.registration
+assert markers.items["origin"].point==marker_pose.anchor
+assert markers.items["dock"].point==marker_pose.unplace(panel.frame)
+assert markers.items["tip"].point==marker_pose.unplace(panel.device.position[:2])
+assert markers.items["tip"].point!=markers.items["dock"].point
 panel.link_button.click()
 wait(lambda:panel.device is None and not panel.busy)
-assert set(markers.items)=={"dock","origin"}
+assert set(markers.items)=={"origin"}
 observed=[True]
 def close_resources():
     d=app.activeModalWidget()
@@ -255,9 +280,13 @@ page.saved=page.doc
 window.editor.dirty=False
 window.close()
 """
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    env.pop("INKSTRUCT_LAYOUT", None)
+    if legacy:
+        env["INKSTRUCT_LAYOUT"] = "classic"
     run = subprocess.run(
-        [sys.executable, "-B", "-c", script, str(tmp_path)],
-        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        [sys.executable, "-B", "-c", script, str(tmp_path), "legacy" if legacy else "fresh"],
+        env=env,
         capture_output=True,
         text=True,
         timeout=45,

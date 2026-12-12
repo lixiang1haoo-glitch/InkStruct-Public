@@ -103,5 +103,11 @@ def corrected_layout(function):
             from .han_variation import apply_variation
 
             snapshot = apply_variation(snapshot, args[0] if args else kwargs["document"], flow.han_variation, cancelled=kwargs.get("cancelled"))
-        return apply_corrections(snapshot, flow, cancelled=kwargs.get("cancelled"))
+        snapshot = apply_corrections(snapshot, flow, cancelled=kwargs.get("cancelled"))
+        if flow is not None and flow.han_variation.enabled and flow.han_variation.baseline_curve is not None:
+            from .baseline_curve import apply_baseline_curve
+
+            snapshot = apply_baseline_curve(snapshot, args[0] if args else kwargs["document"], flow,
+                                            cancelled=kwargs.get("cancelled"))
+        return snapshot
     return layout

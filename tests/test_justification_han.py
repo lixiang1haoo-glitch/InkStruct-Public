@@ -11,7 +11,7 @@ from inkstruct.assets.resolver import AssetResolver
 from inkstruct.assets.symbol_provider import adapt_symbol
 from inkstruct.document.editing import SourceSession
 from inkstruct.document.glyph_corrections import GlyphCorrection
-from inkstruct.document.han_variation import HanVariation
+from inkstruct.document.han_variation import BaselineCurve, HanVariation
 from inkstruct.document.markdown import parse_markdown
 from inkstruct.document.package import load_package, package_bytes, save_package
 from inkstruct.document.schema import PageProfile, StyleProfile
@@ -164,17 +164,24 @@ def test_legacy_saved_styles_remain_left_aligned_without_variation():
     assert LayoutDefaults().flow.paragraph_align=="justify"
 
 
-def test_correction_preview_uses_same_varied_base_and_applies_correction_once():
-    session,resolver=SourceSession("汉中文"),resources()
-    flow=FlowStyle(han_variation=HanVariation(enabled=True,seed=8))
-    rule=GlyphCorrection(scope="document",dx_em=.03,scale_x=.98)
+@pytest.mark.parametrize("curve", [None, BaselineCurve(protect=False)])
+def test_correction_preview_uses_same_varied_base_and_applies_correction_once(curve):
+    session,resolver=SourceSession("汉中文", document_id="0"*32),resources()
+    identity=session.identity_record()
+    # This triplet needs a fitted deformation. Arbitrary atom IDs only
+    # occasionally exercise the fit, making the original regression intermittent.
+    identity["atom_ids"]=["4eadb599e68926776764c9dd65e65b06","f4d5911f7bb33a29689092196b19ddc2","db3d3c4d29fac33f7135bf76b100a0f6"]
+    session=SourceSession.restore(session.source,identity)
+    flow=FlowStyle(han_variation=HanVariation(enabled=True,seed=8,baseline_curve=curve))
+    rule=GlyphCorrection(scope="document",dx_em=.03,scale_x=.98,dy_em=-.02,scale_y=1.07)
     corrected=render(session,replace(flow,glyph_corrections=(rule,)),resolver=resolver)
     lookup={g.asset_id:g for pool in resolver.pools.values() for g in pool}
     context=surrounding_glyphs(corrected,corrected.fragments[0],lambda f:lookup[f.asset_id],flow=flow,document=parse_markdown(session))
     assert len(context)==3
+    assert min(f.variation_fraction for f in corrected.fragments) < 1
     for c in context:
         expected=points(corrected,c.fragment)
-        for actual, wanted in zip([p for stroke in c.corrected(rule) for p in stroke], expected):
+        for actual, wanted in zip([p for stroke in c.corrected(rule) for p in stroke], expected, strict=True):
             assert actual==pytest.approx(wanted)
 
 

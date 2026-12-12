@@ -78,17 +78,12 @@ class Extraction(W.QDialog):
             self.update_estimate()
         if kind == "提线":
             self.result = value
-            image = G.QImage(320, 295, G.QImage.Format_ARGB32)
+            # Compare the SVG against the fitted source, with white only inside the image.
+            image = G.QImage(self.before.pixmap().size(), G.QImage.Format_ARGB32)
             image.fill(C.Qt.white)
             renderer = QSvgRenderer(str(value))
             painter = G.QPainter(image)
-            size = renderer.defaultSize().scaled(320, 295, C.Qt.KeepAspectRatio)
-            renderer.render(
-                painter,
-                C.QRectF(
-                    (320 - size.width()) / 2, (295 - size.height()) / 2, size.width(), size.height()
-                ),
-            )
+            renderer.render(painter, C.QRectF(image.rect()))
             painter.end()
             self.after.setPixmap(G.QPixmap.fromImage(image))
         self.refresh()

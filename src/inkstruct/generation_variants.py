@@ -29,7 +29,7 @@ def geometry_key(glyph):
 
 def candidate_attempt_limit(count):
     if type(count) is not int or not 1 <= count <= MAX_CANDIDATES:
-        raise ValueError(f"每字成品上限须为 1–{MAX_CANDIDATES} 的整数")
+        raise ValueError(f"期望生成写法数量须为 1–{MAX_CANDIDATES} 的整数")
     return 0 if count == 1 else max(ATTEMPT_LIMIT, count * 4)
 
 

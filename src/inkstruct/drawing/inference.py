@@ -257,10 +257,10 @@ def generate(store, data, gpu, side, request, progress, stopped):
         if proc.returncode:
             log = (tmp / "run.log").read_text(errors="replace")[-2000:]
             raise ValueError("显卡计算中断，请尝试快速档或更换显卡。\n" + log[-500:])
-        progress("正在生成单线 SVG")
+        progress("正在拟合单线轨迹")
         with Image.open(tmp / "output.png") as im:
             im.crop((ox, oy, ox + w, oy + h)).save(tmp / "line.png")
-        svg = svg_from_image(tmp / "line.png")
+        svg = svg_from_image(tmp / "line.png", stopped=stopped)
         from ..document.line_svg import compile_svg, root_data
 
         _, width, height, *_ = root_data(svg)

@@ -37,8 +37,10 @@ def source_snapshot():
         *sorted((ROOT / "artifacts/external/data_collection/handwriting_collector").rglob("*.py")),
         ROOT / "artifacts/structures/characters.sqlite3",
         ROOT / "artifacts/structures/generation-v2.sqlite3",
+        ROOT / "artifacts/structures/generation-v2-638.sqlite3",
         *sorted((ROOT / "src/inkstruct").rglob("*.py")),
         *sorted((ROOT / "src/inkstruct/editor/resources").glob("*.*")),
+        ROOT / "skills/inkstruct-template/SKILL.md",
         ROOT / "pyproject.toml",
         *sorted((ROOT / "native/openink-control/src").glob("*.rs")),
         *(ROOT / "native/openink-control" / n for n in ("Cargo.lock", "Cargo.toml", "LICENSE", "rust-toolchain.toml")),
@@ -59,6 +61,7 @@ def source_snapshot():
         ROOT / "packaging/QT_SOURCES.md",
         ROOT / "packaging/nsis-win.lock.json",
         ROOT / "packaging/InkStruct.nsi",
+        ROOT / "packaging/windows_install_processes.ps1",
         ROOT / "packaging/build_windows_installer.py",
         ROOT / "packaging/build_reference_font.py",
         ROOT / "packaging/reference-symbols.lock.json",
@@ -103,6 +106,8 @@ def main():
     before = source_snapshot()
     if sys.platform == "win32":
         versions["delvewheel"] = importlib.metadata.version("delvewheel")
+        if not args.layout_preview:
+            versions["wasmtime"] = importlib.metadata.version("wasmtime")
         native = ROOT / "native/openink-control"
         subprocess.run(["cargo", "build", "--release", "--locked"], cwd=native, check=True)
         versions["rustc"] = subprocess.check_output(["rustc", "--version"], cwd=native, text=True).strip()

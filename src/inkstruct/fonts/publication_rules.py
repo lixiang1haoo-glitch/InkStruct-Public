@@ -27,6 +27,11 @@ class PublicationRules:
 
     generation_categories: frozenset[str] = frozenset({"R", "P", "A"})
 
+    def allows_generated(self, category, parents=()):
+        if category == "I":
+            return len(parents) == 2 and all(parent in self.generation_categories for parent in parents)
+        return category in self.generation_categories
+
     def allows(self, key: RuleKey, *, confirmed=False):
         if key in self.disabled:
             return False

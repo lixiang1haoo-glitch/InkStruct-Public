@@ -49,14 +49,100 @@ workspace=root/'workspace';workspace.mkdir()
 w=MixedWindow(source='A A $A$');w.workspace=workspace
 w.run_path=str(source);w.resolver=AssetResolver();w.schedule_layout();settle(w)
 initial=w.resolver.selection_records();raw=w.source_session.source
-if case=='font-apply':
+if case=='toolbar-selections':
+    from PySide6 import QtGui, QtTest
+    from inkstruct.fonts.management import summarize
+    from inkstruct.resource_catalog import FontMetadata
+    w.show()
+    panel = w.template_content_panel
+    panel.refresh()
+    font_picker, template_picker = panel.font_picker, panel.template_picker
+    assert font_picker.isVisible() and template_picker.isVisible()
+    assert font_picker.currentText() == 'fixture'
+    template_name = '实验用纸' * 15
+    body = TextFrame('body', '正文', Region('body', 10, 35, 175, 235))
+    field = TextFrame('student', '姓名', Region('student', 10, 10, 60, 15), role='field', field_id='student')
+    template = FlowTemplate(name=template_name, kind='custom', layouts=(PageLayout('front','首页',(field,body)),),
+                            fields=(NamedField('student','姓名'),),loop_pages=('front',))
+    TemplateStore(workspace/'templates').create(template)
+    directory = workspace/'fonts'
+    directory.mkdir()
+    second = directory/'second.inkfont'
+    other_samples = root/'other-symbols'
+    other_samples.mkdir()
+    (other_samples/'b.json').write_text(json.dumps(specimen('B','sample-b')),'utf-8')
+    build_font(second, writer='fixture', name='新字体', symbols=other_samples)
+    FontMetadata(directory).update(second.name, summary=summarize(second))
+
+    shown = []
+    class WatchForConfirmations(QtCore.QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QtCore.QEvent.Show and isinstance(obj, (ResourceApplyDialog, QtWidgets.QMessageBox)):
+                shown.append(obj.windowTitle())
+                QtCore.QTimer.singleShot(0, obj.reject)
+            return False
+    watch = WatchForConfirmations()
+    app.installEventFilter(watch)
+    def pick(combo, title, accept):
+        QtTest.QTest.mouseClick(combo, QtCore.Qt.LeftButton)
+        wait(combo.view().isVisible)
+        index = combo.findText(title, QtCore.Qt.MatchStartsWith)
+        assert index > 0 and combo.itemData(index, QtCore.Qt.ToolTipRole).startswith(title)
+        view = combo.view()
+        QtTest.QTest.keyClick(view, QtCore.Qt.Key_Home)
+        for _ in range(index):
+            QtTest.QTest.keyClick(view, QtCore.Qt.Key_Down)
+        QtTest.QTest.keyClick(view, QtCore.Qt.Key_Return if accept else QtCore.Qt.Key_Escape)
+        wait(lambda: not getattr(w, 'pending_resource_change', None))
+        settle(w)
+        assert not shown, shown
+    old_name = template_picker.currentText()
+    pick(template_picker,template_name,False)
+    assert template_picker.currentText()==old_name and w.flow.template.name==old_name
+    pick(template_picker,template_name,True)
+    assert template_picker.currentText()==w.flow.template.name==template_name
+    pick(font_picker,'新字体',False)
+    assert w.run_path==str(source) and font_picker.currentText()=='fixture'
+    pick(font_picker,'新字体',True)
+    assert Path(w.run_path)==second and font_picker.currentText()=='新字体'
+    assert any(d.code=='asset-missing' for d in w.snapshot.diagnostics)
+    assert w.source_session.source==raw
+    w.source_toolbar.refresh()
+    assert w.source_toolbar.fields.isEnabled()
+    def fill():
+        dialog = app.activeModalWidget()
+        dialog.inputs['student'].setPlainText('A')
+        dialog.accept()
+    QtCore.QTimer.singleShot(10,fill)
+    QtTest.QTest.mouseClick(w.source_toolbar.fields,QtCore.Qt.LeftButton)
+    assert ':::field student\nA\n:::' in w.source_session.source
+    content_with_field = w.source_session.source
+    pick(template_picker, '普通页面 · 内置', True)
+    assert w.source_session.source == content_with_field and template_picker.currentText() == '普通页面'
+    w.source_history('undo');settle(w)
+    assert w.flow.template.name == template_name and w.source_session.source == content_with_field
+    w.mode_picker.setCurrentIndex(w.mode_picker.findData('plain-text'))
+    assert not w.source_toolbar.fields.isEnabled()
+    old_source = w.editor.toPlainText()
+    cursor = w.editor.textCursor()
+    cursor.setPosition(0)
+    cursor.setPosition(1, QtGui.QTextCursor.KeepAnchor)
+    w.editor.setTextCursor(cursor)
+    app.clipboard().setText('123')
+    paste = w.source_toolbar.paste
+    assert not paste.icon().isNull() and paste.accessibleName()=='粘贴' and paste.toolButtonStyle()==QtCore.Qt.ToolButtonIconOnly
+    QtTest.QTest.mouseClick(paste,QtCore.Qt.LeftButton)
+    assert w.editor.toPlainText()=='123'+old_source[1:]
+    QtTest.QTest.keySequence(w.editor, QtGui.QKeySequence.Undo)
+    assert w.editor.toPlainText()==old_source
+elif case=='font-apply':
     user=root/'user.inkfont';to_user(source,user)
     check=ResourceApplyDialog(w,font=user);check.show();wait(lambda:check.result is not None)
     assert check.result['retained']==len(initial)
     assert w.resolver.selection_records()==initial
     check.reject();assert w.run_path==str(source) and w.source_session.source==raw
     check=ResourceApplyDialog(w,font=user);check.show();wait(lambda:check.result is not None)
-    check.acknowledge.setChecked(True);check.accept();settle(w)
+    check.accept();settle(w)
     assert w.run_path==str(user)
     assert w.resolver.selection_records()==initial
     w.source_history('undo');settle(w);assert w.run_path==str(source) and w.resolver.selection_records()==initial
@@ -71,7 +157,6 @@ if case=='font-apply':
     assert source.read_bytes()==original
 elif case=='stale-and-failure':
     check=ResourceApplyDialog(w,font=source);check.show();wait(lambda:check.result is not None)
-    check.acknowledge.setChecked(True)
     w.replace_text('A A A');check.accept()
     assert check.result is None and '变化' in check.summary.text()
     assert w.run_path==str(source)
@@ -84,7 +169,6 @@ elif case=='resource-change-and-picker-cancel':
     target=root/'candidate.inkfont';shutil.copyfile(source,target)
     before=document_token(w)
     check=ResourceApplyDialog(w,font=target);check.show();wait(lambda:check.result is not None)
-    check.acknowledge.setChecked(True)
     import os
     stat=target.stat();os.utime(target,ns=(stat.st_atime_ns,stat.st_mtime_ns+10000000))
     check.accept()
@@ -113,18 +197,23 @@ elif case=='font-library':
     chosen=browser.selected();content=chosen.read_bytes()
     browser.change_metadata(alias='显示别名')
     assert chosen.read_bytes()==content
-    browser.archive_font();browser.show_archived.setChecked(True)
-    browser.list.setCurrentRow(next(i for i in range(3) if browser.list.item(i).data(QtCore.Qt.UserRole)==str(chosen)))
-    browser.archive_font();assert chosen.read_bytes()==content
+    from inkstruct import resource_delete
+    choose=resource_delete.delete_choice
+    resource_delete.delete_choice=lambda *_:None
+    browser.delete_font()
+    resource_delete.delete_choice=choose
+    assert chosen.read_bytes()==content and browser.show_archived.isHidden()
     before=document_token(w)
     browser.default_font();wait(lambda:browser.job is None)
     assert GlobalDefaultsStore().load()[0].run==str(chosen.resolve())
     assert document_token(w)==before
-    browser.character_search.setText('A');wait(lambda:browser.inspection_job is None and not browser.preview_timer.isActive())
-    assert '独立录制' in browser.sample_count.text()
+    browser.characters.search.setText('A')
+    wait(lambda: browser.inspection_job is None and not browser.preview_timer.isActive()
+         and browser.characters.grid.currentIndex().data() == 'A' and browser.characters.preview.ink)
+    assert '同字原录' in browser.characters.source.text()
     assert 'A' in browser.preview_text.toPlainText()
-    browser.character_preview.resize(800,120);app.processEvents()
-    image=browser.character_preview.grab().toImage()
+    browser.characters.preview.resize(800,120);app.processEvents()
+    image=browser.characters.preview.grab().toImage()
     xs=[];ys=[]
     for y in range(image.height()):
         for x in range(image.width()):
@@ -150,11 +239,19 @@ elif case=='template-library':
     assert any('库内' in picker.list.item(i).text() for i in range(picker.list.count()))
     picker.list.setCurrentRow(2);assert picker.template==template
     picker.reject()
-    library.archive();assert library.list.count()==1 and library.selected()['builtin']
-    library.archived.setChecked(True);assert library.list.count()==2
-    library.list.setCurrentRow(1)
-    library.archive();library.archived.setChecked(False)
-    assert library.list.count()==2
+    from inkstruct import resource_delete
+    choose,delete=resource_delete.delete_choice,resource_delete.delete_resource
+    entry=library.store.entries()[0]
+    managed=library.store.path(entry['id'])
+    recycled=root/'recycled-template.json'
+    resource_delete.delete_choice=lambda *_:'trash'
+    resource_delete.delete_resource=lambda path, _, choice: path.rename(recycled)
+    library.delete_template()
+    resource_delete.delete_choice,resource_delete.delete_resource=choose,delete
+    assert library.list.count()==1 and library.selected()['builtin'] and recycled.is_file()
+    recycled.rename(managed)
+    library.refresh()
+    assert library.list.count()==2 and library.store.read(library.store.entries()[0])==template
     assert w.source_session.source==raw and w.resolver.selection_records()==initial
     library.close()
 elif case=='template-apply':
@@ -165,7 +262,7 @@ elif case=='template-apply':
     check=TemplateApplyDialog(w,t);check.show();wait(lambda:check.result is not None)
     assert any(d.code=='template-field-required' for d in check.result['snapshot'].diagnostics)
     assert w.flow.template==original_template
-    check.acknowledge.setChecked(True);check.accept();settle(w)
+    check.accept();settle(w)
     assert w.flow.template==t and w.source_session.source==raw and w.resolver.selection_records()==initial
     w.source_history('undo');settle(w);assert w.flow.template==original_template
     assert w.resolver.selection_records()==initial
@@ -214,7 +311,7 @@ elif case=='template-revision':
     assert w.flow.template==first
     check.reject();assert w.flow.template==first
     check=TemplateApplyDialog(w,second);check.show();wait(lambda:check.result is not None)
-    check.acknowledge.setChecked(True);check.accept();settle(w)
+    check.accept();settle(w)
     assert w.flow.template==second and ':::field obsolete' in w.source_session.source
     assert any(d.code=='template-field-unknown' for d in w.snapshot.diagnostics)
     w.source_history('undo');settle(w);assert w.flow.template==first
@@ -260,7 +357,7 @@ elif case=='font-release':
     check=ResourceApplyDialog(w,font=prior,exact_identity=identity);check.show();wait(lambda:check.result is not None)
     assert all(check.result['resolver'].selections[key]==value for key,value in old_choices.items())
     assert not any(d.code=='asset-missing' for d in check.result['snapshot'].diagnostics)
-    check.acknowledge.setChecked(True);check.accept();settle(w);assert w.run_path==str(prior)
+    check.accept();settle(w);assert w.run_path==str(prior)
     w.source_history('undo');settle(w);assert not w.run_path
     prior.rename(root/'moved.inkfont')
     assert find_font_release(library,identity) is None
@@ -269,7 +366,7 @@ elif case=='font-release':
     assert any(check.issues.topLevelItem(i).text(0)=='重新选样' for i in range(check.issues.topLevelItemCount()))
     check.reject();assert not w.run_path and w.resolver.font_identity==identity
     check=ResourceApplyDialog(w,font=newer);check.show();wait(lambda:check.result is not None)
-    check.acknowledge.setChecked(True);check.accept();settle(w)
+    check.accept();settle(w)
     assert w.run_path==str(newer)
     new_doc=root/'new-font.inkdoc';save_package(new_doc,w.source_session,w.resolver,w.page,w.style,flow=w.flow)
     assert load_package(new_doc).resolver.font_identity==release_identity(FontPackage(newer).identity)
@@ -290,7 +387,7 @@ elif case=='template-workflow':
     wait(lambda:not library.preview_jobs and not library.metadata_jobs)
     assert library.preview.renderer().defaultSize().height()>1800
     assert library.height()==460
-    assert not library.default_button.isVisible()
+    assert library.default_button in library.more_button.menu().actions() and not library.more_button.menu().isVisible()
     for button in (library.use_button,library.edit_button,library.more_button):
         assert button.isVisible() and library.rect().contains(button.mapTo(library,button.rect().center()))
     library.search.setText('零匹配')
@@ -410,7 +507,7 @@ w.dirty=False;w.close();app.processEvents()
 import pytest
 
 
-@pytest.mark.parametrize('case', ['font-apply', 'stale-and-failure', 'resource-change-and-picker-cancel', 'font-library', 'template-library', 'template-apply', 'template-revision', 'font-release', 'template-workflow'])
+@pytest.mark.parametrize('case', ['toolbar-selections', 'font-apply', 'stale-and-failure', 'resource-change-and-picker-cancel', 'font-library', 'template-library', 'template-apply', 'template-revision', 'font-release', 'template-workflow'])
 def test_resource_management_preserves_document(tmp_path, case):
     result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', PROGRAM, str(tmp_path), case],
                             env={**os.environ, 'QT_QPA_PLATFORM': 'offscreen', 'PYTHONUTF8': '1',

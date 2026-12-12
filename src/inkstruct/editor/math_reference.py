@@ -1,8 +1,8 @@
-"""Latin Modern Math glyphs for settings previews, with no system-font fallback."""
+"""Bundled Latin Modern Math for formula reference and symbol selection."""
 
 from importlib.resources import files
 from struct import unpack_from
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 from PySide6 import QtCore, QtGui
 
@@ -19,11 +19,33 @@ ITALIC = {
 }
 
 
+def _font_data():
+    with files(__package__).joinpath("resources", FONT_RESOURCE).open("rb") as stream:
+        with ZipFile(stream) as archive:
+            return archive.read(FONT_MEMBER)
+
+
+def specimen_families():
+    """Register UI fonts per process, independently of system-installed fonts."""
+    app = QtGui.QGuiApplication.instance()
+    families = app.property("inkstructSpecimenFamilies")
+    if families is None:
+        families = []
+        fallback = files(__package__).joinpath("resources", "STIXTwoMath-Regular.ttf")
+        for read_font in (_font_data, fallback.read_bytes):
+            try:
+                ident = QtGui.QFontDatabase.addApplicationFontFromData(read_font())
+            except (OSError, BadZipFile, KeyError):
+                continue
+            if ident >= 0:
+                families.extend(QtGui.QFontDatabase.applicationFontFamilies(ident))
+        app.setProperty("inkstructSpecimenFamilies", families)
+    return families
+
+
 class MathReferenceFont:
     def __init__(self):
-        with files(__package__).joinpath("resources", FONT_RESOURCE).open("rb") as stream:
-            with ZipFile(stream) as archive:
-                data = archive.read(FONT_MEMBER)
+        data = _font_data()
         self.font = QtGui.QRawFont()
         self.font.loadFromData(QtCore.QByteArray(data), 1000, QtGui.QFont.PreferNoHinting)
         if not self.font.isValid() or self.font.familyName() != "Latin Modern Math":

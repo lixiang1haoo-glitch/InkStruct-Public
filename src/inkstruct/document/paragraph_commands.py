@@ -23,6 +23,8 @@ class SourceBlock:
     span: SourceSpan
     alignment: AlignmentBlock | None
     field_id: str | None = None
+    field_content: SourceSpan | None = None
+    scope: SourceSpan | None = None
 
 
 @dataclass(frozen=True)
@@ -46,20 +48,33 @@ def source_blocks(source, *, fields=False):
     lines.append(len(view.text))
     blocks = []
     alignment, depth = None, 0
+    scope = None
     for token in tokens:
-        if token.level or token.map is None or token.nesting < 0:
+        if token.type == "named_field_close" and token.level == 0 and scope is not None:
+            alignment, depth = outer_alignment, outer_depth
+            scope = None
+            continue
+        if token.level != (1 if scope is not None else 0) or token.map is None or token.nesting < 0:
             continue
         first, last = (lines[index] for index in token.map)
         if first == last:
             continue
         span = view.covering_span(first, last)
+        if token.type == "named_field_open":
+            inside_start, inside_end = lines[token.map[0] + 1], lines[token.map[1] - 1]
+            scope = (view.covering_span(inside_start, inside_end) if inside_start < inside_end
+                     else SourceSpan(span.end, span.end))
+            blocks.append(SourceBlock(token.type, span, alignment, token.attrGet("field_id"), scope))
+            outer_alignment, outer_depth = alignment, depth
+            alignment, depth = None, 0
+            continue
         if token.type == "paragraph_align_start":
             if depth:
                 alignment.invalid = True
             else:
                 alignment = AlignmentBlock(token.attrGet("mode") or "", span)
             depth += 1
-        blocks.append(SourceBlock(token.type, span, alignment, token.attrGet("field_id")))
+        blocks.append(SourceBlock(token.type, span, alignment, scope=scope))
         if token.type == "paragraph_align_end" and depth:
             depth -= 1
             if depth == 0:
@@ -69,7 +84,10 @@ def source_blocks(source, *, fields=False):
 
 
 def paragraph_selection(source, blocks, first, last):
-    picked = [block for block in blocks if (
+    scope = next((block.field_content for block in blocks
+                  if block.field_content and block.field_content.start <= first < block.field_content.end
+                  and last <= block.field_content.end), None)
+    picked = [block for block in blocks if block.scope == scope and (
         (block.span.start <= first < block.span.end or first == block.span.end == len(source)) if first == last
         else first < block.span.end and last > block.span.start
     )]
@@ -77,7 +95,7 @@ def paragraph_selection(source, blocks, first, last):
     if not paragraphs or any(
         block.kind not in {"paragraph_open", "paragraph_align_start", "paragraph_align_end"} for block in picked
     ):
-        raise ValueError("将光标放在普通正文内，或选中要对齐的段落。")
+        raise ValueError("将光标放在正文或字段段落内，或选中同一字段内的段落。")
     active = paragraphs[0].alignment
     if any(block.alignment is not active for block in picked):
         raise ValueError("选区跨越不同对齐区块，请分别应用。")

@@ -5,6 +5,7 @@ from ..plotter.adapters import can_export_with_image_omission, reference_image_e
 from ..plotter.options import prepare_export
 from ..renderers.pages import png_dimensions
 from ..scene.schema import Page
+from .problem_details import group_issues, issue_line
 
 
 def selected_snapshot(snapshot, indices):
@@ -42,6 +43,7 @@ class ExportCheck:
     pages: tuple[int, ...]
     errors: tuple[str, ...]
     warnings: tuple[str, ...]
+    differences: tuple
     images: tuple
     machine: MachineOutput | None
     partial: MachineOutput | None
@@ -56,15 +58,21 @@ def _machine(snapshot, document, flow, options):
     return MachineOutput(plan, scope, pages) if pages else None
 
 
-def check_export(snapshot, document, flow, options, *, machine, png=False):
+def check_export(snapshot, document, flow, options, *, machine, png=False, differences=()):
     scoped = selected_snapshot(snapshot, options.pages)
     image_scope = reference_image_export_scope(scoped)
     images = tuple(image_scope['omitted_images']) if image_scope else ()
-    warnings = tuple(d.message for d in scoped.diagnostics if d.severity != 'error')
+    selected = set(options.pages)
+    differences = tuple(d for d in differences if selected.intersection(d.page_indices))
     missing = {i.span for p in scoped.pages for i in p.images if i.png_base64 is None}
     can_omit = machine and can_export_with_image_omission(scoped)
-    errors = tuple(d.message for d in scoped.diagnostics if d.severity == 'error' and not (
+    # The machine dialog lists each omitted bitmap with its page; visual
+    # formats include the bitmap and therefore have no omission to report.
+    diagnostics = tuple(d for d in scoped.diagnostics if d.code != 'image-reference-only' and not (
         can_omit and d.code in {'image-resource-missing', 'image-import-missing'} and d.span in missing))
+    groups = group_issues((*diagnostics, *differences), document.source if document is not None else "")
+    warnings = tuple(issue_line(g) for g in groups if g.severity == 'warning')
+    errors = tuple(issue_line(g) for g in groups if g.severity == 'error')
     if png:
         try:
             png_dimensions(scoped.page_profile, 144)
@@ -87,4 +95,4 @@ def check_export(snapshot, document, flow, options, *, machine, png=False):
     elif machine and errors and partial is None and not any(
             p.paint_ops for p in scoped.pages):
         errors = ('所选页没有可写笔迹', *errors)
-    return ExportCheck(scoped, options.pages, errors, warnings, images, normal, partial)
+    return ExportCheck(scoped, options.pages, errors, warnings, differences, images, normal, partial)

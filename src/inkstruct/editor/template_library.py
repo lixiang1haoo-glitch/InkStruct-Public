@@ -12,9 +12,10 @@ from ..global_defaults import GlobalDefaultsStore
 from ..settings_pages import section
 from ..resource_catalog import TemplateStore, workspace_for
 from ..ui_behavior import open_containing_folder
-from .template_manager import catalog_paths, description, perform_template_action
+from .template_manager import (
+    catalog_paths, description, managed_label, perform_template_action, template_list, template_search,
+)
 from .template_viewport import FitSvgPreview
-from .wrapping import WrappingLayout
 
 
 def preview_layouts(template):
@@ -50,7 +51,10 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.preview_epoch = 0
         self.preview_jobs = {}
         col = QtWidgets.QVBoxLayout(self)
+        col.setContentsMargins(16, 12, 16, 12)
+        col.setSpacing(12)
         heading = QtWidgets.QHBoxLayout()
+        heading.setSpacing(8)
         title = QtWidgets.QLabel('我的模板')
         title.setProperty('inkRole', 'title')
         heading.addWidget(title)
@@ -66,9 +70,8 @@ class TemplateLibrary(QtWidgets.QWidget):
         rail = QtWidgets.QWidget()
         left = QtWidgets.QVBoxLayout(rail)
         left.setContentsMargins(0, 0, 0, 0)
-        self.search = QtWidgets.QLineEdit()
-        self.search.setPlaceholderText('搜索名称、纸张或来源文件')
-        self.search.setAccessibleName('搜索模板')
+        left.setSpacing(8)
+        self.search = template_search('搜索名称、纸张或来源文件')
         left.addWidget(self.search)
         filter_fields = QtWidgets.QWidget()
         filters = QtWidgets.QVBoxLayout(filter_fields)
@@ -79,12 +82,12 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.recent = QtWidgets.QCheckBox('显示待入库的最近文件')
         self.history = QtWidgets.QCheckBox('显示历史修订')
         self.archived = QtWidgets.QCheckBox('显示已移出模板')
-        for field in (self.kind, self.recent, self.history, self.archived):
+        self.archived.hide()
+        for field in (self.kind, self.recent, self.history):
             filters.addWidget(field)
         self.filters_toggle = section(left, '筛选', filter_fields)
-        self.list = QtWidgets.QListWidget()
+        self.list = template_list('模板列表')
         self.list.setObjectName('template_library_list')
-        self.list.setAccessibleName('模板列表')
         self.list.setIconSize(QtCore.QSize(42, 56))
         self.list.setMinimumWidth(120)
         left.addWidget(self.list, 1)
@@ -95,32 +98,35 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.detail_scroll.setWidgetResizable(True)
         detail = QtWidgets.QWidget()
         right = QtWidgets.QVBoxLayout(detail)
-        right.setContentsMargins(12, 4, 6, 8)
-        title_row = QtWidgets.QHBoxLayout()
+        right.setContentsMargins(16, 4, 8, 8)
+        right.setSpacing(8)
         self.summary = QtWidgets.QLabel()
-        self.summary.setProperty('inkRole', 'sectionTitle')
+        self.summary.setProperty('inkRole', 'panelTitle')
         self.summary.setTextFormat(QtCore.Qt.PlainText)
         self.summary.setWordWrap(True)
-        title_row.addWidget(self.summary, 1)
-        self.use_button = QtWidgets.QPushButton('用于当前文档…')
+        right.addWidget(self.summary)
+        self.use_button = QtWidgets.QPushButton('用于当前文档')
         self.use_button.setProperty('inkRole', 'primary')
         self.use_button.clicked.connect(self.use)
         self.edit_button = QtWidgets.QPushButton('编辑模板…')
         self.edit_button.clicked.connect(self.edit)
-        title_row.addWidget(self.use_button)
-        title_row.addWidget(self.edit_button)
-        right.addLayout(title_row)
         self.page_meta = QtWidgets.QLabel()
+        self.page_meta.setProperty('inkRole', 'hint')
         self.page_meta.setWordWrap(True)
         self.page_meta.setTextFormat(QtCore.Qt.PlainText)
         right.addWidget(self.page_meta)
+        self.clear_filters_button = QtWidgets.QPushButton('清除筛选')
+        self.clear_filters_button.clicked.connect(self.clear_filters)
+        right.addWidget(self.clear_filters_button, 0, QtCore.Qt.AlignLeft)
         self.add_recent = QtWidgets.QPushButton('将此文件加入模板库')
         self.add_recent.clicked.connect(self.add_selected)
         right.addWidget(self.add_recent, 0, QtCore.Qt.AlignLeft)
         self.preview_heading = QtWidgets.QWidget()
         preview_row = QtWidgets.QHBoxLayout(self.preview_heading)
         preview_row.setContentsMargins(0, 0, 0, 0)
-        preview_row.addWidget(QtWidgets.QLabel('版式预览'))
+        preview_title = QtWidgets.QLabel('版式预览')
+        preview_title.setProperty('inkRole', 'sectionTitle')
+        preview_row.addWidget(preview_title)
         self.layouts = QtWidgets.QComboBox()
         self.layouts.setAccessibleName('预览版式')
         self.layouts.setMinimumContentsLength(14)
@@ -151,29 +157,31 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.info.setMinimumHeight(112)
         self.info.setMaximumHeight(164)
         self.info_toggle = section(right, '版式与资源详情', self.info)
-        more = QtWidgets.QWidget()
-        actions = WrappingLayout(more)
-        def action(label, callback):
-            button = QtWidgets.QPushButton(label)
-            button.clicked.connect(callback)
-            actions.addWidget(button)
-            return button
-        self.default_button = action('设为新文档默认', self.set_default)
-        self.folder_action = action('打开模板所在文件夹', self.open_template_folder)
-        self.export_button = action('导出 JSON…', self.export)
-        self.copy_button = action('另存为新模板…', self.copy_template)
-        self.managed_actions = (
-            action('导入为所选模板的新修订…', self.load_revision),
-            action('修改库内显示名称…', self.rename),
-            action('移出模板库 / 恢复', self.archive),
-        )
-        action('从其他位置导入模板…', self.load)
-        self.migrate_action = action('迁移旧版式为新模板…', self.migrate)
-        self.more_button = section(right, '更多操作', more)
+        from ..resource_commands import ResourceCommandBar, bind_resource_menu
+
+        commands = ResourceCommandBar('模板库操作')
+        commands.add_widget(self.use_button)
+        commands.add_widget(self.edit_button)
+        rename = commands.add_icon('重命名模板…', 'rename', self.rename, view=self.list, shortcut='F2')
+        delete = commands.add_icon('删除模板…', 'remove', self.delete_template, view=self.list, shortcut='Delete')
+        self.default_button = commands.menu_action('设为新文档默认', self.set_default)
+        self.folder_action = commands.menu_action('打开模板所在文件夹', self.open_template_folder)
+        self.export_button = commands.menu_action('导出 JSON…', self.export)
+        self.copy_button = commands.menu_action('另存为新模板…', self.copy_template)
+        revision = commands.menu_action('导入为所选模板的新修订…', self.load_revision)
+        self.managed_actions = (revision, rename, delete)
+        self.migrate_action = commands.menu_action('迁移旧版式为新模板…', self.migrate)
+        self.more_button = commands.add_more()
+        commands.add_stretch()
+        col.addWidget(commands)
+        bind_resource_menu(self.list, rename, delete, self.default_button, self.export_button,
+                           self.copy_button, revision, self.migrate_action, self.folder_action)
         self.error = QtWidgets.QLabel()
         self.error.setWordWrap(True)
         self.error.setTextFormat(QtCore.Qt.PlainText)
         right.addWidget(self.error)
+        self.empty_space = QtWidgets.QWidget()
+        right.addWidget(self.empty_space, 1)
         self.detail_scroll.setWidget(detail)
         split.addWidget(self.detail_scroll)
         split.setSizes([270, 820])
@@ -183,7 +191,6 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.kind.currentIndexChanged.connect(self.filter)
         self.recent.toggled.connect(self.refresh)
         self.history.toggled.connect(self.refresh)
-        self.archived.toggled.connect(self.refresh)
         self.list.currentItemChanged.connect(self.describe)
         self.list.itemDoubleClicked.connect(lambda *_: self.show_details())
         self.layouts.currentIndexChanged.connect(self.show_layout)
@@ -237,8 +244,7 @@ class TemplateLibrary(QtWidgets.QWidget):
                     continue
                 if not entry['archived'] and entry['id'] in superseded and not self.history.isChecked():
                     continue
-                revision = entry.get('revision', {}).get('number', 1)
-                item = QtWidgets.QListWidgetItem(f'{entry["name"]} · 修订 {revision}' + (' · 已移出' if entry['archived'] else ''))
+                item = QtWidgets.QListWidgetItem(managed_label(entry) + (' · 已移出' if entry['archived'] else ''))
                 item.setData(QtCore.Qt.UserRole, {'managed': entry, 'path': str(self.store.path(entry['id']))})
                 self.list.addItem(item)
             if self.recent.isChecked():
@@ -343,8 +349,18 @@ class TemplateLibrary(QtWidgets.QWidget):
         if epoch == self.metadata_epoch:
             self.error.setText('缩略图未完成：'+error)
 
+    def clear_filters(self):
+        with QtCore.QSignalBlocker(self.search), QtCore.QSignalBlocker(self.kind):
+            self.search.clear()
+            self.kind.setCurrentIndex(0)
+        self.filter()
+        self.search.setFocus()
+
     def filter(self, *_):
-        needle = self.search.text().casefold()
+        needle = self.search.text().strip().casefold()
+        kind = self.kind.currentText()
+        self.filters_toggle.setText('筛选' if not self.kind.currentIndex() else '筛选 · ' + kind)
+        wanted = '旧版模板' if kind == '旧版兼容' else kind
         for i in range(self.list.count()):
             item = self.list.item(i)
             data = item.data(QtCore.Qt.UserRole)
@@ -353,13 +369,17 @@ class TemplateLibrary(QtWidgets.QWidget):
                 hay += ' ' + data['managed']['source']
             if data['path'] in self.thumbnail_cache:
                 hay += ' ' + self.thumbnail_cache[data['path']][2]
-            wanted = self.kind.currentText()
-            if wanted == '旧版兼容':
-                wanted = '旧版模板'
             item.setHidden(needle not in hay.casefold() or (wanted != '全部类型' and wanted not in hay))
         if self.selected() is None:
             row = next((i for i in range(self.list.count()) if not self.list.item(i).isHidden()), -1)
             self.list.setCurrentRow(row)
+            if row < 0 and self.list.count():
+                self.show_filter_reason()
+
+    def show_filter_reason(self):
+        query = self.search.text().strip()
+        self.page_meta.setText(f'在「{self.kind.currentText()}」中找不到“{query}”。' if query else
+                               f'当前列表中没有「{self.kind.currentText()}」。')
 
     def read_selected(self):
         data = self.selected()
@@ -420,7 +440,9 @@ class TemplateLibrary(QtWidgets.QWidget):
                                  '还没有模板 · 可在右上角新建或导入' if not self.list.count() else
                                  '没有匹配的模板')
             self.info.setPlainText(str(data['path']) if data else '')
-            self.error.setText('' if data else str(error))
+            self.error.setText('' if data or self.list.count() else str(error))
+            if not data and self.list.count():
+                self.show_filter_reason()
             self.show_preview_status('模板读取失败\n' + str(error) if data else
                                      '没有匹配的模板' if self.list.count() else '没有可预览的页面版式')
         has_layout = self.template is not None
@@ -429,13 +451,10 @@ class TemplateLibrary(QtWidgets.QWidget):
         self.layout_name.setVisible(has_layout and self.layouts.count() == 1)
         self.layouts.setVisible(has_layout and self.layouts.count() > 1)
         self.preview_stack.setVisible(bool(data))
+        self.clear_filters_button.setVisible(not data and bool(self.list.count()))
+        self.empty_space.setVisible(not data)
         self.info_toggle.setVisible(bool(data))
         self.info.setVisible(bool(data) and self.info_toggle.isChecked())
-        self.more_button.setVisible(bool(data))
-        if not data:
-            self.more_button.setChecked(False)
-        for button in (self.use_button, self.edit_button):
-            button.setVisible(bool(data))
         allowed = self.template is not None and not (data and data['managed'] and data['managed']['archived'])
         for button in (self.use_button, self.edit_button, self.default_button):
             button.setEnabled(allowed)
@@ -447,7 +466,7 @@ class TemplateLibrary(QtWidgets.QWidget):
             button.setEnabled(has_layout)
         for action in self.managed_actions:
             action.setEnabled(bool(data and data['managed']))
-        self.managed_actions[0].setEnabled(has_layout and bool(data['managed']))
+        self.managed_actions[0].setEnabled(has_layout and bool(data and data['managed']))
         self.migrate_action.setEnabled(self.template is not None and not isinstance(self.template, FlowTemplate))
 
     def show_layout(self, *_):
@@ -598,13 +617,10 @@ class TemplateLibrary(QtWidgets.QWidget):
         QtWidgets.QMessageBox.information(self, '模板详情', self.summary.text() + '\n' + self.page_meta.text() + '\n\n' + self.info.toPlainText())
 
     def use(self):
-        from .resource_apply import TemplateApplyDialog
+        from .resource_apply import apply_document_resource
         if self.template:
-            dialog = TemplateApplyDialog(self.editor, self.template, self)
-            result = dialog.exec()
-            dialog.deleteLater()
-            if result == QtWidgets.QDialog.DialogCode.Accepted:
-                self.applied_to_document.emit()
+            apply_document_resource(self.editor, template=self.template, parent=self,
+                                    applied=self.applied_to_document.emit)
 
     def set_default(self):
         def action():
@@ -630,13 +646,28 @@ class TemplateLibrary(QtWidgets.QWidget):
     def rename(self):
         data = self.selected()
         if data and data['managed']:
-            name, ok = QtWidgets.QInputDialog.getText(self, '修改库内显示名称', '不改变模板文件、字段身份或旧文档', text=data['managed']['name'])
-            if ok:
-                self.guard(lambda: self.store.update(data['managed']['id'], name=name.strip()))
-                self.refresh()
+            self.guard(lambda: self.request_template_rename(data['managed'], self))
 
-    def archive(self):
+    def request_template_rename(self, entry, parent):
+        name, ok = QtWidgets.QInputDialog.getText(parent, '重命名模板', '库内显示名称', text=entry['name'])
+        name = name.strip()
+        if not ok or not name or name == entry['name']:
+            return None
+        try:
+            self.store.update(entry['id'], name=name)
+        except StopIteration as error:
+            raise ValueError('模板已不在库中，请刷新后再试') from error
+        self.refresh()
+        return name
+
+    def delete_template(self):
         data = self.selected()
-        if data and data['managed']:
-            self.guard(lambda: self.store.update(data['managed']['id'], archived=not data['managed']['archived']))
+        if not data or not data["managed"]:
+            return
+        from ..resource_delete import delete_choice
+
+        entry = data["managed"]
+        choice = delete_choice(self, entry["name"], "删除模板库里的副本。外部原稿和已保存文档中的模板保持可用。")
+        if choice:
+            self.guard(lambda: self.store.delete(entry["id"], choice))
             self.refresh()

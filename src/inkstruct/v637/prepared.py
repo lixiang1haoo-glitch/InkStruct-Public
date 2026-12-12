@@ -176,11 +176,17 @@ def prepare_core(repo, profile, check=lambda: None):
         check()
         with gzip.open(profile["path"], "rt", encoding="utf8") as file:
             archive = json.load(file)
-        engine = V2Engine(
-            V2Repository(repo, repo.path.with_name("generation-v2.sqlite3")),
-            archive,
-            collect_index=True,
-        )
+        from ..generation_workflow import structure_v2_path
+
+        method = profile["method"]
+        database = structure_v2_path(repo.path, method)
+        if method.startswith("v638"):
+            from ..v638.roles import RoleAssembler, RoleRepository
+
+            engine = RoleAssembler(RoleRepository(repo, database), archive, collect_index=True)
+            engine.save_role_index(folder)
+        else:
+            engine = V2Engine(V2Repository(repo, database), archive, collect_index=True)
         check()
         save_core(folder, archive, engine)
 
@@ -194,7 +200,9 @@ def prepare_outline(repo, profile, core, chars, replay, limit, check):
     from .v2_engine import V2Repository
     from .reviewed_outline import OutlineRepair
 
-    database = repo.path.with_name("generation-v2.sqlite3")
+    from ..generation_workflow import structure_v2_path
+
+    database = structure_v2_path(repo.path, profile["method"])
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         targets = {
             c for (c,) in db.execute("SELECT DISTINCT character FROM reviewed_outline_roles")

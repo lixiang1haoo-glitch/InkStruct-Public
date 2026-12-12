@@ -4,7 +4,14 @@ import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..studio_tokens import HEIGHT, WIDTH
+
+
 def organize_workspace(w):
+    from .studio_workspace import LineNumbers, StudioWorkspace, heading
+    from .studio_document import DocumentPanel
+    from .source_links import install_source_links
+
     old = w.takeCentralWidget()
     buttons = {b.text(): b for b in old.findChildren(QtWidgets.QPushButton)}
     root = QtWidgets.QWidget()
@@ -26,7 +33,8 @@ def organize_workspace(w):
     def tool(title, callback=None):
         button = QtWidgets.QToolButton()
         button.setText(title)
-        button.setMinimumHeight(32)
+        button.setProperty("inkRole", "compact")
+        button.setMinimumHeight(HEIGHT["control"])
         if callback:
             button.clicked.connect(lambda checked=False: callback())
         toolbar.addWidget(button)
@@ -73,7 +81,6 @@ def organize_workspace(w):
         action(edit_menu, title, lambda m=method: edit(m), shortcut)
     action(edit_menu, "聚焦输入框", lambda: w.workspace_views.focus_source(), "Ctrl+1")
     view_menu = w.menuBar().addMenu("视图")
-    toolbar.addStretch()
 
     # Keep backing controls owned but hidden. The unified dialog edits a draft,
     # while existing load/save paths continue using these authoritative controls.
@@ -98,42 +105,35 @@ def organize_workspace(w):
         QtCore.Qt.DockWidgetArea.LeftDockWidgetArea | QtCore.Qt.DockWidgetArea.RightDockWidgetArea
     )
     tabs = QtWidgets.QTabWidget()
-    tabs.setMinimumWidth(300)
+    tabs.setMinimumWidth(WIDTH["inspectorMin"])
     dock.setWidget(tabs)
     w.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, dock)
     w.problems_dock = dock
 
-    def tab(title):
-        content = QtWidgets.QWidget()
-        column = QtWidgets.QVBoxLayout(content)
-        column.setSpacing(12)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        scroll.setWidget(content)
-        tabs.addTab(scroll, title)
-        return column
-
-    diagnostics = tab("问题")
     from .problems import ProblemsPanel
     w.problems_panel = ProblemsPanel(w)
-    diagnostics.addWidget(w.problems_panel,1)
+    tabs.addTab(w.problems_panel, "问题")
     w.diagnostic_picker.setParent(storage)
-    navigation = tab('正文定位')
-    navigation.addWidget(w.block_picker)
-    navigation.addStretch()
+    tabs.addTab(w.block_picker, "大纲")
 
     def reveal(index):
         tabs.setCurrentIndex(index)
         dock.show()
         dock.raise_()
+        if tabs.currentWidget() is w.block_picker:
+            w.block_picker.setFocus(QtCore.Qt.FocusReason.ShortcutFocusReason)
 
     from ..settings_dialog import gear_button, open_settings
     w.settings_button = gear_button(w, lambda: open_settings(w))
     w.settings_shortcut = w.settings_button.settings_shortcut
     w.menuBar().setCornerWidget(w.settings_button, QtCore.Qt.Corner.TopRightCorner)
     action(file_menu, '载入当前字库全部字', w.load_all)
+    if sys.platform == "win32":
+        from .live_document import LiveDocument
+
+        w.live_document = LiveDocument(w, tool("与 AI 协作…"))
     w.export_button = tool("导出…", w.export_document)
+    w.export_button.setMinimumHeight(HEIGHT["primary"])
     w.export_button.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
     w.export_button.setObjectName("document_export")
     w.export_button.setEnabled(False)
@@ -144,18 +144,14 @@ def organize_workspace(w):
     left = QtWidgets.QWidget()
     left_layout = QtWidgets.QVBoxLayout(left)
     left_layout.setContentsMargins(0, 0, 0, 0)
-    source_header = QtWidgets.QHBoxLayout()
-    mode_label = QtWidgets.QLabel("内容模式")
-    mode_label.setBuddy(w.mode_picker)
-    w.mode_picker.setAccessibleName("内容模式")
-    source_header.addWidget(mode_label)
-    source_header.addWidget(w.mode_picker)
-    source_header.addStretch()
-    left_layout.addLayout(source_header)
     from .source_toolbar import SourceToolbar
     w.source_toolbar = SourceToolbar(w)
     left_layout.addWidget(w.source_toolbar)
-    left_layout.addWidget(w.editor, 1)
+    source_row = QtWidgets.QHBoxLayout()
+    source_row.setSpacing(0)
+    source_row.addWidget(LineNumbers(w.editor))
+    source_row.addWidget(w.editor, 1)
+    left_layout.addLayout(source_row, 1)
     left_layout.addWidget(w.source_toolbar.context)
     w.editor.setReadOnly(False)
     w.editor.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
@@ -169,7 +165,10 @@ def organize_workspace(w):
     right_layout = QtWidgets.QVBoxLayout(right)
     right_layout.setContentsMargins(0, 0, 0, 0)
     nav = QtWidgets.QHBoxLayout()
-    nav.addWidget(QtWidgets.QLabel("页面预览"))
+    preview_label = QtWidgets.QLabel("页面预览")
+    preview_label.setProperty("inkRole", "sectionTitle")
+    heading(preview_label)
+    nav.addWidget(preview_label)
     w.page_picker.setToolTip("向上：上一页；向下：下一页。输入页码可直接跳转，滚动时页码自动更新")
     nav.addStretch()
     nav.addWidget(w.page_picker)
@@ -183,10 +182,14 @@ def organize_workspace(w):
     from .workspace_views import WorkspaceViews
     w.scroll.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
     w.workspace_views = WorkspaceViews(w, split, left, right, view_menu)
+    view_menu.addSeparator()
+    action(view_menu, "大纲", lambda: reveal(1))
 
     footer = QtWidgets.QHBoxLayout()
+    w.status.setProperty("inkRole", "hint")
     footer.addWidget(w.status, 1)
     problems = QtWidgets.QToolButton()
+    problems.setProperty("inkRole", "compact")
     problems.setText("查看问题")
     problems.setAccessibleName("查看排版问题")
     w.problems_button = problems
@@ -198,7 +201,7 @@ def organize_workspace(w):
     properties = QtWidgets.QDockWidget('元素属性', w)
     properties.setObjectName('document_element_properties_dock')
     properties.setAllowedAreas(QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
-    properties.setMinimumWidth(280)
+    properties.setMinimumWidth(WIDTH["inspectorMin"])
     w.element_inspector = ElementInspector(w)
     properties_scroll = QtWidgets.QScrollArea()
     properties_scroll.setWidgetResizable(True)
@@ -215,13 +218,15 @@ def organize_workspace(w):
     from .template_content import TemplateContentPanel
     w.template_content_panel = TemplateContentPanel(w)
     w.canvas.field_regions = w.source_toolbar.preview_fields
-    w.canvas.field_activated.connect(w.source_toolbar.open_fields)
+    w.canvas.field_activated.connect(w.source_toolbar.open_inline_field)
     w.source_toolbar.refresh()
     resources_scroll = QtWidgets.QScrollArea()
     resources_scroll.setWidgetResizable(True)
     resources_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-    resources_scroll.setWidget(w.template_content_panel)
-    w.properties_tabs.addTab(resources_scroll,"文档资源")
+    w.document_panel = DocumentPanel(w)
+    resources_scroll.setWidget(w.document_panel)
+    w.properties_tabs.addTab(resources_scroll, "文档属性")
+    w.properties_tabs.setCurrentIndex(2)
     properties.setWidget(w.properties_tabs)
     w.element_properties_dock = properties
     w.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, properties)
@@ -275,10 +280,13 @@ def organize_workspace(w):
         for sidebar in (dock, properties):
             view_menu.addAction(sidebar.toggleViewAction())
     properties.raise_()
-    w.resizeDocks([properties], [330], QtCore.Qt.Orientation.Horizontal)
+    w.resizeDocks([properties], [WIDTH["inspector"]], QtCore.Qt.Orientation.Horizontal)
     w.setCentralWidget(root)
     if sys.platform != "win32":
         dock.hide()
+    w.studio_workspace = StudioWorkspace(w, toolbar, footer, view_menu)
+    install_source_links(w)
+    w.source_links.context_changed.connect(w.studio_workspace.set_context)
     old.deleteLater()
     # Schedule after initial show so keyboard input works immediately on launch.
     QtCore.QTimer.singleShot(0, w.workspace_views.focus_current)

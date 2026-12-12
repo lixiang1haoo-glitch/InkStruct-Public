@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "permissions": [
+    "ui.contribute",
+    "plotter.plan.read",
+    "plotter.start_at.propose"
+  ],
+  "commands": [
+    {
+      "id": "resume",
+      "label": "断墨续写",
+      "placements": [
+        {
+          "surface": "plotter.controls",
+          "anchor": "plotter.start",
+          "position": "after",
+          "overflow": "more"
+        }
+      ],
+      "enabled_when": [
+        "plotter.page_ready"
+      ],
+      "open_view": "resume-dialog"
+    }
+  ],
+  "views": [
+    {
+      "id": "resume-dialog",
+      "kind": "dialog",
+      "title": "断墨续写",
+      "context": "plotter.page_task",
+      "state": {
+        "ordinal": {
+          "initial": 1
+        },
+        "follow": {
+          "initial": false
+        }
+      },
+      "root": {
+        "type": "column",
+        "id": "layout",
+        "children": [
+          {
+            "type": "plot_preview",
+            "id": "preview",
+            "cursor": "ordinal",
+            "follow": "follow",
+            "style": "stroke_progress"
+          },
+          {
+            "type": "row",
+            "id": "controls",
+            "children": [
+              {
+                "type": "step_button",
+                "id": "previous",
+                "label": "上一笔",
+                "binding": "ordinal",
+                "delta": -1,
+                "min": 1,
+                "max_ref": "context.total_strokes"
+              },
+              {
+                "type": "slider",
+                "id": "seek",
+                "binding": "ordinal",
+                "label": "选择起笔",
+                "min": 1,
+                "max_ref": "context.total_strokes"
+              },
+              {
+                "type": "step_button",
+                "id": "next",
+                "label": "下一笔",
+                "binding": "ordinal",
+                "delta": 1,
+                "min": 1,
+                "max_ref": "context.total_strokes"
+              },
+              {
+                "type": "label",
+                "id": "count",
+                "format": "第 {ordinal} / {context.total_strokes} 笔"
+              },
+              {
+                "type": "toggle_icon",
+                "id": "follow-stroke",
+                "binding": "follow",
+                "label": "追踪当前笔",
+                "icon": "crosshair"
+              }
+            ]
+          },
+          {
+            "type": "row",
+            "id": "actions",
+            "children": [
+              {
+                "type": "action",
+                "id": "cancel",
+                "label": "取消",
+                "action": "view.close",
+                "style": "secondary"
+              },
+              {
+                "type": "action",
+                "id": "submit",
+                "label": "开始续写",
+                "action": "plotter.start_at",
+                "selection_ref": "ordinal",
+                "style": "primary"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -348,7 +348,7 @@ def load_package(path: Path) -> LoadedDocument:
         template = flow.template
         if hasattr(template, "effective_layouts") and any(template.paper_origin(layout)
                                                           for layout in template.effective_layouts):
-            notice = "本文含旧版纸面标记，可在写字机面板导入本机。请另存新版文档，原文件保留。"
+            notice = "本文含旧版纸面原点，可在写字机面板导入本机。请另存新版文档，原文件保留。"
             migration_notice = "\n".join(filter(None, (migration_notice, notice)))
         return LoadedDocument(
             session,

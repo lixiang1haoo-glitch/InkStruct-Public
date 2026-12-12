@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "permissions": ["ui.contribute", "plotter.pressure.propose"],
+  "commands": [],
+  "settings_view": "pressure",
+  "views": [{
+    "id": "pressure",
+    "kind": "plotter.pressure_mapping",
+    "title": "书写压力变换",
+    "context": "plugin.settings"
+  }]
+}

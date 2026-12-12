@@ -12,7 +12,7 @@ from PySide6 import QtCore,QtWidgets
 from test_justification_han import resources
 from inkstruct.editor.mixed import MixedWindow
 from inkstruct.settings_dialog import SettingsDialog
-from inkstruct.document.han_variation import HanVariation
+from inkstruct.document.han_variation import BaselineCurve, HanVariation
 from inkstruct.global_defaults import GlobalDefaultsStore,LayoutDefaults
 app=QtWidgets.QApplication([])
 QtCore.QSettings.setDefaultFormat(QtCore.QSettings.IniFormat)
@@ -37,24 +37,26 @@ d=SettingsDialog(w,category="body");p=d.pages["body"]
 assert p.configuration()[1]["han_variation"]==w.flow.han_variation
 p.han_enabled.setChecked(True);p.han_seed.setValue(123);p.han_strength.setValue(40)
 assert p.han_seed.isEnabled() and p.han_strength.isEnabled()
+d.confirm_discard=lambda:True
 d.reject();assert w.flow==before
 
 d=SettingsDialog(w,category="body");p=d.pages["body"]
 p.han_enabled.setChecked(True);p.han_seed.setValue(123);p.han_strength.setValue(40)
 p.paragraph_align.setCurrentIndex(p.paragraph_align.findData("justify"))
-assert d.apply(to_document=True),d.error.text();d.reject();ready()
-assert w.flow.han_variation==HanVariation(enabled=True,seed=123,strength=.4)
+assert d.apply(),d.error.text();d.reject();ready()
+assert w.flow.han_variation==HanVariation(enabled=True,seed=123,strength=.4,baseline_curve=BaselineCurve())
 assert w.flow.paragraph_align=="justify"
-assert GlobalDefaultsStore().load()[0].flow.han_variation==w.flow.han_variation
+assert GlobalDefaultsStore().load()[0].flow.han_variation==before.han_variation
 
 d=SettingsDialog(w,category="body");p=d.pages["body"]
 previous=w.snapshot.pages
 p.han_strength.setValue(55)
-assert d.apply(to_document=True),d.error.text();ready()
+assert d.apply(),d.error.text();ready()
 assert w.flow.han_variation.strength==.55
+p=d.pages["body"]
 p.han_strength.setValue(40)
 assert p.configuration()[1]["han_variation"].strength==.4
-assert d.apply(to_document=True),d.error.text();ready()
+assert d.apply(),d.error.text();ready()
 assert w.snapshot.pages==previous
 d.reject()
 
@@ -62,6 +64,7 @@ d=SettingsDialog(w,category="body");p=d.pages["body"]
 p.reset_defaults();config=p.configuration()[1]
 assert not config["han_variation"].enabled and config["han_variation"].seed==0
 assert config["han_variation"].strength==HanVariation().strength and config["paragraph_align"]=="justify"
+d.confirm_discard=lambda:True
 d.reject();w.dirty=False;w.close();app.processEvents()
 """
 

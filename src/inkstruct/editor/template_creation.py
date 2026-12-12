@@ -11,6 +11,7 @@ from PySide6 import QtCore, QtGui, QtWidgets as W
 
 from ..document.flow_template import FlowTemplate, PageLayout, TextFrame
 from ..document.form_recognition import recognize
+from ..document.paper_deskew import rotated_background, suggested_rotation
 from ..document.template import Region, TemplateBackground
 from ..document.template_authoring import (
     read_image_bytes,
@@ -69,9 +70,9 @@ def load_pages(paths, stop, sources=None):
     return pages
 
 
-def fill_layout(page, width, height):
+def fill_layout(page, width, height, *, field_limit=64):
     if page.background:
-        return recognize(page.background, width, height, printed_words)
+        return recognize(page.background, width, height, printed_words, field_limit=field_limit)
     frame = TextFrame(
         "body", "正文", Region("body", width * 0.08, height * 0.08, width * 0.84, height * 0.84)
     )
@@ -82,9 +83,13 @@ class PaperWizard(W.QDialog):
     def __init__(self, parent=None, template=None):
         super().__init__(parent)
         self.setWindowTitle("自定义模板")
-        self.resize(960, 660)
+        self.sheet_size = QtCore.QSize(960, 660)
         self.sources = local_sources()
         self.imported_sources = {}
+        self.angles = {}
+        self.corrected_pages = {}
+        self.correction_choices = {}
+        self.skew_preview_id = None
         self.original = template
         self.result_template = None
         self.pages = {p.layout_id: p for p in template.layouts} if template else {}
@@ -97,18 +102,30 @@ class PaperWizard(W.QDialog):
         self.timer.timeout.connect(self.finished_task)
         self.stack = W.QStackedWidget()
         root = W.QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(12)
         root.addWidget(self.stack)
         source = W.QWidget()
-        source_box = W.QVBoxLayout(source)
-        source_box.addWidget(W.QLabel("选择底图"))
-        source_box.addStretch()
+        source_box = W.QGridLayout(source)
+        source_box.setContentsMargins(4, 4, 4, 4)
+        source_box.setAlignment(QtCore.Qt.AlignCenter)
+        source_box.setHorizontalSpacing(16)
+        source_box.setVerticalSpacing(16)
+        title = W.QLabel("选择底图")
+        title.setProperty("inkRole", "panelTitle")
+        source_box.addWidget(title, 0, 0, 1, 2)
         self.import_button = W.QPushButton("导入 PDF 或图片…")
+        self.import_button.setProperty("inkRole", "primary")
         self.blank_button = W.QPushButton("从空白纸开始")
         self.import_button.clicked.connect(self.pick)
         self.blank_button.clicked.connect(lambda: self.add_pages([blank_page()], restart=True))
-        source_box.addWidget(self.import_button)
-        source_box.addWidget(self.blank_button)
-        source_box.addStretch()
+        for row, (button, hint) in enumerate((
+            (self.import_button, "识别现有纸张上的正文区域和填写栏。"),
+            (self.blank_button, "设置纸张尺寸，手动画出正文框和字段框。"),
+        ), 1):
+            button.setAccessibleDescription(hint)
+            source_box.addWidget(button, row, 0, QtCore.Qt.AlignLeft)
+            source_box.addWidget(W.QLabel(hint), row, 1)
         self.stack.addWidget(source)
         sheet = W.QWidget()
         box = W.QVBoxLayout(sheet)
@@ -159,8 +176,28 @@ class PaperWizard(W.QDialog):
             self.groups.append(listing)
             column.addWidget(listing, 1)
         self.active = self.bank
+        preview_column = W.QVBoxLayout()
+        center.addLayout(preview_column, 1)
         self.preview = SheetPreview()
-        center.addWidget(self.preview, 1)
+        preview_column.addWidget(self.preview, 1)
+        self.skew_controls = W.QWidget()
+        skew_layout = W.QVBoxLayout(self.skew_controls)
+        skew_layout.setContentsMargins(0, 0, 0, 0)
+        self.skew_text = W.QLabel(wordWrap=True)
+        skew_layout.addWidget(self.skew_text)
+        skew_buttons = W.QHBoxLayout()
+        skew_layout.addLayout(skew_buttons)
+        self.show_skew = W.QPushButton("预览拉正")
+        self.show_skew.clicked.connect(self.toggle_correction)
+        self.use_skew = W.QPushButton("使用拉正底图")
+        self.use_skew.clicked.connect(self.use_correction)
+        self.keep_skew = W.QPushButton("按原图继续")
+        self.keep_skew.clicked.connect(self.keep_original)
+        for button in (self.show_skew, self.use_skew, self.keep_skew):
+            skew_buttons.addWidget(button)
+        skew_buttons.addStretch()
+        preview_column.addWidget(self.skew_controls)
+        self.skew_controls.hide()
         self.sequence = W.QLabel()
         self.sequence.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
         box.addWidget(self.sequence)
@@ -177,9 +214,10 @@ class PaperWizard(W.QDialog):
         cancel.clicked.connect(self.reject)
         footer.addWidget(cancel)
         self.next = W.QPushButton("应用纸张与页序" if template else "识别并编辑")
+        self.next.setProperty("inkRole", "primary")
         self.next.clicked.connect(self.prepare)
         footer.addWidget(self.next)
-        self.stack.currentChanged.connect(self.refresh)
+        self.stack.currentChanged.connect(self.change_step)
         self.standard.currentIndexChanged.connect(self.change_standard)
         for control in (self.width_mm, self.height_mm):
             control.valueChanged.connect(self.refresh)
@@ -194,7 +232,32 @@ class PaperWizard(W.QDialog):
                     self.groups[group].addItem(self.assets[key].clone())
             self.bank.setCurrentRow(0)
             self.stack.setCurrentIndex(1)
+        else:
+            self.change_step(0)
+
+    def change_step(self, index):
+        # The hidden page editor would otherwise set the size of the source chooser.
+        center = self.geometry().center()
+        sheet = self.stack.widget(1)
+        policy = W.QSizePolicy.Preferred if index else W.QSizePolicy.Ignored
+        sheet.setSizePolicy(policy, policy)
+        self.stack.layout().invalidate()
+        self.stack.updateGeometry()
+        if not index and self.isVisible():
+            self.sheet_size = self.size()
         self.refresh()
+        self.layout().activate()
+        size = self.sheet_size if index else self.sizeHint()
+        if not self.isVisible() or self.isMaximized():
+            self.resize(size)
+            return
+        screen = self.screen().availableGeometry()
+        rect = QtCore.QRect(QtCore.QPoint(), size.expandedTo(self.minimumSize()).boundedTo(screen.size()))
+        rect.moveCenter(center)
+        rect.moveLeft(max(screen.left(), min(rect.left(), screen.right() - rect.width() + 1)))
+        rect.moveTop(max(screen.top() + self.frameGeometry().height() - self.height(),
+                         min(rect.top(), screen.bottom() - rect.height() + 1)))
+        self.setGeometry(rect)
 
     def task(self, fn, done, text):
         if self.future:
@@ -235,11 +298,21 @@ class PaperWizard(W.QDialog):
         if paths:
             restart = self.stack.currentIndex() == 0
             sources = {}
-            self.task(
-                lambda: load_pages(paths, self.stop, sources),
-                lambda pages: self.add_pages(pages, restart=restart, sources=sources),
-                "正在读取底图…",
-            )
+            def load_and_check():
+                pages = load_pages(paths, self.stop, sources)
+                angles = {}
+                for page in pages:
+                    if self.stop.is_set():
+                        break
+                    if page.background and (angle := suggested_rotation(page.background)) is not None:
+                        angles[page.layout_id] = angle
+                return pages, angles
+
+            def loaded(result):
+                pages, angles = result
+                self.add_pages(pages, restart=restart, sources=sources, angles=angles)
+
+            self.task(load_and_check, loaded, "正在读取底图并检查是否倾斜…")
 
     def add_layout(self, page):
         item = W.QListWidgetItem()
@@ -257,7 +330,7 @@ class PaperWizard(W.QDialog):
         self.assets[page.layout_id] = item
         self.bank.addItem(item)
 
-    def add_pages(self, pages, restart=False, sources=None):
+    def add_pages(self, pages, restart=False, sources=None, angles=None):
         if not pages:
             return
         if (0 if restart else len(self.pages)) + len(pages) > 64:
@@ -269,6 +342,11 @@ class PaperWizard(W.QDialog):
                 widget.clear()
             self.pages.clear()
             self.imported_sources.clear()
+            self.angles.clear()
+            self.corrected_pages.clear()
+            self.correction_choices.clear()
+            self.skew_preview_id = None
+        self.angles.update(angles or {})
         first = not self.pages
         self.imported_sources.update(sources or {})
         for page in pages:
@@ -283,6 +361,9 @@ class PaperWizard(W.QDialog):
 
     def focus_list(self, listing):
         self.active = listing
+        page = self.selected()
+        if page is None or page.layout_id != self.skew_preview_id:
+            self.skew_preview_id = None
         for other in (self.bank, *self.groups):
             if other is not listing and other.selectedItems():
                 other.clearSelection()
@@ -339,7 +420,8 @@ class PaperWizard(W.QDialog):
         organizing = self.stack.currentIndex() == 1
         self.next.setVisible(organizing)
         self.back.setVisible(organizing and not self.original)
-        self.next.setEnabled(any(g.count() for g in self.groups) and not self.future)
+        self.next.setEnabled(any(g.count() for g in self.groups) and not self.future
+                             and self.skew_preview_id is None)
         for control in (self.width_mm, self.height_mm):
             control.setEnabled(self.standard.currentIndex() == 4)
         page = self.selected()
@@ -365,14 +447,76 @@ class PaperWizard(W.QDialog):
         if page and page.background:
             key = source_key(page)
             source = self.imported_sources.get(key) or self.sources.get(key)
+        self.update_correction_controls(page)
+        if page and (page.layout_id == self.skew_preview_id or self.correction_choices.get(page.layout_id)):
+            page = self.corrected_pages[page.layout_id]
+            source = None  # Use the corrected pixels even when the original is available for zoom.
         self.preview.set_page(page, paper, frame_size, source)
+
+    def update_correction_controls(self, page):
+        key = page.layout_id if page else None
+        angle = self.angles.get(key)
+        self.skew_controls.setVisible(angle is not None)
+        if angle is None:
+            return
+        applied = self.correction_choices.get(key)
+        previewing = self.skew_preview_id == key
+        if applied:
+            hint = f"此页已拉正（{abs(angle):.1f}°）。"
+        elif previewing:
+            hint = f"原图倾斜约 {abs(angle):.1f}°，当前显示拉正预览。"
+        elif applied is False:
+            hint = "此页使用原图。"
+        else:
+            hint = f"检测到此页倾斜约 {abs(angle):.1f}°。"
+        self.skew_text.setText(hint)
+        self.show_skew.setVisible(not applied)
+        self.show_skew.setText("查看原图" if previewing else "预览拉正")
+        self.use_skew.setVisible(previewing)
+        self.keep_skew.setVisible(applied is not False or previewing)
+        self.keep_skew.setText("恢复原图" if applied else "按原图继续")
+
+    def toggle_correction(self):
+        page = self.selected()
+        if page is None or page.layout_id not in self.angles:
+            return
+        key = page.layout_id
+        if self.skew_preview_id == key:
+            self.skew_preview_id = None
+        elif key in self.corrected_pages:
+            self.skew_preview_id = key
+        else:
+            def ready(background):
+                self.corrected_pages[key] = replace(page, background=background)
+                self.skew_preview_id = key
+
+            self.task(
+                lambda: rotated_background(page.background, self.angles[key]), ready,
+                "正在准备拉正预览…",
+            )
+        self.refresh()
+
+    def use_correction(self):
+        page = self.selected()
+        if page and page.layout_id in self.corrected_pages:
+            self.correction_choices[page.layout_id] = True
+            self.skew_preview_id = None
+            self.refresh()
+
+    def keep_original(self):
+        page = self.selected()
+        if page:
+            self.correction_choices[page.layout_id] = False
+            self.skew_preview_id = None
+            self.refresh()
 
     def prepare(self):
         rows = self.rows()
-        if not rows:
+        if not rows or self.skew_preview_id is not None:
             return
         size = self.width_mm.value(), self.height_mm.value()
-        pages = self.pages.copy()
+        pages = {key: self.corrected_pages[key] if self.correction_choices.get(key) else page
+                 for key, page in self.pages.items()}
         original = self.original
 
         def compute():
@@ -384,7 +528,7 @@ class PaperWizard(W.QDialog):
                 if self.stop.is_set():
                     return None
                 if key not in self.original_ids:
-                    frames, added = fill_layout(pages[key], *size)
+                    frames, added = fill_layout(pages[key], *size, field_limit=64-len(fields))
                     layouts.append(replace(pages[key], frames=frames))
                     fields.extend(added)
             values = dict(

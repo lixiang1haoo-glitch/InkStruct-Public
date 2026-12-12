@@ -1,10 +1,11 @@
 """Unified settings with separate document, defaults and application scopes."""
 
 from dataclasses import replace
+import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .document.han_variation import HanVariation
+from .document.han_variation import BaselineCurve, HanVariation
 from .document.styles import FlowStyle
 from .global_defaults import GlobalDefaultsStore
 from .settings_elements import ElementPage
@@ -21,20 +22,23 @@ from .settings_pages import (
     label,
     scroll_page,
 )
+from .studio_style import apply_studio_style
 from .theme import set_tone
+from .ui_behavior import compact_field
 
 CATEGORIES = (
     ("appearance", "应用设置", "主题", "外观 深色 浅色 跟随系统 明暗 颜色"),
     ("preview", "应用设置", "预览绘制", "CPU GPU 栅格化 缓存 显卡 加速"),
     ("position_markers", "应用设置", "位置标记", "停靠点 纸面原点 当前笔尖 样式 颜色"),
     ("resources", "应用设置", "资源", "模型 下载 样本 生成结果 字体 模板 存储空间"),
+    ("assistant", "应用设置", "AI 助手", "Agent MCP DeepSeek Harness 工作文件夹 连接配置"),
     ("about", "应用设置", "关于", "InkStruct 墨构 应用版本 GitHub 文档站 官方 QQ 群 1035966437"),
     ("capture", "采集设置", "书写显示", "书写格 参考格 比例 田字格 配置"),
     (
         "body",
         "排版默认设置",
         "正文与段落",
-        "内容模式 Markdown 字高 行高 笔宽 段距 标题 首行 列表 引用 缩进 汉字间距 英文 字母与数字间距 字距 标点 句读 间距 对齐 两端 抖动 中文 微扰 随机 种子",
+        "内容模式 Markdown 字高 行高 笔宽 段距 标题 首行 列表 引用 缩进 汉字间距 英文 字母与数字间距 字距 标点 句读 间距 对齐 两端 自然书写 曲线 基线 起伏 波浪 中文 微扰 随机 种子",
     ),
     (
         "math",
@@ -49,10 +53,23 @@ CATEGORIES = (
 
 
 class BodyPage(QtWidgets.QWidget):
-    def __init__(self, owner):
+    def __init__(self, owner, *, defaults=False):
         super().__init__()
         self.owner = owner
+        self.defaults = defaults
+        self.setProperty("studioRole", "groupedSettings")
         column = QtWidgets.QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 8, 0)
+        column.setSpacing(12)
+
+        def section(title, fields):
+            group = QtWidgets.QGroupBox(title)
+            layout = QtWidgets.QVBoxLayout(group)
+            layout.setContentsMargins(12, 12, 12, 12)
+            layout.addWidget(fields)
+            column.addWidget(group)
+            return group
+
         form = QtWidgets.QFormLayout()
         self.mode = QtWidgets.QComboBox()
         self.mode.addItem("Markdown 混排", "markdown")
@@ -68,6 +85,7 @@ class BodyPage(QtWidgets.QWidget):
         self.paragraph_align.setToolTip("自动折行时，将余量分摊到汉字间隙、词间空格及公式边界；段尾与手动换行不拉伸，英文单词及公式内部不拆开。")
         variation = owner.flow.han_variation
         self.original_variation = variation
+        self.curve = variation.baseline_curve
         self.upgrade_variation = False
         natural = QtWidgets.QGroupBox("自然书写（中文 · 实验性）")
         natural_form = QtWidgets.QFormLayout(natural)
@@ -75,6 +93,10 @@ class BodyPage(QtWidgets.QWidget):
         self.han_enabled.setObjectName("han_variation_enabled")
         self.han_enabled.setChecked(variation.enabled)
         natural_form.addRow(self.han_enabled)
+        self.curve_button = compact_field(QtWidgets.QPushButton())
+        self.curve_button.setAccessibleName("调整书写曲线")
+        self.curve_button.clicked.connect(self.edit_curve)
+        natural_form.addRow("书写曲线", self.curve_button)
         self.variation_controls = {}
         for name, title in (("strength", "笔画与倾斜变化"), ("size_strength", "字形大小变化"),
                             ("spacing_strength", "字距变化"), ("baseline_strength", "基线上下变化")):
@@ -106,7 +128,6 @@ class BodyPage(QtWidgets.QWidget):
             self.upgrade_natural = QtWidgets.QPushButton("使用新版自然书写")
             self.upgrade_natural.clicked.connect(self.choose_natural_version)
             natural_form.addRow(self.upgrade_natural)
-        column.addLayout(form)
         self.style = ProfileForm(
             owner.style,
             [
@@ -118,8 +139,11 @@ class BodyPage(QtWidgets.QWidget):
                 ]
             ],
         )
-        column.addWidget(label("正文"))
-        column.addWidget(self.style)
+        body = section("正文样式", self.style)
+        body.layout().insertLayout(0, form)
+        self.paper_info = label("")
+        self.paper_info.setProperty("inkRole", "hint")
+        body.layout().insertWidget(1, self.paper_info)
         self.flow = ProfileForm(
             owner.flow,
             [
@@ -139,17 +163,13 @@ class BodyPage(QtWidgets.QWidget):
             ],
         )
         self.flow.layout().insertRow(1, "正文对齐", self.paragraph_align)
-        paragraph_title = label("段落")
-        column.addWidget(paragraph_title)
-        column.addWidget(self.flow)
-        self.body_margin_title = label("自由正文框边距")
+        paragraph = section("段落", self.flow)
         self.body_margin_form = ProfileForm(owner.flow, [
             ("body_margin_" + side + "_mm", title, -2000, 2000, " mm")
             for side, title in (("top", "上边距"), ("bottom", "下边距"), ("left", "左边距"), ("right", "右边距"))
         ])
         self.body_margin_form.setToolTip("正数向框内收，负数向框外扩。")
-        column.addWidget(self.body_margin_title)
-        column.addWidget(self.body_margin_form)
+        margins = section("自由正文框边距", self.body_margin_form)
         self.cell_group = QtWidgets.QGroupBox("格子正文")
         cell_form = QtWidgets.QFormLayout(self.cell_group)
         self.cell_indents = {}
@@ -181,17 +201,20 @@ class BodyPage(QtWidgets.QWidget):
             heading_form.addRow(f"H{i} 标题字号", control)
             self.headings.append(control)
             self.initial_headings.append(control.value())
-        heading_title = label("标题")
-        column.addWidget(heading_title)
-        column.addWidget(self.heading_group)
+        headings = section("标题", self.heading_group)
         column.addWidget(natural)
 
         column.addStretch()
         compact_form_parameters(self)
-        align_form_labels(form, self.style.layout(), self.flow.layout(), self.body_margin_form.layout(), heading_form)
-
-        self.paper_info = label("")
-        column.insertWidget(1, self.paper_info)
+        forms = (form, self.style.layout(), self.flow.layout(), self.body_margin_form.layout(),
+                 cell_form, heading_form, natural_form)
+        align_form_labels(*forms)
+        for fields in forms:
+            fields.setHorizontalSpacing(16)
+            fields.setVerticalSpacing(10)
+        for fields in (cell_form, natural_form):
+            fields.setContentsMargins(12, 12, 12, 12)
+        body.layout().setSpacing(10)
 
         def update(template):
             frames = [frame for layout in getattr(template, "effective_layouts", ())
@@ -226,20 +249,20 @@ class BodyPage(QtWidgets.QWidget):
                 field = profile.controls[key]
                 profile.layout().labelForField(field).setText(title + ("（自由正文）" if grids else ""))
                 profile.layout().setRowVisible(field, free)
-            paragraph_title.setText("自由 / 横线段落" if cells and free and lined else
-                                    "自由段落" if cells and free else "横线段落" if cells else "段落")
-            paragraph_title.setVisible(markdown and (free or lined))
-            self.flow.setVisible(markdown and (free or lined))
+            paragraph.setTitle("自由 / 横线段落" if cells and free and lined else
+                               "自由段落" if cells and free else "横线段落" if cells else "段落")
+            paragraph.setVisible(markdown and (free or lined))
             show_margins = free and (bool(frames) or not hasattr(template, "effective_layouts"))
-            self.body_margin_form.setVisible(show_margins)
-            self.body_margin_title.setVisible(show_margins)
+            margins.setVisible(show_margins)
             self.cell_group.setVisible(markdown and cells)
-            for widget in (heading_title, self.heading_group):
-                widget.setVisible(markdown)
-            for key in ("spacing_strength", "baseline_strength"):
-                natural_form.setRowVisible(self.variation_controls[key], free or lined)
+            headings.setVisible(markdown)
+            self.curve_applicable = free or lined
+            self.preview_ruled = bool(grids and not free)
+            natural_form.setRowVisible(self.variation_controls["spacing_strength"], free or lined)
+            self.refresh_curve()
 
         self.update_paper = update
+        self.han_enabled.toggled.connect(self.refresh_curve)
         self.mode.currentIndexChanged.connect(lambda: update(self.owner.flow.template))
         update(owner.flow.template)
 
@@ -265,17 +288,49 @@ class BodyPage(QtWidgets.QWidget):
 
     def choose_natural_version(self):
         self.upgrade_variation = True
+        self.curve = self.curve or BaselineCurve()
+        self.refresh_curve()
         self.upgrade_natural.setText("已选择新版算法")
         self.upgrade_natural.setEnabled(False)
 
+    def selected_curve(self):
+        if self.curve is None and self.han_enabled.isChecked() and not self.original_variation.enabled:
+            return BaselineCurve()
+        return self.curve
+
+    def refresh_curve(self):
+        from .natural_curve_dialog import curve_title
+
+        curve = self.selected_curve()
+        self.curve_button.setText(f"{curve_title(curve)} · 调整…" if curve or self.han_enabled.isChecked()
+                                  else "调整书写曲线…")
+        self.curve_button.setEnabled(self.han_enabled.isChecked())
+        self.curve_button.parentWidget().layout().setRowVisible(
+            self.variation_controls["baseline_strength"], self.curve_applicable and curve is None)
+
+    def edit_curve(self):
+        from .natural_curve_dialog import CurveDialog
+
+        variation = replace(self.variation_configuration(), schema_version=HanVariation().schema_version)
+        dialog = CurveDialog(self, self.owner.resolver, variation, self.preview_ruled,
+                             font_path=getattr(self.owner, "run", getattr(self.owner, "run_path", None)),
+                             defaults=self.defaults)
+        try:
+            if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+                self.curve = dialog.curve
+                self.refresh_curve()
+        finally:
+            dialog.deleteLater()
+
     def variation_configuration(self):
         original = self.original_variation
+        curve = self.selected_curve()
         values = {key:(getattr(original,key) if control.value()==self.initial_variation_values.get(key)
                        else control.value()/100) for key,control in self.variation_controls.items()}
         if (not self.upgrade_variation and self.han_enabled.isChecked()==original.enabled and self.han_seed.value()==original.seed
-                and all(value==getattr(original,key) for key,value in values.items())):
+                and curve == original.baseline_curve and all(value==getattr(original,key) for key,value in values.items())):
             return original
-        return HanVariation(enabled=self.han_enabled.isChecked(),seed=self.han_seed.value(),**values)
+        return HanVariation(enabled=self.han_enabled.isChecked(),seed=self.han_seed.value(),baseline_curve=curve,**values)
 
     def reset_defaults(self):
         self.style.reset_defaults()
@@ -287,7 +342,9 @@ class BodyPage(QtWidgets.QWidget):
         for key, control in self.cell_indents.items():
             control.setValue(getattr(FlowStyle(), key))
         self.paragraph_align.setCurrentIndex(0)
+        self.curve = None
         self.han_enabled.setChecked(False)
+        self.refresh_curve()
         self.han_seed.setValue(0)
         self.initial_variation_values = {}
         for key,control in self.variation_controls.items():
@@ -330,6 +387,9 @@ class ApplicationPreferences(QtWidgets.QStackedWidget):
             elif key == "capture":
                 page = CapturePage(self.collector)
                 page.grid.valueChanged.connect(self.changed)
+            elif key == "assistant":
+                from .assistant_settings import AssistantPage
+                page = AssistantPage(self.preferences)
             else:
                 page = AboutPage()
             self.pages[key] = page
@@ -416,6 +476,7 @@ class SettingsDialog(QtWidgets.QDialog):
                     for key, group, title, _ in CATEGORIES if group != "排版默认设置"
                     and (key != "position_markers" or hasattr(editor, "machine_panel"))
                     and (key != "resources" or hasattr(getattr(editor,"settings_host",None),"drawing"))
+                    and (key != "assistant" or sys.platform == "win32")
                     and (key != "capture" or collector is not None)},
         }
         self.selected = {name: next(iter(self.categories[name])) for name, _ in self.SCOPES}
@@ -434,6 +495,9 @@ class SettingsDialog(QtWidgets.QDialog):
         column = QtWidgets.QVBoxLayout(self.edit)
         column.setContentsMargins(0, 0, 0, 0)
         self.scope_picker = QtWidgets.QTabBar()
+        column.setSpacing(12)
+        self.scope_picker.setObjectName("settingsScopes")
+        self.scope_picker.setDrawBase(False)
         self.scope_picker.setAccessibleName("设置范围")
         self.scope_picker.setExpanding(False)
         for key, title in self.SCOPES:
@@ -441,6 +505,7 @@ class SettingsDialog(QtWidgets.QDialog):
         column.addWidget(self.scope_picker)
         row = QtWidgets.QHBoxLayout()
         column.addLayout(row, 1)
+        row.setSpacing(16)
         self.navigation = QtWidgets.QListWidget()
         self.navigation.setAccessibleName("设置分类")
         self.navigation.setFixedWidth(150)
@@ -449,10 +514,11 @@ class SettingsDialog(QtWidgets.QDialog):
         row.addLayout(content, 1)
         self.scope_info = label("")
         self.scope_info.setProperty("inkRole", "status")
-        content.addWidget(self.scope_info)
+        self.scope_info.setProperty("studioRole", "note")
         self.heading = label("")
         self.heading.setProperty("inkRole", "title")
         content.addWidget(self.heading)
+        content.addWidget(self.scope_info)
         self.stack = QtWidgets.QStackedWidget()
         for section in self.sections.values():
             self.stack.addWidget(section)
@@ -516,6 +582,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.navigation.currentItemChanged.connect(self.category_selected)
         self.finished.connect(lambda _: self.preferences.setValue("size", self.size()))
         self.finished.connect(lambda _: self.application.set_active(False))
+        apply_studio_style(self)
         size = self.preferences.value("size", QtCore.QSize(960, 720))
         available = (parent or editor).screen().availableGeometry().size()
         width, height = available.width() - 40, available.height() - 64
@@ -589,10 +656,10 @@ class SettingsDialog(QtWidgets.QDialog):
             if self.navigation.currentItem() and self.navigation.currentItem().isHidden():
                 self.navigation.setCurrentRow(list(self.items).index("body"))
                 return
-        about = self.scope == "app" and self.current in {"about","resources"}
-        self.reset.setVisible(self.scope == "app" and not about)
+        immediate = self.scope == "app" and self.current in {"about", "resources", "assistant"}
+        self.reset.setVisible(self.scope == "app" and not immediate)
         self.copy_button.setVisible(self.scope == "document" and self.document.can_copy())
-        self.save_button.setVisible(not about)
+        self.save_button.setVisible(not immediate)
         self.save_button.setEnabled(bool(section.pending))
         self.save_button.setText(self.ACTIONS[self.scope])
         for index, (key, title) in enumerate(self.SCOPES):
@@ -700,7 +767,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
 def layout_settings_page(owner, key, *, for_document=False, defaults=False):
     if key == "body":
-        return BodyPage(owner)
+        return BodyPage(owner, defaults=defaults)
     if key in {"table", "image"}:
         page = ElementPage(key, owner.document, owner.flow, scrollable=False)
         page.scope.hide()

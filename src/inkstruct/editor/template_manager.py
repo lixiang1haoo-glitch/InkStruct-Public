@@ -112,6 +112,27 @@ def save_external_template(path, original, candidate):
             save.cancelWriting()
 
 
+def template_search(placeholder):
+    search = QtWidgets.QLineEdit()
+    search.setPlaceholderText(placeholder)
+    search.setAccessibleName('搜索模板')
+    search.setClearButtonEnabled(True)
+    return search
+
+
+def managed_label(entry):
+    return f'{entry["name"]}\n库内 · 修订 {entry.get("revision", {}).get("number", 1)}'
+
+
+def template_list(name):
+    listing = QtWidgets.QListWidget()
+    listing.setAccessibleName(name)
+    listing.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+    listing.setTextElideMode(QtCore.Qt.ElideMiddle)
+    listing.setStyleSheet("QListWidget::item { padding: 7px 8px; }")
+    return listing
+
+
 class TemplatePicker(QtWidgets.QDialog):
     def __init__(self, template=None, parent=None, *, default=False):
         super().__init__(parent)
@@ -119,47 +140,74 @@ class TemplatePicker(QtWidgets.QDialog):
         self.setWindowTitle("选择新文档默认模板" if default else "更换当前文档模板")
         self.resize(780, 540)
         col = QtWidgets.QVBoxLayout(self)
+        col.setContentsMargins(16, 16, 16, 16)
+        col.setSpacing(12)
         self.summary = QtWidgets.QLabel(description(template))
+        self.summary.setProperty("inkRole", "panelTitle")
         self.summary.setTextFormat(QtCore.Qt.PlainText)
         self.summary.setWordWrap(True)
         col.addWidget(self.summary)
+        self.page_meta = QtWidgets.QLabel()
+        self.page_meta.setProperty("inkRole", "hint")
+        self.page_meta.setTextFormat(QtCore.Qt.PlainText)
+        self.page_meta.setWordWrap(True)
+        col.addWidget(self.page_meta)
         row = QtWidgets.QHBoxLayout()
-        self.list = QtWidgets.QListWidget()
+        row.setSpacing(16)
+        left = QtWidgets.QVBoxLayout()
+        left.setSpacing(8)
+        self.search = template_search("搜索模板名称、修订或来源文件")
+        left.addWidget(self.search)
+        self.list = template_list("可选模板")
         self.list.setMinimumHeight(80)
         self.list.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Ignored)
-        self.list.addItem("保留当前选择")
+        self.list.addItem("保留当前选择\n" + description(template).splitlines()[0])
         from ..global_defaults import GlobalDefaultsStore
         try:
             ordinary = GlobalDefaultsStore().ordinary_template()
         except (ValueError, TypeError, OSError):
             ordinary = FlowTemplate.ordinary()
         self.options = [template, ordinary]
-        self.list.addItem("普通页面 · 内置简单模板")
+        self.list.addItem("普通页面\n内置简单模板")
         from ..resource_catalog import TemplateStore, workspace_for
         self.store = TemplateStore(workspace_for(parent) / 'templates')
         try:
             for entry in self.store.entries():
                 if not entry['archived']:
                     self.options.append(entry)
-                    revision = entry.get('revision', {}).get('number', 1)
-                    self.list.addItem(f'库内 · {entry["name"]} · 修订 {revision}')
+                    self.list.addItem(managed_label(entry))
         except (OSError, ValueError):
             self.list.addItem('模板库索引异常，请到模板库查看')
             self.options.append({'unavailable': True})
         for path in catalog_paths():
             self.options.append(path)
-            self.list.addItem('最近文件 · ' + path.stem + (' · 文件已移动' if not path.exists() else ''))
+            self.list.addItem(path.stem + '\n最近文件' + (' · 文件已移动' if not path.exists() else ''))
+        for i, option in enumerate(self.options):
+            item = self.list.item(i)
+            source = option.get('source', '') if isinstance(option, dict) else str(option) if isinstance(option, Path) else ''
+            item.setToolTip((item.text() + '\n' + source).rstrip())
         self.list.setCurrentRow(0)
         self.list.currentRowChanged.connect(self.select)
-        row.addWidget(self.list, 1)
+        self.search.textChanged.connect(self.filter)
+        left.addWidget(self.list, 1)
+        self.import_button = QtWidgets.QPushButton("从文件导入…")
+        self.import_button.setAutoDefault(False)
+        self.import_button.clicked.connect(self.load)
+        left.addWidget(self.import_button, 0, QtCore.Qt.AlignLeft)
+        row.addLayout(left, 5)
         self.preview = FitSvgPreview()
+        self.preview.setProperty("inkRole", "previewSurface")
         pane = QtWidgets.QWidget()
         right = QtWidgets.QVBoxLayout(pane)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(8)
         self.layout_picker = QtWidgets.QComboBox()
+        self.layout_picker.setAccessibleName("预览版式")
+        self.layout_picker.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.layout_picker.currentIndexChanged.connect(self.render_layout)
         right.addWidget(self.layout_picker)
         right.addWidget(self.preview, 1)
-        row.addWidget(pane, 2)
+        row.addWidget(pane, 6)
         col.addLayout(row, 1)
         note = QtWidgets.QLabel(
             "模板副本随文档保存；更换保留正文、排版样式、资源和冻结选样。"
@@ -167,23 +215,40 @@ class TemplatePicker(QtWidgets.QDialog):
             else "只设置以后新建文档使用的默认模板，不修改当前文档。"
         )
         note.setWordWrap(True)
+        note.setProperty("inkRole", "hint")
         col.addWidget(note)
         self.error = QtWidgets.QLabel()
+        self.error.setTextFormat(QtCore.Qt.PlainText)
+        self.error.setProperty("inkTone", "danger")
         self.error.setWordWrap(True)
         col.addWidget(self.error)
-        self.import_button = QtWidgets.QPushButton("从文件导入…")
-        self.import_button.clicked.connect(self.load)
-        col.addWidget(self.import_button)
         self.buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         )
-        self.buttons.button(QtWidgets.QDialogButtonBox.Ok).setText(
-            "使用此默认模板" if default else "应用到当前文档"
-        )
+        confirm = self.buttons.button(QtWidgets.QDialogButtonBox.Ok)
+        confirm.setText("使用此默认模板" if default else "应用到当前文档")
+        confirm.setProperty("inkRole", "primary")
+        confirm.setDefault(True)
+        self.buttons.button(QtWidgets.QDialogButtonBox.Cancel).setText("取消")
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         col.addWidget(self.buttons)
         self.select(0)
+
+    def filter(self, text):
+        needle = text.strip().casefold()
+        previous = self.list.currentRow()
+        first = -1
+        with QtCore.QSignalBlocker(self.list):
+            for i in range(self.list.count()):
+                item = self.list.item(i)
+                item.setHidden(needle not in item.toolTip().casefold())
+                if first < 0 and not item.isHidden():
+                    first = i
+            if previous < 0 or self.list.item(previous).isHidden():
+                self.list.setCurrentRow(first)
+        if self.list.currentRow() != previous:
+            self.select(self.list.currentRow())
 
     def show_preview(self, candidate):
         from .template_library import preview_layouts
@@ -208,8 +273,12 @@ class TemplatePicker(QtWidgets.QDialog):
             self.preview_failed(str(error))
             return
         self.template = candidate
-        self.summary.setText(description(candidate))
+        name, _, details = description(candidate).partition('\n')
+        self.summary.setText(name)
+        self.page_meta.setText(details)
+        self.page_meta.setVisible(bool(details))
         self.error.clear()
+        self.error.hide()
         self.buttons.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(True)
 
     def preview_failed(self, error, *, clear_layouts=False):
@@ -219,14 +288,16 @@ class TemplatePicker(QtWidgets.QDialog):
             with QtCore.QSignalBlocker(self.layout_picker):
                 self.layout_picker.clear()
         self.summary.setText('模板不可预览')
+        self.page_meta.hide()
         self.preview.clear()
         self.error.setText(error)
+        self.error.show()
         self.buttons.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(False)
 
     def select(self, index):
         try:
             if not 0 <= index < len(self.options):
-                raise ValueError('请选择模板')
+                raise ValueError('没有匹配的模板，请修改或清除搜索词。' if self.search.text().strip() else '请选择模板')
             item = self.options[index]
             if isinstance(item, dict):
                 if item.get('unavailable'):
@@ -248,9 +319,13 @@ class TemplatePicker(QtWidgets.QDialog):
                             if isinstance(item, dict) and item.get('id') == entry['id']), len(self.options))
                 if row == len(self.options):
                     self.options.append(entry)
-                    self.list.addItem(f'库内 · {entry["name"]} · 修订 {entry.get("revision", {}).get("number", 1)}')
+                    self.list.addItem(managed_label(entry))
                 else:
                     self.options[row] = entry
+                item = self.list.item(row)
+                item.setText(managed_label(entry))
+                item.setToolTip(item.text() + '\n' + entry['source'])
+                self.search.clear()
                 with QtCore.QSignalBlocker(self.list):
                     self.list.setCurrentRow(row)
                 self.select(row)

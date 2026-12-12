@@ -34,7 +34,7 @@ from threading import Event
 from time import monotonic, sleep
 import sys
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtTest, QtWidgets
 from handwriting_collector import config
 from inkstruct import capture_task_dialog
 from inkstruct.capture_task_dialog import CaptureTaskDialog
@@ -53,7 +53,10 @@ window.show()
 app.processEvents()
 catalog = symbol._capture_catalog
 first, second = catalog.create_writer("甲"), catalog.create_writer("乙")
-assert not symbol.writer_edit.text() and symbol.capture_workspace.begin.isEnabled()
+assert not symbol.writer_edit.text() and symbol.new_task_button.isEnabled()
+assert not symbol.capture_workspace.empty_recent.isVisible()
+assert [button for button in window.findChildren(QtWidgets.QPushButton)
+        if button.isVisible() and button.text() == "新建任务…"] == [symbol.new_task_button]
 
 def pump(predicate):
     deadline = monotonic() + 8
@@ -88,11 +91,26 @@ assert dialog.counts["existing"].text() == "—" and dialog.preview.count() == 1
 dialog.writer_picker.setText(first)
 pump(entered.is_set)
 assert dialog.status.text() == "正在核对已有样本…" and not dialog.start.isEnabled()
-dialog.findChild(QtWidgets.QPushButton, "task_expand_digits").click()
+dialog.resize(560, 480)
+QtTest.QTest.qWait(30)
+expand = dialog.findChild(QtWidgets.QPushButton, "task_expand_digits")
+assert expand.text() == "逐字选" and expand.visibleRegion().contains(expand.rect().center())
+QtTest.QTest.mouseClick(expand, QtCore.Qt.LeftButton)
 assert len(dialog.selection.characters["digits"]) == 10
+QtTest.QTest.qWait(30)
+assert all(scroll.horizontalScrollBar().maximum() == 0 for scroll in dialog.findChildren(QtWidgets.QScrollArea))
 two = dialog.selection.characters["digits"]["2"]
+assert isinstance(two, QtWidgets.QToolButton) and two.isCheckable()
+assert dialog.selection.groups["digits"].isChecked()
+assert dialog.selection.previews["digits"].text() == "已选 10 / 10"
 assert two.isChecked()
-two.setChecked(False)
+QtTest.QTest.keyClick(two, QtCore.Qt.Key_Space)
+assert dialog.selection.previews["digits"].text() == "已选 9 / 10"
+assert dialog.selection.groups["digits"].checkState() == QtCore.Qt.PartiallyChecked
+expand.click()
+assert not two.isVisible() and "0 1 2" in dialog.selection.previews["digits"].text()
+expand.click()
+assert not two.isChecked() and two.isVisible()
 dialog.selection.reuse[("latin_italic", "A")] = {}
 dialog.writer_picker.setText(second)
 assert not dialog.selection.reuse and not two.isChecked()

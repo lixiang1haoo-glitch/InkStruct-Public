@@ -42,6 +42,18 @@ def current_tip(panel):
     return panel.profile.datum.to_body(state.position[:2], panel.frame)
 
 
+def paper_landmarks(panel, registration):
+    """Translate the current physical reference and tip into the upright document."""
+    if not panel.datum_located:
+        return {}
+    points = {"dock": Marker(registration.unplace(panel.frame), NAMES["dock"])}
+    tip = current_tip(panel)
+    if tip is not None:
+        work = panel.profile.datum.to_work(tip, panel.frame)
+        points["tip"] = Marker(registration.unplace(work), NAMES["tip"])
+    return points
+
+
 class PositionMarkers(QtCore.QObject):
     styles_changed = QtCore.Signal(object)
 
@@ -127,6 +139,24 @@ class PositionMarkers(QtCore.QObject):
         record = self.read_sheet(snapshot, index)
         mark = tuple(record["mark"]) if record else None
         virtual = record["virtual"] if panel.profile.accepts_sheet(record) else None
+        orientation = panel.orientation_for(snapshot, index, panel.candidate_template)
+        if orientation is not None:
+            current = (panel.snapshot is snapshot and panel.current_page_ready() and panel.paper_page.index == index)
+            measured = (current and panel.registration is not None and
+                        panel.inherited_placement is not None and panel.datum_located)
+            if measured:
+                registration = panel.registration
+                items = {"origin": Marker(registration.anchor, NAMES["origin"]),
+                         **paper_landmarks(panel, registration)}
+            else:
+                if current:
+                    try:
+                        selection = panel.turning_paper_mark()
+                        mark = selection.a if selection else None
+                    except (OSError, ValueError, KeyError, TypeError):
+                        mark = None
+                items = {"origin": Marker(mark, "纸面原点 · 待重新对位")} if mark is not None else {}
+            return index, {key: items[key] for key in NAMES if key in items and self.actions[key].isChecked()}
         if (panel.temporary and panel.temporary[0] == self.sheet_key and panel.datum_located
                 and panel.paper_page and panel.paper_page.index == index):
             fixture = panel.temporary[1]

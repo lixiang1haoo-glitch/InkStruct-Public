@@ -14,6 +14,7 @@ class PaintOp:
     width_mm: float
     color: str = "#111827"
     execution_domain: str = "page"
+    pressures: tuple[float | None, ...] = ()
 
     def __post_init__(self):
         expanded_points(len(self.points))
@@ -41,6 +42,8 @@ class Fragment:
     glyph_origin_offset_mm: float = 0
     glyph_em_mm: float = 0
     image_label: tuple[str, str] | None = None
+    plain_line_measure: tuple[float, float] | None = None  # Available width, ASCII-space advance (mm).
+    variation_fraction: float = 1.0  # Applied fraction of the proposed glyph deformation.
 
     @property
     def selection_bounds(self):

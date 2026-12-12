@@ -831,21 +831,25 @@ def verify_large_fonts(window, out, wait, paths):
 
     workflow = window.generator.centralWidget()
     count = workflow.candidate_limit
-    assert workflow.method.currentData() == 'v637' and count.minimum() == 1 and count.maximum() == 64
+    assert workflow.method.currentData() == 'v638' and count.minimum() == 1 and count.maximum() == 64
     window.tabs.setCurrentIndex(1)
-    for value, attempts in ((8, 32), (64, 256)):
+    for value in (4, 8, 64):
         count.setValue(value)
-        assert count.value() == value and "字体包" in workflow.candidate_hint.text()
+        assert count.value() == value and f"每字期望 {value} 种写法" in workflow.options_summary.text()
+        assert workflow.options_toggle.text() == "生成选项" and not workflow.options_summary.isHidden()
     workflow.busy = True
     workflow.refresh()
     assert not count.isEnabled() and count.value() == 64
     workflow.busy = False
     workflow.refresh()
     assert workflow.method.count() == 2 and count.isEnabled()
+    workflow.options_toggle.setChecked(True)
+    assert workflow.options_summary.isHidden()
     window.generator.grab().save(str(out / 'candidate-64.png'))
+    workflow.options_toggle.setChecked(False)
     count.setValue(8)
     workflow.candidate_preferences.sync()
-    emit('candidate-controls', counts=[8, 64], method='v637', busy_lock=True, generation_started=False)
+    emit('candidate-controls', counts=[4, 8, 64], method='v638', busy_lock=True, generation_started=False)
 
     checked = []
     for index, path in enumerate(paths, 1):
@@ -1070,7 +1074,86 @@ def verify_new_task_writers(window, app, out):
     return {"choose_existing": True, "create_new": True, "lazy_controls": True, "shared_inventory": True}
 
 
-def verify_about_page(dialog, app):
+def verify_assistant_page(dialog, app, out):
+    """Click through workspace selection, client setup export and real stdio discovery."""
+    from inkstruct.assistant_settings import WORKSPACE_KEY, local_server
+
+    dialog.select("assistant")
+    app.processEvents()
+    page = dialog.pages["assistant"]
+    assert dialog.scope == "app" and dialog.navigation.currentItem().text() == "AI 助手"
+    assert page.choose.isVisible() and page.connection.isHidden() and dialog.save_button.isHidden()
+    workspace = (out / "AI 文件夹").resolve()
+    workspace.mkdir()
+    target = out / "inkstruct.patch.yml"
+    original_folder = QtWidgets.QFileDialog.getExistingDirectory
+    original_save = QtWidgets.QFileDialog.getSaveFileName
+    clipboard = app.clipboard().text()
+    left = QtCore.Qt.MouseButton.LeftButton
+    try:
+        QtWidgets.QFileDialog.getExistingDirectory = lambda *args: ""
+        QtTest.QTest.mouseClick(page.choose, left)
+        assert page.connection.isHidden()
+        QtWidgets.QFileDialog.getExistingDirectory = lambda *args: str(workspace)
+        QtTest.QTest.mouseClick(page.choose, left)
+        assert dialog.preferences.value(WORKSPACE_KEY) == str(workspace)
+        assert not dialog.application.pending and page.connection.isVisible()
+        QtTest.QTest.mouseClick(page.copy, left)
+        config = json.loads(app.clipboard().text())["mcpServers"]["inkstruct"]
+        assert config == local_server(workspace)
+        page.format.setCurrentIndex(page.format.findData("vscode"))
+        QtTest.QTest.mouseClick(page.copy, left)
+        assert json.loads(app.clipboard().text())["servers"]["inkstruct"] == {"type": "stdio", **config}
+        page.format.setCurrentIndex(page.format.findData("codex"))
+        QtTest.QTest.mouseClick(page.copy, left)
+        heading, *settings = app.clipboard().text().splitlines()
+        assert heading == "[mcp_servers.inkstruct]"
+        assert {key: json.loads(value) for key, value in (line.split(" = ", 1) for line in settings)} == config
+        page.format.setCurrentIndex(page.format.findData("harness"))
+        assert page.add_harness.isVisible() and not page.copy.isVisible()
+        QtTest.QTest.mouseClick(page.manual, left)
+        assert page.details.isVisible() and page.command_field.text() == config["command"]
+        QtWidgets.QFileDialog.getSaveFileName = lambda *args: (str(target), "")
+        QtTest.QTest.mouseClick(page.save, left)
+        harness = json.loads(target.read_text(encoding="utf-8"))[0]["insert"][0]["config"]
+        assert harness == {"serverName": "inkstruct", "transport": "stdio", **config}
+        copy_args = next(button for button in page.details.findChildren(QtWidgets.QPushButton)
+                         if button.text() == "复制启动参数")
+        QtTest.QTest.mouseClick(copy_args, left)
+        assert app.clipboard().text() == page.args_field.text()
+        QtTest.QTest.mouseClick(page.test, left)
+        deadline = time.monotonic() + 21
+        while not page.test.isEnabled() and time.monotonic() < deadline:
+            QtTest.QTest.qWait(25)
+        assert page.test.isEnabled() and page.status.text().startswith("本机连接通过"), page.status.text()
+        assert dialog.grab().save(str(out / "assistant-settings.png"))
+        assert {item.name for item in workspace.iterdir()} == set()
+    finally:
+        QtWidgets.QFileDialog.getExistingDirectory = original_folder
+        QtWidgets.QFileDialog.getSaveFileName = original_save
+        app.clipboard().setText(clipboard)
+    return {"local_discovery": True, "workspace_saved": True,
+            "config_formats": ["general_json", "vscode_json", "codex_toml", "deepseek_harness"],
+            "manual_arguments_copied": True}
+
+
+def verify_isolated_clipboard(out):
+    """Exercise the packaged widgets without touching the desktop clipboard."""
+    import subprocess
+    destination = out / "clipboard"
+    command = ([sys.executable, "--inkstruct-check"] if getattr(sys, "frozen", False)
+               else [sys.executable, __file__])
+    subprocess.run([*command, "--clipboard-check", "--output", str(destination)],
+                   env={**os.environ, "QT_QPA_PLATFORM": "offscreen"}, check=True, timeout=45)
+    result = json.loads((destination / "verification.json").read_bytes())
+    assert result["app_version"] == APP_VERSION
+    assert result["frozen"] == bool(getattr(sys, "frozen", False))
+    assert result["clipboard_platform"] == "offscreen" and result["about"]["qq_group"] == "1035966437"
+    assert result["assistant_settings"]["manual_arguments_copied"]
+    return result
+
+
+def verify_about_page(dialog, app, *, copy=True):
     dialog.select("about")
     app.processEvents()
     page = dialog.pages["about"]
@@ -1081,23 +1164,25 @@ def verify_about_page(dialog, app):
 
     opened = []
     open_url = QtGui.QDesktopServices.openUrl
-    clipboard = app.clipboard()
-    previous = clipboard.text()
+    clipboard = app.clipboard() if copy else None
+    previous = clipboard.text() if copy else None
     try:
         QtGui.QDesktopServices.openUrl = lambda url: opened.append(url.toString()) or True
         page.github.click()
         page.docs.click()
         assert opened == ["https://github.com/lixiang1haoo-glitch/InkStruct-Public",
                           "https://lixiang1haoo-glitch.github.io/InkStruct-Public/"]
-        page.qq_number.setFocus()
-        page.qq_number.selectAll()
-        QtTest.QTest.keyClick(page.qq_number, QtCore.Qt.Key.Key_C, QtCore.Qt.KeyboardModifier.ControlModifier)
-        assert page.qq_number.selectedText() == page.qq_number.text() == clipboard.text()
-        page.copy_qq.click()
-        assert clipboard.text() == page.qq_number.text()
+        if copy:
+            page.qq_number.setFocus()
+            page.qq_number.selectAll()
+            QtTest.QTest.keyClick(page.qq_number, QtCore.Qt.Key.Key_C, QtCore.Qt.KeyboardModifier.ControlModifier)
+            assert page.qq_number.selectedText() == page.qq_number.text() == clipboard.text()
+            page.copy_qq.click()
+            assert clipboard.text() == page.qq_number.text()
     finally:
         QtGui.QDesktopServices.openUrl = open_url
-        clipboard.setText(previous)
+        if copy:
+            clipboard.setText(previous)
     palette = page.qq_number.palette()
     return {"version": page.version.text(), "links": opened, "qq_group": page.qq_number.text(),
             "background": palette.base().color().name(), "ink": palette.text().color().name()}
@@ -1142,7 +1227,7 @@ def verify_experience_resources(window, directory, wait):
             "template_mm": [selected.width_mm, selected.height_mm]}
 
 
-def verify_capture_input(window, app):
+def verify_capture_input(window, app, out):
     collector = window.collector
     han, symbol = collector.single_widget, collector.symbol_widget
     tabs = (han, symbol)
@@ -1166,7 +1251,7 @@ def verify_capture_input(window, app):
                     "Ctrl+Z", "Delete", "Shift+Enter", "Enter"]
 
     writer = han._capture_catalog.create_writer("Synthetic input check")
-    task = CollectionTask.create("Input check", "synthetic-check", writer, [("一",1,0)])
+    task = CollectionTask.create("Input check", "synthetic-check", writer, [("管", 1, 0)])
     TaskRepository(han._capture_catalog.root).save(task)
     han.choose_writer(writer)
     recent = han.capture_workspace.recent
@@ -1206,6 +1291,23 @@ def verify_capture_input(window, app):
     QtTest.QTest.mouseRelease(han.canvas, mouse, no_mod, stop)
     assert han.canvas.trajectory.input_type == "mouse" and not han.canvas.trajectory.pressure_available
     assert han.canvas.trajectory.point_count == 2
+    for _ in range(8):
+        QtTest.QTest.mousePress(han.canvas, mouse, no_mod, start)
+        QtTest.QTest.mouseRelease(han.canvas, mouse, no_mod, stop)
+    reference = han.stroke_reference
+    assert len(han.canvas.trajectory.strokes) == 9
+    tenth = reference.grab().toImage()
+    assert tenth.save(str(out / "stroke-reference-10.png"))
+    QtTest.QTest.mousePress(han.canvas, mouse, no_mod, start)
+    assert han.canvas.pen_down and len(han.canvas.trajectory.strokes) == 10
+    active = reference.grab().toImage()
+    assert active != tenth
+    QtTest.QTest.mouseRelease(han.canvas, mouse, no_mod, stop)
+    eleventh = reference.grab().toImage()
+    assert eleventh != tenth and eleventh != active
+    assert eleventh.save(str(out / "stroke-reference-11.png"))
+    han.canvas.undo_last_stroke()
+    assert reference.grab().toImage() == tenth
     han.canvas.clear()
 
     touch = QtTest.QTest.createTouchDevice(QtGui.QInputDevice.DeviceType.TouchScreen)
@@ -1238,7 +1340,39 @@ def verify_capture_input(window, app):
     app.processEvents()
     return {"mouse": "Qt event injection", "touch": "Qt event injection", "shared_mode_saved": True,
             "mismatch_suggests_switch": True, "continue_task_background": True,
-            "actions_left_of_both_canvases": True}
+            "actions_left_of_both_canvases": True, "stroke_reference_tracks_stroke": True}
+
+
+def verify_resume_plugin_dialog(panel, wait):
+    """Open the packaged contribution on the drawing fixture without touching a device."""
+    from inkstruct.editor.plugin_ui import PlotPluginDialog
+    from inkstruct.editor.plot_task_preview import PlotTaskPreview
+
+    wait(lambda: panel.current_page_ready() and not panel.busy)
+    button = panel.findChild(QtWidgets.QPushButton, "plugin-resume")
+    assert button and button.isEnabled() and panel.device is None
+    observed = []
+
+    def inspect():
+        modal = QtWidgets.QApplication.activeModalWidget()
+        if isinstance(modal, PlotPluginDialog):
+            try:
+                preview = modal.findChild(PlotTaskPreview, "preview")
+                slider = modal.findChild(QtWidgets.QSlider, "seek")
+                submit = modal.findChild(QtWidgets.QPushButton, "submit")
+                observed.append((preview.selected, slider.value(), slider.maximum(), submit.isEnabled()))
+            finally:
+                modal.reject()
+
+    QtCore.QTimer.singleShot(40, inspect)
+    if button.isVisible():
+        button.click()
+    else:
+        assert panel.plugin_commands.extra.isVisible()
+        action = next(a for a in panel.plugin_commands.menu.actions() if a.text() == button.text())
+        assert action.isVisible() and action.isEnabled()
+        action.trigger()
+    assert observed == [(0, 1, len(panel.paper_page.strokes), False)] and not panel.busy
 
 
 def verify_plotter_controls(panel, out):
@@ -1268,7 +1402,7 @@ def verify_plotter_controls(panel, out):
     with TemporaryDirectory(dir=out) as directory:
         store = PlotterProfiles(directory)
         profile = DeviceProfile.create("Smoke fixture", "SIM")
-        assert not profile.limit_area_enabled and profile.feed == 2500
+        assert not profile.limit_area_enabled and profile.feed == 5000
         datum = replace(DeviceDatum.create(profile, "停靠点"), boot_mode="zero")
         profile = replace(profile, datum=datum, feed=200)
         store.save(profile)
@@ -1366,6 +1500,34 @@ def verify_drawing_gpu(window, out, wait, model_workspace):
         dlg.deleteLater()
 
 
+def verify_symbol_fonts():
+    """Check the rendered glyph runs, including coverage on a font-minimal host."""
+    from collections import Counter
+    from inkstruct.symbol_task_dialog import SPECIMEN_GROUPS, SymbolTaskDialog
+
+    dialog = SymbolTaskDialog("smoke", embedded=True)
+    counts = Counter()
+    try:
+        assert dialog.specimen_families == ["Latin Modern Math", "STIX Two Math"]
+        for group in sorted(SPECIMEN_GROUPS):
+            dialog.populate_characters(group)
+            for char, tile in dialog.characters[group].items():
+                tile.ensurePolished()
+                layout = QtGui.QTextLayout(tile.text(), tile.font())
+                layout.beginLayout()
+                layout.createLine()
+                layout.endLayout()
+                run, = layout.glyphRuns()
+                family = run.rawFont().familyName()
+                expected = "STIX Two Math" if char == "ϐ" else "Latin Modern Math"
+                assert family == expected and all(run.glyphIndexes()), (char, family)
+                counts[family] += 1
+        assert counts["STIX Two Math"] == 1 and counts["Latin Modern Math"] >= 169
+        return dict(counts)
+    finally:
+        dialog.deleteLater()
+
+
 def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=None):
     button_type = QtWidgets.QDialogButtonBox.StandardButton
     localized = QtWidgets.QDialogButtonBox(button_type.Ok | button_type.Cancel | button_type.Close)
@@ -1401,32 +1563,45 @@ def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=N
     }
     assert QSerialPort.BaudRate.Baud115200 == 115200
     exchange = verify_exchange_import(window.library, font_path, wait) if font_path else None
+    if font_path:
+        window.navigation_buttons[2].click()
+        browser = window.library.characters
+        window.library.details_tabs.setCurrentWidget(browser)
+        wait(lambda: browser.inventory is not None and browser.inventory.font is not None)
+        first = browser.model.index(0)
+        assert first.isValid() and first.data(QtCore.Qt.ItemDataRole.UserRole).ink
+        browser.grid.setCurrentIndex(first)
+        wait(lambda: browser.sample_select.count() > 0)
+        assert browser.preview.isVisible() and browser.preview.ink and "U+" in browser.heading.text()
+        assert all(value.text() for _, value in browser.channel_labels.values())
+        assert "压力与时间数据" in window.library.file_info.toPlainText()
+        assert window.library.grab().save(str(out / "font-library-characters.png"))
     window.navigation_buttons[6].click()
+    drawing = window.drawing
+    assert drawing.paper_dialog.isVisible() and "纸面…" not in drawing.buttons
+    combo = drawing.paper_preset
+    row = combo.findText("A4 纵向",QtCore.Qt.MatchStartsWith)
+    assert row >= 0
+    combo.setCurrentIndex(row)
+    drawing.paper_dialog.findChild(QtWidgets.QDialogButtonBox).button(QtWidgets.QDialogButtonBox.Ok).click()
+    assert drawing.doc.paper.name == "A4 纵向" and (drawing.doc.width,drawing.doc.height)==(210,297)
     from inkstruct.drawing.resources import ResourcesPage
     sample_svg = out / "drawing-native.svg"
     sample_svg.write_text('<svg viewBox="0 0 20 20"><path fill="none" stroke="black" d="M2 3L15 16"/></svg>',encoding="utf8")
     window.drawing.import_paths([sample_svg])
     assert len(window.drawing.doc.snapshot().pages[0].paint_ops)==1
-    drawing = window.drawing
     view_ink = drawing.doc.snapshot()
     drawing.buttons["顺时针 90°"].click()
     assert drawing.canvas.angle == 90 and drawing.doc.snapshot() == view_ink
     drawing.layer_angle.setValue(22.5)
     drawing.layer_angle.editingFinished.emit()
     assert drawing.doc.layers[0].angle == 22.5 and drawing.doc.snapshot() != view_ink
-    drawing.right_tabs.setCurrentWidget(drawing.machine_scroll)
-    assert drawing.machine_scroll.widget() is window.editor.machine_panel
+    drawing.show_preparation()
+    assert window.editor.machine_panel.parentWidget() is drawing.machine_tab
     assert drawing.panel.snapshot is drawing.canvas.snapshot
+    if sys.platform == "win32":
+        verify_resume_plugin_dialog(drawing.panel, wait)
     drawing.right_tabs.setCurrentIndex(0)
-    drawing.buttons["纸面…"].click()
-    assert drawing.paper_dialog.isVisible()
-    combo = drawing.paper_preset
-    row = combo.findText("A4 纵向",QtCore.Qt.MatchStartsWith)
-    assert row>=0
-    combo.setCurrentIndex(row)
-    combo.activated.emit(row)
-    drawing.paper_dialog.findChild(QtWidgets.QDialogButtonBox).button(QtWidgets.QDialogButtonBox.Ok).click()
-    assert (drawing.doc.width,drawing.doc.height)==(210,297)
     drawing.buttons["只看书写内容"].click()
     assert drawing.canvas.preview and not drawing.layer_angle.isEnabled()
     drawing.buttons["只看书写内容"].click()
@@ -1458,7 +1633,7 @@ def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=N
     assert window.collector.tabs.count() == 2 and not hasattr(window.collector, "line_widget")
     assert all(tab.findChild(QtWidgets.QPushButton, 'capture_sample_library')
                for tab in (window.collector.single_widget, window.collector.symbol_widget))
-    capture_input = verify_capture_input(window, app)
+    capture_input = verify_capture_input(window, app, out)
     new_task_writers = verify_new_task_writers(window, app, out)
     recommended_recording = verify_recommended_recording(window, app, out)
     source = window.collector.single_widget._capture_catalog
@@ -1590,6 +1765,9 @@ def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=N
     dialog.select("appearance")
     theme = dialog.pages["appearance"].theme
     assert theme.currentData() == "system"
+    # Restricted desktops may not provide the Windows OLE clipboard.
+    # Opt in explicitly. The default still checks the native clipboard.
+    isolated = os.environ.get("INKSTRUCT_CHECK_CLIPBOARD") == "offscreen"
     reports = {}
     try:
         for scheme in (QtCore.Qt.ColorScheme.Light, QtCore.Qt.ColorScheme.Dark):
@@ -1631,7 +1809,7 @@ def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=N
             assert "●" in dialog.scope_picker.tabText(0)
             spin.setValue(before)
             assert "●" not in dialog.scope_picker.tabText(0)
-            about = verify_about_page(dialog, app)
+            about = verify_about_page(dialog, app, copy=not isolated)
             assert (QtGui.QColor(about["background"]).lightness() < 128) == dark
             assert (QtGui.QColor(about["ink"]).lightness() > 128) == dark
             reports[scheme.name] = {"surface": surface.name(), "stepper": [step.width(), step.height()],
@@ -1646,23 +1824,76 @@ def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=N
         assert app.styleHints().colorScheme() == system_scheme
         assert settings.value(GlobalDefaultsStore.KEY) == defaults_before
         assert document_before == (editor.flow, editor.style, editor.page, editor.source_session.atom_ids)
+        assistant = (verify_isolated_clipboard(out)["assistant_settings"] if isolated
+                     else verify_assistant_page(dialog, app, out))
+        library = window.plugin_library
+        window.findChild(QtWidgets.QToolButton, "navigate_plugins").click()
+        assert window.tabs.currentWidget() is library and library.rows.count() == 1
+        assert [library.tabs.tabText(i) for i in range(library.tabs.count())] == ["已安装", "在线插件"]
+        from inkstruct.drawing.line_grid import LineGrid
+        grid = LineGrid.parse(dict(width_mm=210, height_mm=297, margin_mm=10, line_length_mm=150,
+                                   lines_per_group=10, line_spacing_mm=1.5, group_gap_mm=3))
+        sheet = grid.drawing("笔墨测量")
+        assert grid.distance_mm == 24000 and len(sheet.snapshot().pages[0].paint_ops) == 160
+        assert library.name.text() == "断墨续写" and "适用版本" in library.metadata.text()
+        assert not library.rows.item(0).icon().isNull() and not library.detail_icon.pixmap().isNull()
+        if sys.platform == "win32":
+            def resume_button():
+                return editor.machine_panel.findChild(QtWidgets.QPushButton, "plugin-resume")
+
+            assert resume_button() and library.toggle.isChecked()
+            library.toggle.click()
+            assert resume_button() is None and not library.toggle.isChecked()
+            library.toggle.click()
+            assert resume_button() and library.toggle.isChecked() and "断墨续写" in resume_button().text()
+        plugin_worker_checked = False
+        if sys.platform == "win32":
+            from types import SimpleNamespace
+            from wasmtime import wat2wasm
+            from inkstruct.editor.plugin_runner import invoke
+            from inkstruct.editor.plugin_contract import HOOK_PERMISSIONS
+
+            hook = "document.import"
+            data = b'{"markdown":"worker verified"}'
+            escaped = "".join(f"\\{byte:02x}" for byte in data)
+            module = bytes(wat2wasm(f'''(module (memory (export "memory") 2)
+                (data (i32.const 2048) "{escaped}")
+                (func (export "inkstruct_alloc") (param i32) (result i32) i32.const 4096)
+                (func (export "inkstruct_invoke") (param i32 i32) (result i64)
+                  i64.const {(2048 << 32) | len(data)}))'''))
+            fixture = SimpleNamespace(module=module, plugin_id="org.inkstruct.smoke", version="1.0.0",
+                                      hooks={hook: HOOK_PERMISSIONS[hook]})
+            output, evidence = invoke(fixture, hook, {}, {"smoke": True}, seed="a"*16)
+            assert output == {"markdown": "worker verified"} and evidence["options"]["smoke"]
+            plugin_worker_checked = True
         record = {
             "app_version": APP_VERSION, "frozen": bool(getattr(sys, "frozen", False)),
             "platform": app.platformName(), "style": app.property("inkstructDesktopStyle"),
             "profile": "focused-qss" if app.styleSheet() else "native",
             "dpr": dialog.devicePixelRatio(), "schemes": reports,
+            "symbol_fonts": verify_symbol_fonts(),
             "system_scheme_restored": system_scheme.name, "formula_geometry_unchanged": True,
             "handwritten_glyphs": sum(bool(glyph.glyph) for glyph in boxes[1].glyphs),
             "jpeg_reference_imported": True, "sample_library_handoff": True,
             "sample_library_capture_viewport": True,
             "sample_library_variant_wrap": True,
             "inkfont_v1": exchange,
+            "font_library_character_grid": bool(font_path),
             "layout_export_controls": True,
             "document_layout_controls": True, "expanded_body_and_draft_tabs": True,
             "machine_control_entry": True,
+            "resume_plugin_entry": sys.platform == "win32",
+            "resume_plugin_dialog": sys.platform == "win32",
+            "plugin_library_entry": True,
+            "plugin_icons_and_activation_switch": True,
+            "online_plugin_library_entry": True,
+            "line_grid_plugin_api": True,
+            "plugin_worker_protocol": plugin_worker_checked,
             "paper_corner_recovery": True,
             "plotter_motion_settings": True,
             "recommended_recording": recommended_recording,
+            "assistant_settings": assistant,
+            "clipboard_platform": "offscreen" if isolated else app.platformName(),
             "new_task_writers": new_task_writers,
             "capture_input_modes": capture_input,
         }
@@ -1678,7 +1909,7 @@ def verify_windows_style(window, app, out, wait, font_path=None, drawing_model=N
         window.close()
 
 
-def verify_v637(window, out, wait):
+def verify_v638(window, out, wait):
     from inkstruct.application import database_path
     from inkstruct.generation_workflow import GenerationWorkflow, read, write
     from inkstruct.fonts.core import FontPackage
@@ -1690,8 +1921,8 @@ def verify_v637(window, out, wait):
     from inkstruct.v634.recommend import recommend
 
     widget = window.generator.centralWidget()
-    assert widget.method.count() == 2 and widget.method.itemData(1) == 'v637-strict' and widget.method.currentData() == 'v637'
-    assert widget.same_character.isChecked()
+    assert widget.method.count() == 2 and widget.method.itemData(1) == 'v638-strict' and widget.method.currentData() == 'v638'
+    assert not hasattr(widget, 'same_character')
     database = database_path()
     repo = StructureRepository(database)
     from inkstruct.capture_management import CaptureCatalog
@@ -1730,7 +1961,9 @@ def verify_v637(window, out, wait):
             for trace in traces:
                 points = []
                 for i, (x, y) in enumerate(trace):
-                    points.append({'x': x * 80 + 10, 'y': y * 80 + 10 + (i % 2) * variant * 1.2,
+                    # Two matching stroke structures with a different slant.
+                    slant = (y - .5) * 12 if character == '林' and variant else 0
+                    points.append({'x': x * 80 + 10 + slant, 'y': y * 80 + 10 + (i % 2) * variant * 1.2,
                                    'pressure': 0.45, 't_ms': stamp})
                     stamp += 20
                 strokes.append({'points': points})
@@ -1742,7 +1975,7 @@ def verify_v637(window, out, wait):
 
     service = GenerationWorkflow(window.workspace, database)
     target = characters + '一林林相森木非'
-    result = service.generate(writer, source, 'v637', target, candidate_limit=4, preparation=lambda *_: None)
+    result = service.generate(writer, source, 'v638', target, candidate_limit=16, preparation=lambda *_: None)
     assert not result['failed_count'] and result['completed_count'] == len(set(target))
     run = Path(result['output'])
     batch = next(b for b in batch_history(service.root/'outputs') if b['path']==run)
@@ -1750,8 +1983,9 @@ def verify_v637(window, out, wait):
     from inkstruct.samples import sha256_file
     protocol = read(run / 'protocol.json')
     assert protocol['categories']['一'][0] == 'R'
-    assert protocol['schema'] == 'inkstruct_637_run_v1' and protocol['method'] == '6.3.7'
-    structure_digest = sha256_file(database.with_name('generation-v2.sqlite3'))
+    assert result['interpolation']['supplemented_characters'] > 0
+    assert protocol['schema'] == 'inkstruct_638_run_v1' and protocol['method'] == '6.3.8'
+    structure_digest = sha256_file(database.with_name('generation-v2-638.sqlite3'))
     assert protocol['profile']['structure_v2_sha256'] == structure_digest
     accepted = {}
     for kinds in ('RP','RPAMS'):
@@ -1761,9 +1995,28 @@ def verify_v637(window, out, wait):
         build_font(file,writer=writer,name=kinds,run=run,rules=rules)
         font = FontPackage(file)
         assert review['coverage'] == candidate_coverage(font.records,font.provenance)
-        assert all(p['generation_category'] in kinds for p in font.provenance.values())
+        for origin in font.provenance.values():
+            parents = origin.get('interpolation', {}).get('parents', [])
+            assert rules.allows_generated(origin['generation_category'], [p['category'] for p in parents])
+            assert all(p['candidate_id'] in font.provenance for p in parents)
+        if kinds == 'RPAMS':
+            assert any(p['generation_category'] == 'I' for p in font.provenance.values())
         accepted[kinds] = len(font.records)
     assert accepted['RP'] < accepted['RPAMS'] and set(result['categories']) <= set('RPAMS')
+    from inkstruct.document.han_variation import HanVariation
+    from inkstruct.natural_curve_dialog import CurveDialog
+    curve = CurveDialog(window, None, HanVariation(enabled=True), font_path=file)
+    try:
+        wait(lambda: curve.ink.snapshot is not None)
+        assert curve.ink.snapshot.pages[0].paint_ops and curve.protect.isChecked()
+        curve.edit.click()
+        curve.protect.click()
+        curve.paper.setCurrentIndex(1)
+        wait(lambda: bool(curve.curve.points) and not curve.curve.protect)
+        assert curve.ink.snapshot.pages[0].paint_ops
+    finally:
+        curve.reject()
+        curve.deleteLater()
     from inkstruct.capture_task_dialog import CaptureTaskDialog
     from inkstruct.capture_management import CaptureCatalog
     owner = QtWidgets.QWidget(window)
@@ -1787,7 +2040,9 @@ def verify_v637(window, out, wait):
     assert len(set(extra)) == 8 and not set(characters).intersection(extra)
     return dict(app_version=APP_VERSION, frozen=bool(getattr(sys,'frozen',False)), method=protocol['method'],
                 structure_v2_sha256=structure_digest,
-                categories=result['categories'], sample_library_native_replay=True, review_matches_package=accepted, supplement=extra)
+                categories=result['categories'], interpolation=result['interpolation'],
+                sample_library_native_replay=True, natural_curve_preview=True, review_matches_package=accepted,
+                supplement=extra)
 
 
 def verify_score_replay(batch, output):
@@ -1821,8 +2076,9 @@ def main():
     parser.add_argument('--generation-profile', type=Path)
     parser.add_argument('--candidate-check', action='store_true')
     parser.add_argument('--math-settings-check', action='store_true')
+    parser.add_argument('--clipboard-check', action='store_true')
     parser.add_argument('--windows-style-check', action='store_true')
-    parser.add_argument('--v637-check', action='store_true')
+    parser.add_argument('--v638-check', action='store_true')
     parser.add_argument('--large-font-check', action='store_true')
     parser.add_argument('--large-font', action='append', type=Path, default=[])
     parser.add_argument('--experience-resources', type=Path)
@@ -1838,12 +2094,15 @@ def main():
         parser.error('--math-settings-check is separate from the other checks')
     if args.experience_resources is not None:
         if any((args.font, args.samples, args.generation_profile, args.candidate_check, args.math_settings_check,
-                args.windows_style_check, args.v637_check, args.large_font_check, args.large_font, args.export_only)):
+                args.windows_style_check, args.v638_check, args.large_font_check, args.large_font, args.export_only)):
             parser.error('--experience-resources is a separate manual import check')
-    elif args.v637_check:
+    elif args.clipboard_check:
+        if any((args.windows_style_check, args.v638_check, args.math_settings_check, args.large_font_check)):
+            parser.error("--clipboard-check runs separately")
+    elif args.v638_check:
         if any((args.font, args.samples, args.generation_profile, args.candidate_check, args.math_settings_check,
                 args.windows_style_check, args.large_font_check, args.large_font, args.export_only)):
-            parser.error('--v637-check is a separate synthetic generation check')
+            parser.error('--v638-check is a separate synthetic generation check')
     elif args.windows_style_check:
         if sys.platform != "win32" or any((args.samples, args.generation_profile,
                                            args.candidate_check, args.math_settings_check,
@@ -1866,7 +2125,7 @@ def main():
         parser.error('--font and --samples are required unless --generation-profile is supplied')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    if (args.large_font_check or args.math_settings_check or args.windows_style_check or args.v637_check
+    if (args.clipboard_check or args.large_font_check or args.math_settings_check or args.windows_style_check or args.v638_check
             or args.experience_resources):
         # Recovery files must be private too, not only Qt preferences/workspace.
         os.environ['INKSTRUCT_LAYOUT_PREVIEW_HOME'] = str(out / 'private')
@@ -1914,9 +2173,25 @@ def main():
             time.sleep(0.01)
         raise AssertionError((notices, w.editor.status.text()))
 
-    if args.v637_check:
+    if args.clipboard_check:
+        from inkstruct.settings_dialog import SettingsDialog
+        assert app.platformName() == "offscreen"
+        dialog = SettingsDialog(w.editor, w.collector, w)
+        dialog.show()
         try:
-            result = verify_v637(w, out, wait)
+            app.processEvents()
+            result = {"app_version": APP_VERSION, "frozen": bool(getattr(sys, "frozen", False)),
+                      "clipboard_platform": app.platformName(),
+                      "about": verify_about_page(dialog, app),
+                      "assistant_settings": verify_assistant_page(dialog, app, out)}
+            (out / "verification.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        finally:
+            dialog.reject()
+            w.close()
+        return
+    if args.v638_check:
+        try:
+            result = verify_v638(w, out, wait)
             (out / 'verification.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
         finally:
             w.close()
@@ -2095,9 +2370,9 @@ def main():
     # Both pipelines start from real captures, using the actual UI worker handlers.
     workflow = w.generator.centralWidget()
     assert [workflow.method.itemData(i) for i in range(workflow.method.count())] == [
-        "v637", "v637-strict"
+        "v638", "v638-strict"
     ]
-    assert workflow.method.currentData() == "v637"
+    assert workflow.method.currentData() == "v638"
     assert not workflow.generate_button.isEnabled()
     workflow.writer.setText(args.writer)
     workflow.samples.setText(str(args.samples))
@@ -2107,14 +2382,14 @@ def main():
     picker = QtWidgets.QFileDialog.getOpenFileName
     try:
         QtWidgets.QFileDialog.getOpenFileName = lambda *args: (str(target_file), "")
-        workflow.target_file_button.click()
+        workflow.target_file_action.trigger()
         wait(lambda: not workflow.busy and workflow.target_manifest is not None)
     finally:
         QtWidgets.QFileDialog.getOpenFileName = picker
     from inkstruct.assets.resolver import AssetResolver
     from inkstruct.document.editing import SourceSession
     generation_reports = {}
-    for method in ("v637",):
+    for method in ("v638",):
         workflow.method.setCurrentIndex(workflow.method.findData(method))
         assert workflow.generate_button.isEnabled(), workflow.log.toPlainText()
         workflow.last_generated_run = None
@@ -2148,7 +2423,7 @@ def main():
     # User default is independent of last selection or old settings.
     from inkstruct.desktop import main as generator
     fresh = generator(["check"], create_only=True, workspace=out/"fresh", database=None)
-    assert fresh.centralWidget().method.currentData() == "v637"
+    assert fresh.centralWidget().method.currentData() == "v638"
     fresh.close()
     # Exercise the real library handler, including the worker-to-UI summary.
     original_picker = QtWidgets.QFileDialog.getOpenFileNames
@@ -2413,7 +2688,7 @@ def main():
         "preview_companion_process": True,
         "preview_cache_within_budget": editor.canvas.preview_cache.weight <= editor.canvas.preview_cache.max_weight,
         "generation": generation_reports,
-        "default_generation_method": "v637",
+        "default_generation_method": "v638",
         "source_font": str(args.font),
         "input_and_paste": True,
         "frozen_document_exact": True,

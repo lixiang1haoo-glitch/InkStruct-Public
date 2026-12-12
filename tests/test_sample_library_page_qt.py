@@ -42,7 +42,7 @@ def test_capture_shortcut_and_sample_page_exchange(tmp_path):
         resources = window.shell_sidebar.layout()
         assert [item.widget().text() for n in range(resources.count())
                 if isinstance((item := resources.itemAt(n)).widget(), QtWidgets.QToolButton)] == [
-                    '采集', '生成', '排版', '绘图', '样本库', '字体库', '模板库', '设置']
+                    '采集', '生成', '排版', '绘图', '样本库', '字体库', '模板库', '插件库', '更多', '设置']
 
         def wait(condition):
             deadline = monotonic() + 15
@@ -81,7 +81,7 @@ def test_capture_shortcut_and_sample_page_exchange(tmp_path):
         assert page.variants.count() == 2 and page.preview.value['sample_id'] == 'one'
         page.variants.setCurrentRow(1)
         assert page.preview.value['sample_id'] == 'two'
-        page.refresh_button.click()
+        page.refresh_button.trigger()
         assert_loading()
         wait(lambda: page.job is None)
         assert page.detail_panel.isVisible() and page.preview.value['sample_id'] == 'two'
@@ -138,15 +138,39 @@ def test_capture_shortcut_and_sample_page_exchange(tmp_path):
         QtTest.QTest.mouseClick(page.table.viewport(), QtCore.Qt.LeftButton, pos=page.table.visualRect(page.table.indexFromItem(second, 0)).center())
         assert page.table.currentItem() is first
         assert [row.sample_id for row in page.selected_samples()] == ['three']
-        page.clear_button.click()
+        assert page.detail_panel.isAncestorOf(page.delete_button)
+        assert page.detail_panel.isAncestorOf(page.rerecord_button)
+        assert page.selection_count.parentWidget() is page.export_button.parentWidget()
+        assert page.delete_button.text() == '删除当前样本…'
+        with patch('inkstruct.resource_delete.delete_choice', return_value=None) as confirm:
+            page.delete_button.click()
+            assert confirm.call_args.args[1] == '1 · two'
+        checked_output = root / 'checked.inkcapture'
+        with patch.object(QtWidgets.QFileDialog, 'getSaveFileName', return_value=(str(checked_output), '')), \
+             patch.object(QtWidgets.QMessageBox, 'question', return_value=QtWidgets.QMessageBox.Yes):
+            page.export_button.click()
+            wait(lambda: page.job is None)
+        assert [item.row.sample_id for item in open_bundle(checked_output).samples] == ['three']
+        page.clear_button.trigger()
         app.processEvents()
+        current = page.table.indexFromItem(first, 0)
+        mark = page.table.itemDelegate().check_rect(page.table, current)
+        assert mark.isValid()
+        def indicator():
+            return page.table.viewport().grab(mark).toImage()
+        empty = indicator()
         alternate = page.variants.model().index(0, 0)
         check = page.variants.itemDelegate().check_rect(page.variants, alternate)
         assert check.isValid()
         QtTest.QTest.mouseClick(page.variants.viewport(), QtCore.Qt.LeftButton, pos=check.center())
         assert page.preview.value['sample_id'] == 'two'
         assert [row.sample_id for row in page.selected_samples()] == ['one']
-        page.clear_button.click()
+        partial = indicator()
+        assert first.checkState(0) == QtCore.Qt.PartiallyChecked and partial != empty
+        QtTest.QTest.keyClick(page.table, QtCore.Qt.Key_Space)
+        assert first.checkState(0) == QtCore.Qt.Checked and indicator() not in (empty, partial)
+        assert page.selection_summary() == (2, 0)
+        page.clear_button.trigger()
 
         page.category.setCurrentIndex(page.category.findData('punctuation'))
         assert page.table.topLevelItemCount() == 0
@@ -191,7 +215,7 @@ def test_capture_shortcut_and_sample_page_exchange(tmp_path):
         wait(lambda: page.job is None)
         assert page.preview_message.text() == '此书写者的样本库为空'
         with patch('inkstruct.sample_library_ui.inventory', side_effect=OSError('测试读取失败')):
-            page.refresh_button.click()
+            page.refresh_button.trigger()
             assert_loading()
             wait(lambda: page.job is None)
             assert page.preview_message.text() == '无法读取样本库'

@@ -10,7 +10,8 @@ import sys,json
 from pathlib import Path
 from PySide6 import QtCore,QtWidgets
 from inkstruct.collector import main
-from inkstruct.capture_workflow_ui import HanTaskDialog,TaskListDialog
+from inkstruct.capture_task_dialog import CaptureTaskDialog
+from inkstruct.capture_workflow_ui import TaskListDialog
 from inkstruct.capture_management import CaptureCatalog
 app=QtWidgets.QApplication([])
 root=Path(sys.argv[1]);QtCore.QSettings.setDefaultFormat(QtCore.QSettings.IniFormat)
@@ -19,30 +20,35 @@ w=main(['InkStruct'],create_only=True,workspace=root/'workspace')
 w.show();app.processEvents();a=w.single_widget;b=w.symbol_widget;c=a._capture_catalog
 assert a.task is None and b.task is None and not a.writer_edit.text() and not b.writer_edit.text()
 slider=a.canvas_size_slider
-assert slider.isVisible() and slider.isEnabled() and a.canvas.height()==260
-slider.setValue(24)
-assert a.canvas.height()==312 and '120%' in a.canvas_size_label.text()
+assert not slider.isVisible() and a.canvas.height()==260
 def new_name():
  d=app.activeModalWidget();assert isinstance(d,QtWidgets.QInputDialog);d.setTextValue('张三');d.accept()
 QtCore.QTimer.singleShot(0,new_name)
-next(b for b in a.findChildren(QtWidgets.QPushButton) if b.text()=='新建书写者…').click()
+writer_menu=a.findChild(QtWidgets.QPushButton,'capture_manage_writers').menu()
+next(action for action in writer_menu.actions() if action.text()=='新建书写者…').trigger()
 key=a.writer_edit.text();assert key and c.writers()[key]['name']=='张三'
 other=c.create_writer('张三')
 def renamed():
  d=app.activeModalWidget();d.setTextValue('中文显示名称');d.accept()
 QtCore.QTimer.singleShot(0,renamed)
-next(b for b in a.findChildren(QtWidgets.QPushButton) if b.text()=='修改名称…').click()
+next(action for action in writer_menu.actions() if action.text()=='修改显示名称…').trigger()
 assert a.writer_edit.text()==key and c.writers()[key]['name']=='中文显示名称'
 a.writer_picker.reload(key);a.choose_writer(key)
 assert a.writer_edit.text()==key
 assert b.writer_picker.text()==key and b.writer_edit.text()==key
 path=root/'推荐.csv';path.write_text('character,repeats\n一,2\n二,1','utf-8-sig')
-d=HanTaskDialog(c,key,path);assert len(d.entries)==2;d.reject();assert a.task is None
+d=CaptureTaskDialog(a,path=path);assert len(d.entries)==2;d.reject();d.dispose();assert a.task is None
 def confirm():
- d=app.activeModalWidget();assert isinstance(d,HanTaskDialog);d.accept()
+ d=app.activeModalWidget()
+ assert isinstance(d,CaptureTaskDialog)
+ d.start.click()
 QtCore.QTimer.singleShot(0,confirm);a.configure_han_task(path)
 task=a.task;taskpath=c.root/'tasks'/task.task_id/'state.json';before=taskpath.read_bytes()
 assert len(task.items)==3 and task.writer_id==key
+app.processEvents()
+assert slider.isVisible() and slider.isEnabled()
+slider.setValue(24)
+assert a.canvas.height()==312 and '120%' in a.canvas_size_label.text()
 # Cancelling the new-task dialog leaves an existing unsaved stroke untouched.
 from handwriting_collector.models import TrajectoryPoint
 a.canvas.trajectory.start_stroke(TrajectoryPoint(120,120,.4,0))
@@ -68,7 +74,18 @@ def ink():
  a.canvas.trajectory.start_stroke(TrajectoryPoint(120,120,.4,0))
  a.canvas.trajectory.append_point(TrajectoryPoint(230,120,.8,10));a.canvas.trajectory_changed.emit()
 QtWidgets.QMessageBox.information=lambda *args:None
-ink();a.save_current();assert a.task.completed_count==1
+reference_before=a.stroke_reference.grab().toImage()
+ink()
+assert a.stroke_reference.grab().toImage()!=reference_before
+a.canvas.undo_last_stroke()
+assert a.stroke_reference.grab().toImage()==reference_before
+ink()
+from types import SimpleNamespace
+a.structures = {"一": SimpleNamespace(strokes=(None,) * 7)}
+a.refresh()
+assert "实录 1 段 · 标准 7 笔" == a.stroke_count_label.text() and a.save_button.isEnabled()
+assert a.findChild(QtWidgets.QCheckBox,"connectedCapture") is None
+a.save_button.click();assert a.task.completed_count==1
 saved=taskpath.read_bytes();sample=next((c.root/'samples').rglob('*.json'));raw=sample.read_bytes()
 a.pause_task();assert a.task is None and taskpath.read_bytes()==saved and sample.read_bytes()==raw
 entry=next(e for e in c.tasks() if e['task'].task_id==task.task_id)

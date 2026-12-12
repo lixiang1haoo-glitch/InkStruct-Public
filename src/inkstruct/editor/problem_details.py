@@ -3,6 +3,60 @@ import re
 from bisect import bisect_left
 from dataclasses import dataclass
 
+from ..document.schema import Diagnostic
+
+
+DETAIL_ONLY = {"math-calibration-unreviewed", "svg-centreline-pen"}
+LETTER_STYLES = {"upright": "正体", "italic": "斜体", "unspecified": "未分类"}
+
+
+@dataclass(frozen=True)
+class FontDifference(Diagnostic):
+    character: str = ""
+    occurrence_id: str = ""
+    page_indices: tuple[int, ...] = ()
+    accepted: bool = False
+
+
+def font_differences(snapshot, resolver):
+    """Only review differences that actually appear in the finished layout."""
+    locations = {}
+    for page in snapshot.pages:
+        for fragment in page.fragments:
+            choice = resolver.selections.get(fragment.occurrence_id)
+            if not choice or choice.asset_id != fragment.asset_id:
+                continue
+            location = locations.get(choice.occurrence_id)
+            if location is None:
+                locations[choice.occurrence_id] = (fragment.span, {page.index})
+            else:
+                location[1].add(page.index)
+    assets = {glyph.asset_id: glyph for pool in resolver.pools.values() for glyph in pool}
+    differences = []
+    for occurrence_id, (span, pages) in locations.items():
+        choice = resolver.selections[occurrence_id]
+        common = dict(span=span, severity="warning", character=choice.character,
+                      occurrence_id=occurrence_id, page_indices=tuple(sorted(pages)),
+                      accepted=choice.warning_accepted)
+        if choice.requested_style and choice.requested_style != choice.resolved_style:
+            requested = LETTER_STYLES.get(choice.requested_style, choice.requested_style)
+            resolved = LETTER_STYLES.get(choice.resolved_style, choice.resolved_style or "未分类")
+            differences.append(FontDifference("font-style-substitution", f"需要{requested}，实际使用{resolved}", **common))
+        glyph = assets.get(choice.asset_id)
+        if glyph and glyph.font_metadata and glyph.font_metadata["summary"].get("reference_strokes"):
+            differences.append(FontDifference("font-reference-strokes", "含参考替代笔画", **common))
+    return tuple(differences)
+
+
+def issue_count_text(groups):
+    errors = sum(len(group.diagnostics) for group in groups if group.severity == "error")
+    reviews = sum(group.severity == "warning" for group in groups)
+    return f"{errors} 处需处理 · {reviews} 项可核对"
+
+
+def issue_line(group):
+    return f"{group.title}（{len(group.diagnostics)} 处）。{group.suggestion}"
+
 ISSUE_LABELS = {
     "template-slot-required": "必填字段尚未绑定内容，请选择对应源码块。",
     "template-slot-kind": "内容类型不符合字段要求，请检查正文、公式或表格的选择。",
@@ -31,6 +85,12 @@ class IssueGroup:
 
 def describe(diagnostic, source):
     code = diagnostic.code
+    if isinstance(diagnostic, FontDifference):
+        title = f"「{diagnostic.character}」{diagnostic.message}"
+        advice = ("核对实际笔迹。要改用所需字形，请应用含对应类别的字体；接受当前笔迹后可继续导出。"
+                  if code == "font-style-substitution" else
+                  "核对替代笔画。若要使用自己的笔迹，请补录后重新制包并应用字体。")
+        return title, "字体与字形", advice, (diagnostic.character, diagnostic.message)
     if code == "asset-missing":
         text = source[diagnostic.span.start:diagnostic.span.end]
         subject = text if len(text) <= 8 else ""
@@ -64,6 +124,15 @@ def describe(diagnostic, source):
         category = "表格" if code.startswith("table-") else "图片" if code.startswith("image-") else "排版与边界"
         return ("内容超出可用区域", category,
                 "定位到内容后调整字号、表格或图片尺寸；需要更大空间时修改纸张或模板，再重新排版。", "")
+    if code == "svg-ink-overflow":
+        return ("SVG 笔迹靠近图框", "图片",
+                "需要留白时可扩大 SVG 的 viewBox，再检查纸面落笔范围。", "")
+    if code == "svg-compile-failed":
+        return ("单线 SVG 无法解析", "图片",
+                "核对 SVG 路径和尺寸，修正后重新导入；技术详情可查看具体原因。", diagnostic.message)
+    if code == "image-reference-only":
+        return ("写字机 SVG 会跳过参考位图", "图片",
+                "需要描绘这张图时，可先提取单线并使用对应 SVG。", "")
     if code.startswith("image-"):
         return ("图片资源或导出范围需要检查", "图片",
                 "检查图片路径、资源与尺寸。参考位图不会转成写字机笔迹，导出时会说明跳过范围。", "")
@@ -78,6 +147,7 @@ def describe(diagnostic, source):
 
 
 def group_issues(diagnostics, source):
+    diagnostics = tuple(diagnostic for diagnostic in diagnostics if diagnostic.code not in DETAIL_ONLY)
     groups = {}
     by_target = {}
     for diagnostic in diagnostics:

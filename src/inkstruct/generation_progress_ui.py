@@ -145,6 +145,12 @@ class GenerationProgress(QtWidgets.QWidget):
         layout.addWidget(self.heading)
         self.graph = _SpeedGraph()
         layout.addWidget(self.graph)
+        self.score_progress = QtWidgets.QProgressBar()
+        self.score_progress.setObjectName("generation_score_progress")
+        self.score_progress.setAccessibleName("生成指标计算进度")
+        self.score_progress.setTextVisible(False)
+        self.score_progress.hide()
+        layout.addWidget(self.score_progress)
         self.detail = QtWidgets.QLabel()
         self.detail.setWordWrap(True)
         layout.addWidget(self.detail)
@@ -167,6 +173,8 @@ class GenerationProgress(QtWidgets.QWidget):
         if not self.timer.isActive():
             return
         if "scored_count" in progress:
+            if self.state != "正在取消":
+                self.state = "计算生成指标"
             self.scoring = (progress["scored_count"], progress["score_total"])
             self._render()
             return
@@ -182,6 +190,9 @@ class GenerationProgress(QtWidgets.QWidget):
 
     def preparation(self, stage, detail):
         if self.timer.isActive() and self.state != "正在取消":
+            if stage == "计算生成指标":
+                # The scoring worker can take time to report its denominator.
+                self.scoring = (0, None)
             self.state = "正在生成" if stage == "生成字形" else stage
             self.latest = detail
             self._render()
@@ -211,11 +222,22 @@ class GenerationProgress(QtWidgets.QWidget):
         self._render()
 
     def _render(self):
-        if self.scoring is not None:
+        scoring = self.scoring is not None
+        self.graph.setVisible(not scoring)
+        self.score_progress.setVisible(scoring)
+        if scoring:
             done, total = self.scoring
             self.heading.setText(self.state)
-            self.detail.setText(f"已评分 {done} / {total} 字")
-            self.graph.set_progress(done / total if total else 0, None, measuring=False)
+            if total is None and self.timer.isActive():
+                self.score_progress.setRange(0, 0)
+                text = "正在准备评分对象…"
+            else:
+                self.score_progress.setRange(0, total or 1)
+                self.score_progress.setValue(min(done, total or 0))
+                text = f"已评分 {done} / {total} 字" if total is not None else "未开始评分"
+            if not self.timer.isActive() and self.total:
+                text += f" · 已处理 {self.done} / {self.total} 字 · 失败 {self.failed} 字"
+            self.detail.setText(text)
             return
         now = monotonic()
         speed = None

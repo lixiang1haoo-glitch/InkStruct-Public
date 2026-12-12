@@ -58,6 +58,7 @@ def main():
         remove.write_text("\n".join(directives) + "\n", encoding="utf-8-sig")
         defines = {"VERSION": APP_VERSION, "INSTALLER": installer, "PAYLOAD": payload,
                    "APP_ICON": ROOT / "src/inkstruct/editor/resources/inkstruct.ico",
+                   "PROCESS_CHECK": ROOT / "packaging/windows_install_processes.ps1",
                    "REMOVE_FILES": remove}
         with (output / "nsis-build.log").open("wb") as log:
             subprocess.run([str(nsis / "makensis.exe"), "/V3", "/INPUTCHARSET", "UTF8",

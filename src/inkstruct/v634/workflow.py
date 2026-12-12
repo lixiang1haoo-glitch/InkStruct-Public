@@ -11,7 +11,7 @@ import numpy as np
 
 from ..assets.glyph_provider import GlyphMetrics
 from ..fonts.core import encoded, sha, validate_trajectory, validate_summary
-from ..generation_workflow import write
+from ..generation_workflow import STRUCTURE_V2_METHODS, structure_v2_path, workflow_version, write
 from ..samples import iter_index, sha256_file
 from .archive import Structures, extract
 from .engine import Engine
@@ -44,10 +44,13 @@ def build_archive(writer, batch, repo, folder, cancelled=lambda: False, *, metho
         )
     if not samples:
         raise ValueError("没有包含有效笔迹的样本。")
-    if method in {"v637", "v637-strict"}:
-        from ..v637.workflow import build, rules_path
-        archive = build(samples, repo, check, strict=method == 'v637-strict')
-        archive['structure_v2_sha256'] = sha256_file(rules_path(repo))
+    if method in STRUCTURE_V2_METHODS:
+        if method.startswith("v638"):
+            from ..v638.workflow import build
+        else:
+            from ..v637.workflow import build
+        archive = build(samples, repo, check, strict=method.endswith("-strict"))
+        archive["structure_v2_sha256"] = sha256_file(structure_v2_path(repo.path, method))
     elif method in {"v636", "v636-strict"}:
         from ..v636.archive import build
 
@@ -56,7 +59,7 @@ def build_archive(writer, batch, repo, folder, cancelled=lambda: False, *, metho
         bank, roots = extract(samples, Structures(repo), check)
         archive = dict(samples=samples, roots=roots, bank=bank)
     archive["writer"] = writer
-    version = "6.3.7" if method in {"v637", "v637-strict"} else "6.3.6" if method in {"v636", "v636-strict"} else "6.3.4"
+    version = workflow_version(method)
     folder.mkdir(parents=True)
     path = folder / f"author{method[1:]}.json.gz"
     with gzip.open(path, "wb", compresslevel=2) as file:
@@ -94,6 +97,9 @@ def load_engine(repo, writer, profile, index=None, outline=None):
         archive = mapped_archive(index)
     if archive["writer"] != writer:
         raise ValueError("档案作者不符")
+    if profile.get("method") in {"v638", "v638-strict"}:
+        from ..v638.workflow import Engine as ReviewedEngine
+        return ReviewedEngine(repo, archive, index, outline)
     if profile.get("method") in {"v637", "v637-strict"}:
         from ..v637.workflow import Engine as StructureEngine
         return StructureEngine(repo, archive, index, outline)
@@ -121,10 +127,30 @@ def compute(engine, char, limit, replay):
                 encoded([[(p["x"], p["y"]) for p in s["points"]] for s in candidate["strokes"]])
             )
             unique.setdefault(key, candidate)
-        data = gzip.compress(encoded(list(unique.values())), compresslevel=2, mtime=0)
-        return data, [c["category"] for c in unique.values()], None
+        originals = list(unique.values())
+        if not originals:
+            raise ValueError("没有通过校验的原候选")
+        added = []
+        if 2 <= len(originals) < limit and all(c.get("version") == "6.3.8" for c in originals):
+            from ..v638.interpolation_sources import supplement
+
+            # A rejected trial must not discard the original writings or previously
+            # accepted interpolations for this character.
+            try:
+                for candidate in supplement(originals, limit):
+                    try:
+                        adapt(candidate)
+                    except (KeyError, ValueError):
+                        continue
+                    added.append(candidate)
+            except (KeyError, ValueError, ArithmeticError):
+                pass
+        final = originals + added
+        data = gzip.compress(encoded(final), compresslevel=2, mtime=0)
+        required = [[p["category"] for p in c["interpolation"]["parents"]] for c in added]
+        return data, [c["category"] for c in final], required, None
     except (KeyError, ValueError) as error:
-        return None, [], str(error)
+        return None, [], [], str(error)
 
 
 def worker_compute(char, limit, replay):
@@ -140,7 +166,7 @@ def results(repo, writer, profile, chars, limit, replay, workers, cancelled):
 
     count = worker_count(len(chars), workers)
     index = outline = None
-    if profile.get("method") in {"v637", "v637-strict"}:
+    if profile.get("method") in STRUCTURE_V2_METHODS:
         from ..v637.prepared import prepare_core, prepare_outline
         def check():
             if cancelled():
@@ -200,9 +226,7 @@ def run(
     output.mkdir(parents=True)
     write(output / "target-manifest.json", manifest)
     info = dict(
-        schema="inkstruct_637_run_v1" if profile.get("method") in {"v637", "v637-strict"} else "inkstruct_636_run_v1"
-        if profile.get("method") in {"v636", "v636-strict"}
-        else "inkstruct_634_run_v1",
+        schema=f"inkstruct_{profile.get('method', 'v634').split('-')[0][1:]}_run_v1",
         writers=[writer],
         method=profile.get("workflow_version", "6.3.4"),
         version=profile.get("workflow_version", "6.3.4"),
@@ -217,7 +241,7 @@ def run(
     )
     write(output / "protocol.json", info)
     counts = Counter()
-    for char, (data, categories, error) in results(
+    for char, (data, categories, required, error) in results(
         repo, writer, profile, requested, limit, replay, workers, cancelled
     ):
         if error:
@@ -226,6 +250,8 @@ def run(
             (output / f"{ord(char):04X}.json.gz").write_bytes(data)
             info["files"][char] = sha(data)
             info["categories"][char] = categories
+            if required:
+                info.setdefault("interpolation_parent_categories", {})[char] = required
             info["characters"].append(char)
             counts[categories[0]] += 1
         if progress:
@@ -255,6 +281,15 @@ def run(
         categories=counts,
         variant_character_count=sum(len(v) > 1 for v in info["categories"].values()),
     )
+    if profile.get("method") in {"v638", "v638-strict"}:
+        pools = info["categories"].values()
+        result["interpolation"] = {
+            "original_candidates": sum(sum(kind != "I" for kind in pool) for pool in pools),
+            "attempted_characters": sum(2 <= sum(k != "I" for k in pool) < limit for pool in pools),
+            "supplemented_characters": len(info.get("interpolation_parent_categories", {})),
+            "filled_characters": sum("I" in pool and len(pool) == limit for pool in pools),
+            "expected_candidates": limit,
+        }
     write(output / "summary.json", result)
     return result
 
@@ -275,6 +310,14 @@ def records(root, writer, protocol, characters):
             c["character"] != char for c in candidates
         ):
             raise ValueError("候选与批次清单不一致")
+        if "I" in protocol["categories"][char]:
+            from ..v638.interpolation_sources import validate_parents
+
+            validate_parents(candidates)
+            required = [[p["category"] for p in c["interpolation"]["parents"]]
+                        for c in candidates if c["category"] == "I"]
+            if required != protocol.get("interpolation_parent_categories", {}).get(char):
+                raise ValueError("插值生成来源分类与批次清单不符")
         for candidate in candidates:
             yield (
                 candidate,
@@ -294,7 +337,7 @@ def adapt(candidate):
     refs = [s["order"] for s in sources if s["kind"] == "reference"]
     version = candidate.get("version", "6.3.4")
     singles = [
-        s["order"] for s in sources if s["kind"] == "author_single_stroke" and version in {"6.3.6","6.3.7"}
+        s["order"] for s in sources if s["kind"] == "author_single_stroke" and version in {"6.3.6", "6.3.7", "6.3.8"}
     ]
     author = [
         s["order"]
@@ -302,7 +345,11 @@ def adapt(candidate):
         if s["kind"] == "author_complete_component" or s["order"] in singles
     ]
     kind = candidate["category"]
-    if kind == "R":
+    if kind == "I":
+        valid = version == "6.3.8" and all(s["kind"] == "interpolated" for s in sources)
+        refs = [s["order"] for s in sources if s["uses_reference"]]
+        author = [s["order"] for s in sources if not s["uses_reference"]]
+    elif kind == "R":
         valid = len(author) == len(strokes) and all(
             s["character"] == char and s["path"] == "root" for s in sources
         )
@@ -310,7 +357,7 @@ def adapt(candidate):
         valid = (
             len(author) == len(strokes)
             and not singles
-            and (version in {"6.3.6","6.3.7"} or len({tuple(s["slots"]) for s in sources}) >= 2)
+            and (version in {"6.3.6", "6.3.7", "6.3.8"} or len({tuple(s["slots"]) for s in sources}) >= 2)
         )
     elif kind == "A":
         valid = bool(singles) and len(author) == len(strokes)
@@ -319,7 +366,7 @@ def adapt(candidate):
     else:
         valid = kind == "S" and len(refs) == len(strokes)
     if not valid or any(
-        s["character"] == char for s in sources if kind != "R" and s["kind"] != "reference"
+        s["character"] == char for s in sources if kind not in {"I", "R"} and s["kind"] != "reference"
     ):
         raise ValueError("候选的来源分类与证据矛盾")
     glyph = dict(
@@ -331,9 +378,9 @@ def adapt(candidate):
     summary = dict(
         source_kind="generated",
         author_source_status="reference_only"
-        if kind == "S"
+        if len(refs) == len(strokes)
         else "partial"
-        if kind == "M"
+        if refs
         else "complete",
         task_status="completed",
         protocol_status="valid",
@@ -342,11 +389,13 @@ def adapt(candidate):
         generation_method=version,
         generation_mode="same_character" if kind == "R" else "cross_character",
         generation_category=kind,
-        component_keys=sorted({s["component"] for s in sources if s["component"]}),
+        component_keys=sorted({s["component"] for s in sources if s.get("component")}),
         author_strokes=author,
         reference_strokes=refs,
         unknown_strokes=[],
     )
+    if kind == "I":
+        summary.update(generation_mode="interpolation", interpolation=candidate["interpolation"])
     validate_trajectory(glyph)
     validate_summary(summary, len(strokes))
     return glyph, asdict(GlyphMetrics()), summary

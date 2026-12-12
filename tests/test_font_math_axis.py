@@ -67,7 +67,7 @@ def test_axis_survives_developer_user_and_frozen_formula_without_source(tmp_path
         resolver=AssetResolver(embedded=font_glyphs)
         snap=layout_markdown(parse_markdown(session),resolver)
         assert snap.plotter_exportable, snap.diagnostics
-        assert any(d.code=='math-calibration-unreviewed' for d in snap.diagnostics)
+        assert not any(d.code=='math-calibration-unreviewed' for d in snap.diagnostics)
         svg=[page_svg(p) for p in plan_from_snapshot(snap).pages]
         path=tmp_path/f'case-{i}.inkdoc'
         save_package(path,session,resolver,PageProfile(),StyleProfile())

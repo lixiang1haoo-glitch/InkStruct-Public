@@ -3,6 +3,7 @@
 import re
 
 from .flow_template import IDENTIFIER
+from .paragraph_align import alignment_directive
 from .schema import SourceSpan
 from .template_diagnostics import TemplateDiagnostic, TemplateTarget
 
@@ -105,7 +106,10 @@ def split_fields(document, template):
         node = definitions.get(key)
         text = document.source[node.span.start : node.span.end] if node else ""
         lines = text.splitlines()[1:-1]
-        content = "\n".join(lines).strip()
+        content = "\n".join(
+            line for line in lines
+            if line.startswith(("    ", "\t")) or alignment_directive(line.strip()) is None
+        ).strip()
         if f.required and not content:
             diagnostics.append(
                 issue(

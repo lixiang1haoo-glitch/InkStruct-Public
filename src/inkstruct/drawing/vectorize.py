@@ -5,6 +5,9 @@ from collections import defaultdict
 import numpy as np
 from PIL import Image
 
+from ..document.line_svg import MAX_BYTES
+from .line_fit import original_commands, smooth_paths
+
 W = 160
 PEN = 0.35
 
@@ -189,8 +192,14 @@ def traces(mask, min_spur):
     return paths, dots
 
 
-def svg_from_image(path):
-    gray = np.asarray(Image.open(path).convert("L"))
+def svg_from_image(path, *, stopped=lambda: False):
+    def check_cancel():
+        if stopped():
+            raise InterruptedError("提线已取消")
+
+    check_cancel()
+    with Image.open(path) as image:
+        gray = np.asarray(image.convert("L"))
     if gray.std() < 5:
         raise ValueError("模型输出没有可用线稿")
     mask = gray < 195
@@ -201,7 +210,7 @@ def svg_from_image(path):
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}mm" height="{height:.4f}mm" viewBox="0 0 {W} {height:.4f}">',
         f'<g fill="none" stroke="black" stroke-width="{PEN}" stroke-linecap="round" stroke-linejoin="round">',
     ]
-    lengths = []
+    polylines = []
     for p in paths:
         if len(p) < 2:
             continue
@@ -211,21 +220,30 @@ def svg_from_image(path):
         if len(pts) > 4:
             pts[1:-1] = 0.25 * pts[:-2] + 0.5 * pts[1:-1] + 0.25 * pts[2:]
         poly = simplify(pts, 0.046)
+        poly = np.round(poly, 3)
+        poly = poly[np.r_[True, np.any(np.diff(poly, axis=0) != 0, axis=1)]]
 
         if len(poly) < 2:
             dots.append(p[0])
             continue
-        points = [f"{x:.3f},{y:.3f}" for x, y in poly]
-        d = "M" + " L".join(points[:-1] if closed else points) + (" Z" if closed else "")
-        xml.append(f'<path d="{d}"/>')
-        lengths.append(float(np.linalg.norm(np.diff(poly, axis=0), axis=1).sum()))
+        if closed and not np.array_equal(poly[0], poly[-1]):
+            poly = np.vstack((poly, poly[0]))
+        polylines.append(poly)
     # Represent point marks with round-ended paths shorter than 1/10 of the pen width.
+    tail = []
     for x, y in dots:
         x = (x + 0.5) * scale
         y = (y + 0.5) * scale
-        xml.append(f'<path d="M{x:.3f},{y:.3f} l0.012,0"/>')
-        lengths.append(0.012)
-    xml.append("</g></svg>")
-    if not lengths:
+        tail.append(f'<path d="M{x:.3f},{y:.3f} l0.012,0"/>')
+    tail.append("</g></svg>")
+    if not (polylines or dots):
         raise ValueError("图片中没有可绘制的笔迹")
-    return "\n".join(xml).encode("utf-8")
+
+    def serialize(commands):
+        lines = [f'<path d="{path}"/>' for path in commands]
+        return "\n".join(xml + lines + tail).encode("utf-8")
+
+    fitted = serialize(smooth_paths(polylines, gray, scale, (W, height), check_cancel))
+    if len(fitted) > MAX_BYTES:
+        return serialize(original_commands(path) for path in polylines)
+    return fitted

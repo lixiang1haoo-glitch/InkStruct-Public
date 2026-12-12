@@ -86,9 +86,10 @@ def test_progress_replace_failure(tmp_path, monkeypatch, before_pen, failure):
         assert str(start + 1) in worker.page_failure
         assert downs == int(not before_pen) and journal.read() == (start, not before_pen)
         moves = [c for c in transport.commands[refused[-1]:] if c.startswith(b"G1 ")]
-        assert moves[0] == b"G1 Z0 F5000\n"
+        lift = b"G1 G90 Z0 F5000\n"
+        assert moves[0] == lift
         if failure == "outside":
-            assert moves == [b"G1 Z0 F5000\n"] and "原地抬笔" in worker.page_failure
+            assert moves == [lift] and "原地抬笔" in worker.page_failure
         else:
             assert result.position == (*origin, 0.) and "确认抬笔回停靠点" in worker.page_failure
             worker.submit("disconnect")

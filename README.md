@@ -6,7 +6,9 @@ InkStruct 是一款本地运行的手写排版与写字机工具。可以用随�
 
 [下载 Windows 正式版](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases/latest) · [文档站](https://lixiang1haoo-glitch.github.io/InkStruct-Public/) · [版本记录](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases)
 
-**Windows 0.2.16** 可在插件库校准轻笔和重笔，支持平面点动和试写。本子转向时，预览和重新对位共用版式的纸面原点。 [0.2.16 发行说明](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases/tag/app-v0.2.16) · [插件库使用指南](https://lixiang1haoo-glitch.github.io/InkStruct-Public/guide/plugins.html)
+**[Windows 0.2.26 公开测试版](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases/tag/app-v0.2.26)** 把绘图的图层和属性放在右侧，拖动分隔条就能调整两栏高度。写字机面板在窄窗口下也能完整显示点动步长和速度。 [查看测试版源码](https://github.com/lixiang1haoo-glitch/InkStruct-Public/tree/app-v0.2.26)
+
+**Windows 0.2.16 正式版** 可在插件库校准轻笔和重笔，支持平面点动和试写。本子转向时，预览和重新对位共用版式的纸面原点。 [0.2.16 发行说明](https://github.com/lixiang1haoo-glitch/InkStruct-Public/releases/tag/app-v0.2.16) · [插件库使用指南](https://lixiang1haoo-glitch.github.io/InkStruct-Public/guide/plugins.html)
 
 [功能一览](#功能一览) · [下载安装](#下载安装) · [快速上手](#快速上手) · [常见问题](#常见问题) · [反馈与贡献](#反馈与贡献)
 

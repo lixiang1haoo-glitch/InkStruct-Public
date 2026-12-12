@@ -45,8 +45,24 @@ if scenario=='workbench':
     assert d.property_scroll.horizontalScrollBar().maximum()==0
     assert d.configuration()==t
     assert not any('应用' in b.text() and '草稿' in b.text() for b in d.findChildren(QtWidgets.QPushButton) if b.isVisible())
-    d.select_frame('f');assert d.frame_box.isVisible() and d.frame_name.text()=='姓名框'
+    d.select_frame('f');assert d.frame_box.isVisible() and d.frame_name.text()=='姓名'
     d.frame_name.setText('改名');assert d.flush();assert d.template.layouts[0].frames[1].field_id=='name'
+    assert d.template.fields[0].label=='改名'
+    before_zoom=d.template
+    d.canvas_view.set_zoom(2.0);app.processEvents()
+    assert d.canvas_view.zoom==2 and d.canvas_zoom.text()=='200%' and d.template==before_zoom
+    d.canvas_view.fit_page();app.processEvents()
+    d.create_frame('body',(8,94,90,18))
+    added=d.selected_frame().frame_id
+    assert d.selected_frame().order==2
+    d.frame_order.setValue(1);d.frame_order.editingFinished.emit()
+    assert [(f.frame_id,f.order) for f in d.current_layout().body_frames]==[(added,1),('b',2)]
+    d.delete_frame_button.click()
+    assert d.selected_frame() is None and all(f.frame_id!=added for f in d.current_layout().frames)
+    d.history(False);assert d.current_layout().body_frames[0].frame_id==added
+    d.history(False);d.history(False)
+    assert [f.frame_id for f in d.current_layout().body_frames]==['b']
+    d.select_frame('f')
     assert d.template.layouts[0].frames[1].label=='改名'
     d.history(False);assert d.template==t
     d.history(True);assert d.template.layouts[0].frames[1].label=='改名'
@@ -90,18 +106,15 @@ if scenario=='workbench':
     assert shared.template.start_pages==('one','two') and shared.template.loop_pages==t.loop_pages
     shared.page_tree.setCurrentItem(shared.page_tree.topLevelItem(0).child(0))
     shared.select_frame('f')
-    declaration=NamedField('new_field','新字段')
-    shared.ask_field=lambda _candidate: declaration
+    def no_picker(*_):raise AssertionError('creating a field should not open a binding picker')
     picker=QtWidgets.QInputDialog.getItem
-    QtWidgets.QInputDialog.getItem=lambda *args: ('新建字段…',True)
+    QtWidgets.QInputDialog.getItem=no_picker
     checkpoint=len(shared.undo_stack)
     shared.create_frame('field',(70,12,30,18))
     assert len(shared.undo_stack)==checkpoint+1
-    assert [f.field_id for f in shared.current_layout().frames if f.role=='field']==['name','new_field']
+    assert shared.current_layout().frames[-1].field_id==shared.template.fields[-1].field_id
+    assert shared.template.fields[-1].label=='字段 1'
     shared.history(False)
-    assert shared.template.fields==t.fields and shared.current_layout().frames==t.layouts[0].frames
-    shared.ask_field=lambda _candidate: None
-    shared.create_frame('field',(70,12,30,18))
     assert shared.template.fields==t.fields and shared.current_layout().frames==t.layouts[0].frames
     QtWidgets.QInputDialog.getItem=picker
     shared.reject();shared.deleteLater()
@@ -136,6 +149,16 @@ elif scenario=='form':
     save_package(root/'form.inkdoc',w.source_session,w.resolver,w.page,w.style,flow=w.flow)
     reopened=load_package(root/'form.inkdoc');assert reopened.session.atom_ids==w.source_session.atom_ids and reopened.flow==w.flow
     original_source=w.source_session.source
+    w.show();app.processEvents()
+    w.canvas.field_activated.emit('name')
+    active=w.source_toolbar.inline_field_form
+    assert active is not None and list(active.inputs)==['name'] and app.activeModalWidget() is None
+    active.inputs['name'].setPlainText('241')
+    active.buttons.button(QtWidgets.QDialogButtonBox.Ok).click()
+    ready(w)
+    assert w.source_session.source==original_source.replace('321','241')
+    assert w.source_toolbar.inline_field_form is None
+    w.source_history('undo');ready(w);assert w.source_session.source==original_source
     w.template_content_panel.fields.setCurrentItem(None)
     def view_source():
         modal=app.activeModalWidget();assert modal.source_field_id=='name'

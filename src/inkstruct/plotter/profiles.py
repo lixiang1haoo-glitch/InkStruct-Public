@@ -7,8 +7,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..resource_catalog import atomic_json, catalog_write
-from .grbl import DEFAULT_WRITE_FEED, MAX_WRITE_FEED, ControlEvidence, PenDrive, validate_z_feed
+from .grbl import CARTESIAN_REPORT, COREXY_MOTOR_REPORT, DEFAULT_WRITE_FEED, MAX_WRITE_FEED, ControlEvidence, PenDrive, validate_z_feed
 from .physical import PaperRegistration, WorkArea, machine_point
+from .pressure import PressureHeights
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,7 @@ class DeviceProfile:
     pen_drive: PenDrive = PenDrive()
     control_evidence: ControlEvidence | None = None
     writing_z_feed: int | None = None
+    z_hold_required: bool = False
 
     @property
     def job_z_feed(self):
@@ -194,6 +196,8 @@ class DeviceProfile:
             object.__setattr__(self, "datum", None)
         if self.offset is not None:
             object.__setattr__(self, "offset", machine_point(self.offset))
+        if type(self.z_hold_required) is not bool:
+            raise ValueError("笔高的电机保持要求无效。")
         if self.writing_z_feed is not None:
             validate_z_feed(self.writing_z_feed)
         if type(self.feed) is not int or not 60 <= self.feed <= MAX_WRITE_FEED:
@@ -233,18 +237,93 @@ class PlotterProfiles:
                 # Preserve motor calibration and pen settings. A legacy datum
                 # was a user-named paper corner, never a verified parking spot.
                 profile = DeviceProfile.from_storage(item)
-                device = asdict(replace(profile, datum=None))
-                data["devices"][key] = device
+                self._store_profile(data, replace(profile, datum=None), key)
         return data
 
+    @staticmethod
+    def _read_profile(data, key):
+        profile = DeviceProfile.from_storage(data["devices"][key])
+        supplemental = data.get("corexy_control", {}).get(key)
+        if profile.control_evidence is None and supplemental:
+            evidence = ControlEvidence(**supplemental)
+            if evidence.xy_report == COREXY_MOTOR_REPORT and evidence.drive == profile.pen_drive:
+                return replace(profile, control_evidence=evidence)
+        return profile
+
     def devices(self):
-        return [DeviceProfile.from_storage(profile) for profile in self.read()["devices"].values()]
+        data = self.read()
+        return [self._read_profile(data, key) for key in data["devices"]]
+
+    @staticmethod
+    def _store_profile(data, profile, key):
+        record = asdict(profile)
+        evidence = record["control_evidence"]
+        supplemental = data.get("corexy_control", {})
+        if evidence and evidence["xy_report"] == COREXY_MOTOR_REPORT:
+            # Older releases must require commissioning on this device.
+            data.setdefault("corexy_control", {})[key] = evidence
+            record["control_evidence"] = None
+        else:
+            supplemental.pop(key, None)
+            if evidence and evidence["xy_report"] == CARTESIAN_REPORT:
+                evidence.pop("xy_report")
+        data["devices"][key] = record
+
+    def stepper_record(self, profile):
+        record = self.read().get("stepper_delays", {}).get(profile.id, {})
+        # USB identity takes precedence over a port that may have been renumbered.
+        if record.get("device") != (profile.serial or profile.port):
+            return {}
+        return {key: value for key, value in record.items()
+                if key in {"pending", "release"} and type(value) is int and 0 <= value < 255}
+
+    @catalog_write
+    def save_stepper_record(self, profile, record):
+        data = self.read()
+        if profile.id not in data["devices"]:
+            raise ValueError("写字机档案已移除。")
+        records = data.setdefault("stepper_delays", {})
+        if record:
+            records[profile.id] = {"device": profile.serial or profile.port, **record}
+        else:
+            records.pop(profile.id, None)
+        atomic_json(self.path, data)
+
+    @staticmethod
+    def pressure_identity(profile):
+        return {"device": profile.serial or profile.port, "drive": asdict(profile.pen_drive),
+                "writing_height": profile.writing_height, "hold_required": profile.z_hold_required}
+
+    def pressure_mapping(self, profile, owner):
+        data = self.read()
+        record = data.get("pressure_mappings", {}).get(profile.id, {}).get(profile.active_pen, {})
+        if record.get("owner") != owner or record.get("identity") != self.pressure_identity(profile):
+            return None
+        try:
+            mapping = PressureHeights(**record["heights"])
+            mapping.validate(profile.pen_drive)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return mapping
+
+    @catalog_write
+    def save_pressure_mapping(self, profile, owner, mapping):
+        data = self.read()
+        if profile.id not in data["devices"]:
+            raise ValueError("写字机档案已移除。")
+        current = self._read_profile(data, profile.id)
+        identity = self.pressure_identity(profile)
+        if current.active_pen != profile.active_pen or self.pressure_identity(current) != identity:
+            raise ValueError("当前笔具或笔高已变化，请重新打开设置。")
+        mapping.validate(profile.pen_drive)
+        pens = data.setdefault("pressure_mappings", {}).setdefault(profile.id, {})
+        pens[profile.active_pen] = {"owner": owner, "identity": identity, "heights": asdict(mapping)}
+        atomic_json(self.path, data)
 
     @catalog_write
     def save(self, profile, *, select=True):
         data = self.read()
-        device = asdict(profile)
-        data["devices"][profile.id] = device
+        self._store_profile(data, profile, profile.id)
         if select:
             data["selected"] = profile.id
         atomic_json(self.path, data)
@@ -263,7 +342,8 @@ class PlotterProfiles:
         if identifier not in data["devices"]:
             raise ValueError("该写字机档案已移除。")
         del data["devices"][identifier]
-        for section in ("paper_marks", "reconnect_positions", "device_jog_steps"):
+        for section in ("paper_marks", "reconnect_positions", "device_jog_steps", "stepper_delays",
+                        "corexy_control", "pressure_mappings"):
             data.get(section, {}).pop(identifier, None)
         if data["selected"] == identifier:
             data["selected"] = next(iter(data["devices"]), "")
@@ -311,6 +391,39 @@ class PlotterProfiles:
         if records.get(key) != entry:
             records[key] = entry
             atomic_json(self.path, data)
+
+    @catalog_write
+    def move_dock(self, profile, old_origin, new_origin):
+        data = self.read()
+        stored = data["devices"].get(profile.id)
+        if stored is None or self._read_profile(data, profile.id) != profile:
+            raise ValueError("设备档案已变化，请重新读取后再设定停靠点。")
+        old_datum = profile.datum
+        if old_datum is None or not old_datum.boot_mode:
+            raise ValueError("请先确认当前停靠点。")
+
+        def rebase(point):
+            return old_datum.to_body(old_datum.to_work(point, old_origin), new_origin)
+
+        area = None
+        if old_datum.area is not None:
+            work = old_datum.to_work_area(old_datum.area, old_origin)
+            if profile.limit_area_enabled:
+                work.require(new_origin, "新停靠点")
+            area = old_datum.to_body_area(work, new_origin)
+        datum = replace(old_datum, id=uuid4().hex, area=area, restart_positions=(),
+                        checkpoint=rebase(old_datum.checkpoint) if old_datum.checkpoint is not None else None)
+        updated = replace(profile, datum=datum)
+        records = data.get("paper_marks", {}).get(profile.id, {})
+        count = 0
+        for record in records.values():
+            if profile.accepts_sheet(record):
+                record.update(virtual=rebase(record["virtual"]), generation=datum.id)
+                count += 1
+        self._store_profile(data, updated, profile.id)
+        data.get("reconnect_positions", {}).pop(profile.id, None)
+        atomic_json(self.path, data)
+        return updated, count
 
     @catalog_write
     def exchange_checkpoint(self, profile, checkpoint=None):
